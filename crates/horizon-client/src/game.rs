@@ -1880,6 +1880,8 @@ pub struct UiResources {
     pub atlas: HudAtlas,
     /// The title screen's panorama faces.
     pub panorama: Arc<horizon_client::gfx::panorama::Faces>,
+    /// The pack's sound events, when the title loaded them.
+    pub sounds: Option<horizon_client::sound_events::SoundRegistry>,
 }
 impl UiResources {
     /// From a resource root layering packs over `defaults`, the game's own
@@ -1888,6 +1890,7 @@ impl UiResources {
         Ok(Self {
             atlas: HudAtlas::build_over(root, defaults)?,
             panorama: Arc::new(horizon_client::gfx::panorama::Faces::load(root)),
+            sounds: Some(horizon_client::sound_events::SoundRegistry::load(root)),
         })
     }
     /// What a server's game holds, since it draws nothing: the font, which books
@@ -1895,6 +1898,7 @@ impl UiResources {
     pub fn server(root: &std::path::Path) -> Result<Self> {
         Ok(Self {
             atlas: HudAtlas::fonts(root)?,
+            sounds: None,
             panorama: Arc::new(horizon_client::gfx::panorama::Faces {
                 size: 1,
                 pixels: [0u8; 4].repeat(6),
@@ -7363,6 +7367,18 @@ impl Game<'_> {
             self.use_with_hand()?;
             self.use_delay = 4;
         }
+        Ok(())
+    }
+    /// A held sneak (slot 0) or sprint (slot 1) from a touch or controller button: the toggle
+    /// mapping takes the press or release whatever screen is open.
+    fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
+        let option = if slot == 0 {
+            self.settings.toggle_crouch
+        } else {
+            self.settings.toggle_sprint
+        };
+        self.toggles.0[slot].set_down(down, option);
+        self.sync_toggle(slot);
         Ok(())
     }
     /// Keep the held-key state of toggled sneak and sprint in step with their mapping.
@@ -15077,6 +15093,7 @@ impl Game<'_> {
         let glowing = std::mem::take(self.glowing_vertices.get_mut());
         let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
         let frame = Frame {
+            menu_blur_cache: false,
             weather: &weather,
             weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
             nether_lighting: self.dim == Dim::Nether,
@@ -19595,6 +19612,7 @@ fn hwnd(window: &Window) -> Option<isize> {
 
 pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
     Frame {
+        menu_blur_cache: false,
         weather: &[],
         weather_time: horizon_client::weather::Time::new(0, 0.0),
         camera: glam::DVec3::new(0.5, 100.0, 0.5),
@@ -19866,7 +19884,8 @@ fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         write_report(&game)?;
         return game.error.take().map_or(Ok(()), Err);
     }
-    let mut split = split::Split::new(game);
+    let res: &'static Arc<Resources> = Box::leak(Box::new(game.res.clone()));
+    let mut split = split::Split::new(game, res);
     let result = new_event_loop()?.run_app(&mut split);
     game = split.host;
     narrator::stop();
@@ -20090,12 +20109,12 @@ impl Loading {
     }
     /// The menu bundle arrived: rebuild the loading screen with the real atlas
     /// and title panorama.
-    fn set_ui(&mut self, gui: UiResources, root: PathBuf) {
+    fn set_ui(&mut self, mut gui: UiResources, root: PathBuf) {
         log::info!(
             "Horizon: loading the title artwork after {} ms",
             self.started.elapsed().as_millis()
         );
-        self.menu.set_root(root, &self.settings);
+        self.menu.set_root(root, &self.settings, gui.sounds.take());
         self.gui = Some(gui);
         horizon_client::ui_theme::reset_atlas();
         self.apply_menu_settings();
@@ -20306,7 +20325,8 @@ impl Loading {
             renderer_ms,
             game_ms
         );
-        Ok(Some(split::Split::new(game)))
+        let res: &'static Arc<Resources> = Box::leak(Box::new(game.res.clone()));
+        Ok(Some(split::Split::new(game, res)))
     }
 }
 
