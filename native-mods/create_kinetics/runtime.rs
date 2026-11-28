@@ -16939,7 +16939,7 @@ fn point_put(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: ItemStack) -
             match arm_point_kind(game, behind) {
                 Some(PointKind::Funnel) | None => {
                     let name = left.item.to_string();
-                    let put = funnel_deliver(game, behind, &name, left.count, direction_of(facing), false);
+                    let put = funnel_deliver(game, behind, &name, left.count, direction_of(facing), false, None);
                     left.count -= put.min(left.count);
                 }
                 Some(k) => return point_put(game, k, behind, left),
