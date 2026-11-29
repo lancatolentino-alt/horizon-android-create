@@ -108,7 +108,7 @@ impl ResourceSource for std::path::PathBuf {
 }
 
 /// DeprecatedTranslationsInfo.applyToMap: drop removed keys, then move each
-/// renamed key's text to its new key (a missing old key removes the new one).
+/// renamed key's text to its new key (a missing old key leaves the new one alone).
 pub fn apply_deprecated(map: &mut HashMap<String, String>, json: &[u8]) {
     let Ok(info) = serde_json::from_slice::<serde_json::Value>(json) else {
         return;
@@ -124,9 +124,9 @@ pub fn apply_deprecated(map: &mut HashMap<String, String>, json: &[u8]) {
             Some(value) => {
                 map.insert(to.to_owned(), value);
             }
-            None => {
-                map.remove(to);
-            }
+            // The old key is gone because the language file already uses the new one:
+            // keep it (removing it left menus showing raw keys).
+            None => {}
         }
     }
 }
