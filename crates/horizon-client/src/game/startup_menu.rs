@@ -125,6 +125,11 @@ impl StartupMenu {
         settings: &Settings,
         sounds: Option<horizon_client::sound_events::SoundRegistry>,
     ) {
+        horizon_client::ui::load_metadata(&root);
+        horizon_client::lang::set(horizon_client::lang::Language::load(
+            &[&root],
+            &settings.language,
+        ));
         self.root = root;
         #[cfg(target_os = "android")]
         if self.audio.is_none() {
