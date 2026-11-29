@@ -14,6 +14,10 @@ on:
         description: Also build ARMv7, x86 and x86_64
         type: boolean
         default: false
+      touch_controls:
+        description: Add Mojang's Bedrock touch-control textures (personal use only; keep the repo and artifact private)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -208,6 +212,19 @@ jobs:
           grep -o '"name": *"[^"]*freetype[^"]*"' "$mc"/versions/26.3/*.json .local/minecraft/26.3/manifest.json 2>&1 || true
           echo "== lwjgl dirs on disk =="; ls "$mc/libraries/org/lwjgl" 2>&1 || true
           ls -R "$mc/libraries/org/lwjgl/lwjgl-freetype" 2>&1 | head -20 || true
+      - name: Add touch-control textures (opt-in, personal use)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.touch_controls }}
+        run: |
+          python3 tools/android_bedrock_controls.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/android_build.py')
+          s = p.read_text()
+          old = "    if args.public:\n        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, "    if args.public and not os.environ.get('HORIZON_DEV_CONTROLS'):\n        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)"))
+          PY
+          echo "HORIZON_DEV_CONTROLS=1" >> "$GITHUB_ENV"
       - name: Build optimized public dev APK
         env:
           ABI: ${{ matrix.abi }}
