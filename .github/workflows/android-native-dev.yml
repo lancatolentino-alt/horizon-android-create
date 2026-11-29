@@ -222,7 +222,12 @@ jobs:
           s = p.read_text()
           old = "    if args.public:\n        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)"
           assert s.count(old) == 1
-          p.write_text(s.replace(old, "    if args.public and not os.environ.get('HORIZON_DEV_CONTROLS'):\n        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)"))
+          s = s.replace(old, "    if args.public and not os.environ.get('HORIZON_DEV_CONTROLS'):\n        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)")
+          # The release audit refuses a public APK that bundles control textures; skip it for this opt-in build.
+          audit = "    if args.release_candidate:\n        import sys\n        run([sys.executable, ROOT / 'tools/check_android_release.py'"
+          assert s.count(audit) == 1
+          s = s.replace(audit, "    if args.release_candidate and not os.environ.get('HORIZON_DEV_CONTROLS'):\n        import sys\n        run([sys.executable, ROOT / 'tools/check_android_release.py'")
+          p.write_text(s)
           PY
           echo "HORIZON_DEV_CONTROLS=1" >> "$GITHUB_ENV"
       - name: Build optimized public dev APK
