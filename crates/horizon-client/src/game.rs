@@ -14960,6 +14960,22 @@ impl Game<'_> {
             self.pad.touch.break_progress = self.touch_mining_progress();
             self.pad.touch.draw(&mut hud, &self.gui.atlas);
         }
+        // The GoyControl joystick and buttons are drawn by `draw_goy_hud` (the title menu already
+        // does this; `TouchControls::draw` skips them once `goy_rendered_by_ui` is set).
+        #[cfg(target_os = "android")]
+        if self.pad.touch.editor.is_none()
+            && (crate::touch_visible() || self.settings.keypad.enabled)
+            && (!self.pad_in_menu() || self.android_inventory_controls())
+        {
+            self.pad.touch.goy_rendered_by_ui = true;
+            horizon_client::touch_ui::draw_goy_hud(
+                &self.pad.touch,
+                &mut hud,
+                &self.gui.atlas,
+                self.pad_in_menu(),
+                self.pad.touch_ui.virtual_mouse,
+            );
+        }
         #[cfg(target_os = "android")]
         {
             if (crate::touch_visible() || self.settings.keypad.enabled)
