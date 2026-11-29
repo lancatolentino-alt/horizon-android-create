@@ -14941,6 +14941,11 @@ impl Game<'_> {
                 self.settings.keypad.enabled && self.pad.touch.editor.is_none();
         }
         #[cfg(target_os = "android")]
+        self.pad.touch.update_visibility(
+            crate::touch_visible() || self.settings.keypad.enabled,
+            1.0 / 60.0,
+        );
+        #[cfg(target_os = "android")]
         if self.pad.touch.editor.is_some()
             || ((crate::touch_visible() || self.settings.keypad.enabled)
                 && (!self.pad_in_menu() || self.android_inventory_controls()))
