@@ -445,6 +445,9 @@ struct NewBlock<'a> {
     /// The template's item, if it has one.
     item: Option<String>,
     shapes: Option<Vec<VoxelShape>>,
+    /// Shapes keyed by a property the block declares itself (`state_properties`), the
+    /// template having none to read: the property's name and each value's shape.
+    shape_values: Option<(String, BTreeMap<String, VoxelShape>)>,
     default: u32,
     /// The declared state properties' combinations, every property at its
     /// default first (one empty combination when the block declares none):
@@ -687,7 +690,11 @@ impl<'a> Plan<'a> {
                 if let Some(base) = &decl.decays_to {
                     horizon_world::level::register_block_link(&decl.id, base);
                 }
-                let shapes = if let Some(spec) = &decl.shapes {
+                let shapes = if let Some(spec) = decl
+                    .shapes
+                    .as_ref()
+                    .filter(|s| !decl.state_properties.contains_key(&s.property))
+                {
                     let Some(J::Arr(rows)) = facts.get("states") else {
                         unreachable!()
                     };
@@ -837,11 +844,42 @@ impl<'a> Plan<'a> {
                     }
                     wanted_sounds.push(s.clone());
                 }
+                let shape_values = match &decl.shapes {
+                    Some(spec) if decl.state_properties.contains_key(&spec.property) => {
+                        let mut by_value = BTreeMap::new();
+                        for (value, boxes) in &spec.values {
+                            let mut shape = VoxelShape::empty();
+                            for b in boxes {
+                                let part = VoxelShape::from_box(Aabb::new(
+                                    Vec3::new(b[0], b[1], b[2]),
+                                    Vec3::new(b[3], b[4], b[5]),
+                                ))?;
+                                shape = shape.join_unoptimized(&part, ShapeOp::OR)?;
+                            }
+                            by_value.insert(value.clone(), shape);
+                        }
+                        for combo in &combos {
+                            let known = combo
+                                .iter()
+                                .any(|(k, v)| *k == spec.property && by_value.contains_key(v));
+                            if !known {
+                                return Err(format!(
+                                    "{}: no shape for a {} value",
+                                    decl.id, spec.property
+                                )
+                                .into());
+                            }
+                        }
+                        Some((spec.property.clone(), by_value))
+                    }
+                    _ => None,
+                };
                 blocks.push(NewBlock {
                     decl,
                     rename,
                     item: None,
                     shapes,
+                    shape_values,
                     default,
                     combos,
                 });
@@ -1019,8 +1057,15 @@ impl<'a> Plan<'a> {
                         row.set("item", J::Str("minecraft:air".into()));
                     }
                     self.override_gameplay(b, &mut row);
-                    if let Some(shapes) = &b.shapes {
-                        let shape = &shapes[t];
+                    let shape = match (&b.shapes, &b.shape_values) {
+                        (Some(shapes), _) => Some(&shapes[t]),
+                        (None, Some((property, by_value))) => combo
+                            .iter()
+                            .find(|(k, _)| k == property)
+                            .and_then(|(_, v)| by_value.get(v)),
+                        _ => None,
+                    };
+                    if let Some(shape) = shape {
                         let boxes = shape
                             .boxes()
                             .iter()
@@ -1367,6 +1412,25 @@ impl<'a> Plan<'a> {
             return Err("collision table has no shapes".into());
         };
         for block in &self.blocks {
+            if let Some((property, by_value)) = &block.shape_values {
+                // One shape per value, shared by every state that has it.
+                let mut ids = BTreeMap::new();
+                for (n, (_, combo)) in block.state_combinations().enumerate() {
+                    let Some(value) = combo.iter().find(|(k, _)| k == property).map(|(_, v)| v)
+                    else {
+                        continue;
+                    };
+                    let Some(shape) = by_value.get(value) else {
+                        continue;
+                    };
+                    let id = *ids.entry(value.clone()).or_insert_with(|| {
+                        let id = entries.len() as i32;
+                        entries.push(encode_shape(shape));
+                        id
+                    });
+                    indices.push((block.rename.first as usize + n, id));
+                }
+            }
             if let Some(shapes) = &block.shapes {
                 let fanout = block.combos.len();
                 for (i, shape) in shapes.iter().enumerate() {

@@ -14946,6 +14946,26 @@ impl Game<'_> {
             1.0 / 60.0,
         );
         #[cfg(target_os = "android")]
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static FRAMES: AtomicU32 = AtomicU32::new(0);
+            if FRAMES.fetch_add(1, Ordering::Relaxed) % 300 == 0 {
+                let t = &self.pad.touch;
+                log::info!(
+                    "touch-diag: visible={} keypad={} pad_in_menu={} editor={} scale={:.2} goy_ui={} goy_style={} move_shown={} move_opacity={:.2}",
+                    crate::touch_visible(),
+                    self.settings.keypad.enabled,
+                    self.pad_in_menu(),
+                    t.editor.is_some(),
+                    t.hud_opacity_scale,
+                    t.goy_rendered_by_ui,
+                    t.settings.control_style == horizon_client::touch::ControlStyle::GoyControl,
+                    t.visible_for_state(horizon_client::touch::Control::Move, false),
+                    t.opacity(horizon_client::touch::Control::Move),
+                );
+            }
+        }
+        #[cfg(target_os = "android")]
         if self.pad.touch.editor.is_some()
             || ((crate::touch_visible() || self.settings.keypad.enabled)
                 && (!self.pad_in_menu() || self.android_inventory_controls()))
