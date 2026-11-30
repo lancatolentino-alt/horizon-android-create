@@ -44,6 +44,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
           persist-credentials: false
+      - name: Apply source overlay (android-overlay.zip)
+        run: |
+          if [ -f android-overlay.zip ]; then
+            unzip -o android-overlay.zip
+            echo "Applied android-overlay.zip"
+          else
+            echo "No android-overlay.zip in the repo root; building the branch as it is."
+          fi
       - name: Restore the saved dev signing key
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -202,6 +210,55 @@ jobs:
               --minecraft-dir "$PWD/.local/android/minecraft" \
               --server-jar "$PWD/.local/android/minecraft/versions/26.3/26.3-server.jar"
           fi
+      - name: Inspect Minecraft language files
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          raw = ['createWorld.tab.game.title', 'selectWorld.gameRules', 'options.generic_value',
+                 'options.on', 'menu.game', 'gui.advancements', 'key.keyboard.space',
+                 'multiplayer.downloadingTerrain']
+          ok = ['selectWorld.create', 'gui.cancel', 'gui.back']
+          def report(label, data):
+              try:
+                  d = json.loads(data)
+              except Exception as e:
+                  print(label, 'NOT JSON:', e); return None
+              odd = [k for k, v in d.items() if not isinstance(v, str)]
+              print(f'{label}: {len(d)} keys, {len(data)} bytes, {len(odd)} non-string values {odd[:5]}')
+              print('   raw-in-game keys present:', {k: (k in d) for k in raw})
+              print('   ok-in-game keys present: ', {k: (k in d) for k in ok})
+              return d
+          jar = Path('.local/android/minecraft/versions/26.3/26.3.jar')
+          if jar.is_file():
+              with zipfile.ZipFile(jar) as z:
+                  names = [n for n in z.namelist() if '/lang/' in n]
+                  print('jar lang files:', names[:10])
+                  if 'assets/minecraft/lang/en_us.json' in names:
+                      report('JAR en_us', z.read('assets/minecraft/lang/en_us.json'))
+          prepared = Path('.local/horizon-client/26.3/assets/minecraft/lang')
+          en = prepared / 'en_us.json'
+          print('prepared en_us exists:', en.is_file())
+          en_map = report('PREPARED en_us', en.read_bytes()) if en.is_file() else None
+          dep = prepared / 'deprecated.json'
+          if dep.is_file():
+              info = json.loads(dep.read_text())
+              removed, renamed = info.get('removed', []), info.get('renamed', {})
+              print(f'deprecated.json: {len(removed)} removed, {len(renamed)} renamed')
+              targets = set(renamed.values())
+              print('   raw keys that are rename targets:', [k for k in raw if k in targets])
+              print('   raw keys that are in removed:', [k for k in raw if k in removed])
+              if en_map is not None:
+                  gone = [t for f, t in renamed.items() if f not in en_map and t in en_map]
+                  print(f'   keys the old rule would delete (old missing, new present): {len(gone)}', gone[:8])
+          else:
+              print('no deprecated.json')
+          idx = Path('.local/android/minecraft/assets/indexes/34.json')
+          if idx.is_file():
+              o = json.loads(idx.read_text())['objects']
+              print('index lang entries:', [k for k in o if k.startswith('minecraft/lang/en')][:5])
+          PY
       - name: Diagnose missing Minecraft library
         if: failure()
         run: |
