@@ -114,7 +114,21 @@ impl StateTable {
                 end += 1;
             }
             let count = (end - index) as u32;
-            let names: Vec<&String> = first.properties.keys().collect();
+            // A mod's block adds properties after its template's, so the slowest-changing
+            // property is not always the first by name: order them by where each first changes.
+            let mut names: Vec<&String> = first.properties.keys().collect();
+            names.sort_by_key(|name| {
+                let at = (1..count)
+                    .find(|offset| {
+                        registry
+                            .state(BlockStateId(index as u32 + offset))
+                            .unwrap()
+                            .properties[*name]
+                            != first.properties[*name]
+                    })
+                    .unwrap_or(count);
+                std::cmp::Reverse(at)
+            });
             let mut slots = Vec::with_capacity(names.len());
             let mut stride = count;
             for name in &names {
