@@ -131,6 +131,23 @@ pub fn apply_deprecated(map: &mut HashMap<String, String>, json: &[u8]) {
     }
 }
 
+/// A language file's entries. Strict string-to-string first; if the file holds anything else
+/// (a number, a list, an object), keep every string entry instead of dropping the whole file,
+/// which left every menu showing raw keys.
+fn parse_entries(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    if let Ok(entries) = serde_json::from_slice::<HashMap<String, String>>(bytes) {
+        return Some(entries);
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    Some(
+        object
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+            .collect(),
+    )
+}
+
 impl Language {
     /// ClientLanguage.loadFrom: en_us first, then the selected language, each
     /// from every namespace and every source in priority order (later sources
@@ -156,7 +173,7 @@ impl Language {
                     else {
                         continue;
                     };
-                    if let Ok(entries) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
+                    if let Some(entries) = parse_entries(&bytes) {
                         map.extend(entries);
                     }
                 }
