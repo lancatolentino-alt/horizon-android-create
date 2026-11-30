@@ -14940,6 +14940,13 @@ impl Game<'_> {
             self.pad.touch.auxiliary_only =
                 self.settings.keypad.enabled && self.pad.touch.editor.is_none();
         }
+        // The controls came from the title menu with `in_menu` still set; the world must clear it
+        // every frame (the newer code does), else the in-game buttons count as hidden.
+        #[cfg(target_os = "android")]
+        {
+            let in_menu = self.pad_in_menu();
+            self.pad.touch.in_menu = in_menu;
+        }
         #[cfg(target_os = "android")]
         self.pad.touch.update_visibility(
             crate::touch_visible() || self.settings.keypad.enabled,
@@ -14952,10 +14959,11 @@ impl Game<'_> {
             if FRAMES.fetch_add(1, Ordering::Relaxed) % 300 == 0 {
                 let t = &self.pad.touch;
                 log::info!(
-                    "touch-diag: visible={} keypad={} pad_in_menu={} editor={} scale={:.2} goy_ui={} goy_style={} move_shown={} move_opacity={:.2}",
+                    "touch-diag: visible={} keypad={} pad_in_menu={} tc_in_menu={} editor={} scale={:.2} goy_ui={} goy_style={} move_shown={} move_opacity={:.2}",
                     crate::touch_visible(),
                     self.settings.keypad.enabled,
                     self.pad_in_menu(),
+                    t.in_menu,
                     t.editor.is_some(),
                     t.hud_opacity_scale,
                     t.goy_rendered_by_ui,
