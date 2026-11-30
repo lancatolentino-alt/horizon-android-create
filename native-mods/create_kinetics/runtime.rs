@@ -1110,6 +1110,29 @@ fn tunnel_end_cap(game: &Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Option<bool
     None
 }
 
+// The side faces of a brass tunnel that have an output: the arm of a T or the two of the cross, where a flap hangs
+// (BrassTunnelBlockEntity.isValidFaceForFilter: `sides.contains(side)`). Only those faces have a filter box; the
+// other face of a T, the faces of a straight tunnel and every face of a tunnel with no belt under it have none.
+// `axis` is the side axis; index 0 is the low face, 1 the high one.
+fn tunnel_filter_sides(game: &Game<'_>, pos: [i32; 3], axis: usize) -> [bool; 2] {
+    let shape = game.native_block_property(pos, "shape").map(|v| v.to_string()).unwrap_or_default();
+    let mut out = [false; 2];
+    if shape != "t_left" && shape != "t_right" && shape != "cross" {
+        return out;
+    }
+    for (i, sign) in [-1i32, 1].into_iter().enumerate() {
+        let mut side = [0i32; 3];
+        side[axis] = sign;
+        if tunnel_end_cap(game, pos, side).is_some() {
+            continue;
+        }
+        // b6 of Create: the direction is positive, flipped when the axis is z
+        let b6 = (sign > 0) ^ (axis == 2);
+        out[i] = shape == "cross" || (shape == "t_left" && !b6) || (shape == "t_right" && b6);
+    }
+    out
+}
+
 fn tunnel_shape(game: &mut Game<'_>, pos: [i32; 3], axis: usize) -> &'static str {
     // `axis` is the side axis (across the belt). With no belt (or depot) under it the tunnel is only its brass
     // plate; on one it takes Create's states.
@@ -1284,6 +1307,11 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
         return;
     }
     if held == Some("create:wrench") {
+        // the mode is a value box on top of the tunnel: the wrench changes it only when aimed at that box, not
+        // from the sides or anywhere else on the block
+        if !filter_slot_aimed(game, pos, "create:brass_tunnel").map_or(false, |s| s.top) {
+            return;
+        }
         let next = game
             .native_with_mod_block_entity(pos, |e| {
                 let next = (get_int(&e.nbt, "mode", 0) + 1) % 6;
@@ -1307,6 +1335,10 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
     } else {
         return;
     };
+    // only a face that has an output has a filter
+    if !tunnel_filter_sides(game, pos, axis)[side] {
+        return;
+    }
     let key = format!("fl{}", side);
     let item = if clear { String::new() } else { held.unwrap_or("").to_string() };
     let had = game
@@ -1535,7 +1567,11 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
     }
     if state_is_brass_tunnel(game, state) {
         // the filters of the brass tunnel sit on its two faces along the axis, 13/16 up (BrassTunnelFilterSlot)
+        let active = tunnel_filter_sides(game, pos, axis);
         for side in 0..2usize {
+            if !active[side] {
+                continue;
+            }
             let flt = get_text(&entity.nbt, &format!("fl{}", side));
             let mut face = [0i32; 3];
             face[axis] = if side == 0 { -1 } else { 1 };
@@ -2441,7 +2477,9 @@ fn mixer_submit(
     // down in the first fifth of the run, hold, up in the last fifth
     let lift = (mp.min(MIX_UNITS as f64 - mp) / 20.0).clamp(0.0, 1.0);
     let eased = lift * lift * (3.0 - 2.0 * lift);
-    let drop = (eased * 1.3) as f32;
+    // Create's getRenderedHeadOffset: the pole and head hang 7/16 below the block even when idle, and
+    // go one more block down while the run goes (so the whisk reaches into the basin, not above it)
+    let drop = (eased * 1.0 + 7.0 / 16.0) as f32;
     draw.push();
     draw.translate([0.0, -drop, 0.0]);
     game.native_draw_block(draw, "create:mixer_pole_part", &[]);
@@ -12124,9 +12162,10 @@ pub fn submit(
         let face = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string())).unwrap_or([0, 1, 0]);
         let on_belt = game.native_block_state_property(state, "on_belt").map(|v| v.to_string() == "true").unwrap_or(false);
         if face[1] == 0 && !on_belt {
-            // a horizontal funnel's filter frame is the front plate, 12/16 along the block from its open side
+            // a horizontal funnel's filter hangs in its open mouth, in front of the sloping lid of the model (a
+            // little further back it stood inside the lid and could not be seen from any side)
             let flt = get_text(&entity.nbt, "flt");
-            filter_item_draw_at(game, draw, &flt, face, false, Some(0.56), Some(-0.16));
+            filter_item_draw_at(game, draw, &flt, face, false, Some(FUNNEL_SLOT_Y), Some(FUNNEL_SLOT_OUT));
         } else {
             filter_box_submit_at(game, face, true, None, entity, draw);
         }
@@ -12417,7 +12456,14 @@ pub fn submit(
                 draw.push();
                 draw.translate([at[0] + o[0], at[1] + o[1], at[2] + o[2]]);
                 // on a slope the item leans with it: the belt rises (or falls) along its front
-                if slope == "upward" || slope == "downward" {
+                // (Create's BeltRenderer: only where the belt really rises, so not on the flat first half
+                // block of the start piece or the flat last half block of the end piece)
+                let on_ramp = match part.as_str() {
+                    "start" => p >= 0.5,
+                    "end" => p <= 0.5,
+                    _ => true,
+                };
+                if (slope == "upward" || slope == "downward") && on_ramp {
                     let lean = if slope == "upward" { BELT_SLOPE_LEAN } else { -BELT_SLOPE_LEAN };
                     draw.rotate_about([-front[2] as f32, 0.0, front[0] as f32], lean, [0.0, 0.0, 0.0]);
                 }
@@ -12736,6 +12782,9 @@ fn bearing_submit(
     half_shaft(game, pos, neg(front), speed, draw);
     // a contraption held by a breaking drill or a storage interface stands still while the shaft turns
     let stalled = get_int(&entity.nbt, "stl", 0) == 1 && get_int(&entity.nbt, "run", 0) == 1;
+    // what the shaft turns at: the drills and saws on the contraption keep spinning while it stands still
+    // (Create stalls the contraption, not the actors' own kinetics), so they use this and not `speed`
+    let drive = speed;
     let speed = if stalled { 0.0 } else { speed };
     let plate = if block == "create:windmill_bearing" {
         "create:windmill_bearing_top_part"
@@ -12746,6 +12795,13 @@ fn bearing_submit(
     let mut about = [0.0f32; 3];
     about[axis] = 1.0;
     if !running {
+        // what the client kept of the last run is forgotten, so the next run starts from the angle the
+        // server starts it at (a new run of the same blocks otherwise went on from where the last one ended)
+        if let Ok(mut guard) = SHOWN.lock() {
+            if let Some(map) = guard.as_mut() {
+                map.remove(&pos);
+            }
+        }
         game.native_draw_block(draw, plate, &[("facing", f.as_str())]);
         if speed == 0.0 {
             draw.keep();
@@ -12808,7 +12864,7 @@ fn bearing_submit(
             let prop = |k: &str, d: &str| -> String {
                 m.props.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_else(|| d.to_string())
             };
-            let mode = if shown.speed != 0.0 { "active" } else { "inactive" };
+            let mode = if drive != 0.0 { "active" } else { "inactive" };
             let first = prop("axis_along_first", "false");
             let flipped = prop("flipped", "false");
             let face = prop("facing", "north");
@@ -12818,13 +12874,13 @@ fn bearing_submit(
                 &[("axis_along_first", first.as_str()), ("facing", face.as_str()), ("flipped", flipped.as_str()), ("mode", mode)],
             );
         }
-        if m.name == DRILL_BLOCK && shown.speed != 0.0 {
+        if m.name == DRILL_BLOCK && drive != 0.0 {
             if let Some(face) = m.props.iter().find(|(k, _)| k == "facing") {
                 if let Some(front) = parse_dir(&face.1) {
                     let mut about = [0.0f32; 3];
                     about[axis_of(front)] = 1.0;
                     draw.push();
-                    draw.rotate_about(about, (t * 20.0 % 360.0) as f32, [0.5, 0.5, 0.5]);
+                    draw.rotate_about(about, ((t * drive * 0.3) % 360.0) as f32, [0.5, 0.5, 0.5]);
                     game.native_draw_block(draw, "create:drill_head_part", &[("facing", face.1.as_str())]);
                     draw.pop();
                 }
@@ -12852,7 +12908,7 @@ fn bearing_submit(
         let hit = game.native_block([n[0], n[1], n[2]]);
         crumbs(game, draw, &hit, [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5], 6, pos[0] * 31 + pos[2] + 7 + k as i32);
     }
-    if speed == 0.0 && crk.is_empty() {
+    if drive == 0.0 && crk.is_empty() {
         draw.keep();
     }
 }
@@ -14192,20 +14248,20 @@ fn fan_item(game: &mut Game<'_>, id: u32, kind: u8) {
         return;
     };
     remember(None);
+    // The item entity is removed (the way every other machine here takes one: count 0) and what came out is
+    // dropped in its place. Only the count of an entity is ever changed through native_set_item_entity, so
+    // turning one stack into another kind of item that way made the item just vanish.
     let dim = game.dim.id().to_string();
-    let mut it = results.into_iter();
-    match it.next() {
-        Some(first) => {
-            let _ = game.native_set_item_entity(&dim, id, first);
-        }
-        None => {
-            let mut gone = stack;
-            gone.count = 0;
-            let _ = game.native_set_item_entity(&dim, id, gone);
-        }
+    let mut gone = stack;
+    gone.count = 0;
+    if !game.native_set_item_entity(&dim, id, gone) {
+        // not taken: try again next tick rather than make a second copy
+        remember(Some((kind, 1)));
+        return;
     }
-    for rest in it {
-        game.spawn_item(rest, at, motion, 10);
+    let lift = [motion[0], motion[1].max(0.1), motion[2]];
+    for out in results {
+        game.spawn_item(out, at, lift, 10);
     }
 }
 
@@ -15426,7 +15482,8 @@ fn filter_item_draw_at(game: &Game<'_>, draw: &mut BlockEntityDraw, flt: &str, f
     let stack = ItemStack { item: Arc::from(flt), count: 1, damage: 0, extra: None };
     draw.push();
     // a vertical funnel is only 10/16 tall: its frame square is at that height, not on the block face
-    let reach = if face[1] == 1 && funnel_top_frame { 0.635 - 0.5 } else { 0.505 };
+    // (a funnel that points down hangs from the ceiling, so its frame is 0.135 under the middle, not at the floor)
+    let reach = if face[1] != 0 && funnel_top_frame { 0.14 } else { 0.505 };
     let side = depth.unwrap_or(0.505);
     let mut at = [0.5 + face[0] as f32 * side, 0.5 + face[1] as f32 * reach, 0.5 + face[2] as f32 * side];
     if face[1] == 0 {
@@ -15466,6 +15523,10 @@ struct FilterSlot {
 }
 
 const SLOT_HALF: f64 = 0.25;
+// Where the filter of a horizontal brass funnel hangs: how far from the middle of the block towards its open
+// side, and how high.
+const FUNNEL_SLOT_OUT: f32 = 0.2;
+const FUNNEL_SLOT_Y: f32 = 0.5;
 
 // The slots of the block at `pos`: a brass funnel has one (on its front frame, or on its top or bottom if it
 // stands upright), a smart chute one on each of its four sides, 11/16 up; a brass tunnel one on each face along its
@@ -15485,12 +15546,21 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
         } else if on_belt {
             at(0.5 + f64::from(f[0]) * 0.5, 0.5, 0.5 + f64::from(f[2]) * 0.5)
         } else {
-            at(0.5 - f64::from(f[0]) * 0.16, 0.56, 0.5 - f64::from(f[2]) * 0.16)
+            at(0.5 + f64::from(f[0]) * f64::from(FUNNEL_SLOT_OUT), f64::from(FUNNEL_SLOT_Y), 0.5 + f64::from(f[2]) * f64::from(FUNNEL_SLOT_OUT))
         };
         out.push(FilterSlot { center: c, normal: f, top: false });
     } else if name == "create:brass_tunnel" {
+        // with no belt under it a tunnel is only its plate: no filters and no mode box
+        let closed = game.native_block_property(pos, "shape").map(|v| v.to_string() == "closed").unwrap_or(false);
+        if closed {
+            return out;
+        }
         if let Some(axis) = game.native_block_property(pos, "axis").and_then(|v| tunnel_side_axis(&v.to_string())) {
-            for sign in [-1, 1] {
+            let active = tunnel_filter_sides(game, pos, axis);
+            for (i, sign) in [-1, 1].into_iter().enumerate() {
+                if !active[i] {
+                    continue;
+                }
                 let mut n = [0i32; 3];
                 n[axis] = sign;
                 out.push(FilterSlot { center: at(0.5 + f64::from(n[0]) * 0.5, 13.0 / 16.0, 0.5 + f64::from(n[2]) * 0.5), normal: n, top: false });
