@@ -15904,8 +15904,7 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
     } else if on_belt {
         vec![(facing, 0.042, 0.75, true)]
     } else {
-        // off a belt the funnel's slot stands straight (only a belt funnel's leans back)
-        vec![(facing, 0.034, 12.2 / 16.0, false)]
+        vec![(facing, 0.034, 12.2 / 16.0, true)]
     }
 }
 
