@@ -2139,7 +2139,7 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     if extracting {
         if let Some((item, count)) = storage_take(game, attached, amount, direction_of(facing), &filter) {
             // What the funnel cannot hand on drops where its flaps hang (a horizontal funnel's flaps are 0.094 behind
-            // the middle of the block, in the open side) and pushes out through them; a vertical funnel drops its
+            // the middle of the block, in the open side) and falls straight down; a vertical funnel drops its
             // item straight out of its opening.
             let out = if facing[1] == 0 {
                 (
@@ -2148,7 +2148,8 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                         f64::from(pos[1]) + 0.3,
                         f64::from(pos[2]) + 0.5 - f64::from(facing[2]) * 0.094,
                     ],
-                    [f64::from(facing[0]) * 0.12, 0.0, f64::from(facing[2]) * 0.12],
+                    // it falls straight down, not out to the side
+                    [0.0, 0.0, 0.0],
                 )
             } else {
                 (
@@ -7332,6 +7333,34 @@ fn sneaking(game: &Game<'_>) -> bool {
 // Turns a block to its next orientation: an axis goes x, y, z; a facing goes round all six ways; a valve or a
 // saw (a facing with the axis_along_first flag) goes through all twelve. True when something changed.
 fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
+    // a piston with its arm out, or a pole that is part of that arm, cannot be turned
+    if name == "create:mechanical_piston" || name == "create:sticky_mechanical_piston" {
+        let ext = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "pext", 0)).unwrap_or(0);
+        if ext > 0 {
+            say(game, "Create: the piston has to be pulled back before it can be turned");
+            return false;
+        }
+    }
+    if name == PISTON_POLE {
+        if let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) {
+            for k in 1..=(PISTON_MAX_POLES + 1) {
+                let c = pcell(pos, f, -k);
+                if pole_aligned(game, c, axis_of(f)) {
+                    continue;
+                }
+                let is_piston = matches!(kind_of(&game.native_block(c).to_string()), Some(Kind::Piston));
+                let same = game.native_block_property(c, "facing").and_then(|v| parse_dir(&v)) == Some(f);
+                if is_piston && same {
+                    let ext = game.native_with_mod_block_entity(c, |e| get_int(&e.nbt, "pext", 0)).unwrap_or(0);
+                    if ext > 0 {
+                        say(game, "Create: this pole is part of an extended piston");
+                        return false;
+                    }
+                }
+                break;
+            }
+        }
+    }
     if name == "create:belt" {
         let part = game.native_block_property(pos, "part").map(|v| v.to_string()).unwrap_or_default();
         if part == "pulley" {
@@ -11649,6 +11678,11 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         if let Some(p) = get_parent(&entity.nbt) {
             c.insert(JavaString::from("parent"), Tag::IntArray(p.to_vec()));
         }
+        // a piston draws its gliding head from these
+        put_int(&mut c, "pext", get_int(&entity.nbt, "pext", 0));
+        put_f32(&mut c, "ppg", get_f32(&entity.nbt, "ppg"));
+        put_int(&mut c, "psm", get_int(&entity.nbt, "psm", 0));
+        put_int(&mut c, "pmv", get_int(&entity.nbt, "pmv", 0));
         put_f32(&mut c, "pp", get_f32(&entity.nbt, "pp"));
         put_f32(&mut c, "mp", get_f32(&entity.nbt, "mp"));
         put_f32(&mut c, "hl", get_f32(&entity.nbt, "hl"));
@@ -12239,6 +12273,9 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if me.kind == Kind::Pump && held_item.is_none() && fresh_click(game, pos) {
         pump_info(game, pos, &me);
     }
+    if me.kind == Kind::Piston && held_item.is_none() && fresh_click(game, pos) {
+        piston_info(game, pos, &me);
+    }
     if me.kind == Kind::Handle {
         let now = game.ticks as i32;
         let until = now.wrapping_add(CRANK_TICKS);
@@ -12695,6 +12732,11 @@ pub fn submit(
                     draw.rotate_about([-front[2] as f32, 0.0, front[0] as f32], lean, [0.0, 0.0, 0.0]);
                 }
                 if !is_block {
+                    // a flat item on a slope would lie in the belt's own surface and vanish into it: it rides a little
+                    // above it (along the up of the leaned item)
+                    if slope == "upward" || slope == "downward" {
+                        draw.translate([0.0, 0.04, 0.0]);
+                    }
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
                 game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (b.p * 100.0) as i32 ^ (k as i32));
@@ -12846,7 +12888,45 @@ pub fn submit(
         node.first = first;
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         through_shaft(game, pos, node.chain_axis(), speed, draw);
-        if speed == 0.0 {
+        let smooth = get_int(&entity.nbt, "psm", 0) == 1;
+        if smooth {
+            // the head glides: it is drawn here, between the whole blocks, with the pole that follows it
+            let ext = get_int(&entity.nbt, "pext", 0);
+            let mut prog = get_f32(&entity.nbt, "ppg").clamp(0.0, 1.0);
+            if get_int(&entity.nbt, "pmv", 0) == 1 {
+                let sign = if front[axis_of(front)] < 0 { -1.0f32 } else { 1.0f32 };
+                let rate = (speed as f32 * sign / 512.0).clamp(-0.49, 0.49);
+                prog = (prog + rate * draw.partial as f32).clamp(0.0, 1.0);
+            }
+            let face = dir_name(front);
+            let ty = if block == "create:sticky_mechanical_piston" { "sticky" } else { "normal" };
+            let d = [front[0] as f32, front[1] as f32, front[2] as f32];
+            if ext >= 1 && prog > 0.01 {
+                // the pole between the head block that stands (unseen) and the head
+                let pl = [
+                    if front[0] < 0 { 1.0f32 } else { 0.0 },
+                    if front[1] < 0 { 1.0f32 } else { 0.0 },
+                    if front[2] < 0 { 1.0f32 } else { 0.0 },
+                ];
+                let sc = [
+                    if front[0] != 0 { prog } else { 1.0 },
+                    if front[1] != 0 { prog } else { 1.0 },
+                    if front[2] != 0 { prog } else { 1.0 },
+                ];
+                draw.push();
+                draw.translate([d[0] * ext as f32, d[1] * ext as f32, d[2] * ext as f32]);
+                draw.translate(pl);
+                draw.scale(sc);
+                draw.translate([-pl[0], -pl[1], -pl[2]]);
+                game.native_draw_block(draw, "create:piston_extension_pole", &[("facing", face)]);
+                draw.pop();
+            }
+            let e = ext as f32 + prog;
+            draw.push();
+            draw.translate([d[0] * e, d[1] * e, d[2] * e]);
+            game.native_draw_block(draw, "create:mechanical_piston_head", &[("facing", face), ("type", ty), ("hidden", "false")]);
+            draw.pop();
+        } else if speed == 0.0 {
             draw.keep();
         }
         return;
@@ -15824,7 +15904,8 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
     } else if on_belt {
         vec![(facing, 0.042, 0.75, true)]
     } else {
-        vec![(facing, 0.034, 12.2 / 16.0, true)]
+        // off a belt the funnel's slot stands straight (only a belt funnel's leans back)
+        vec![(facing, 0.034, 12.2 / 16.0, false)]
     }
 }
 
@@ -18383,8 +18464,10 @@ fn seq_press(nbt: &mut Compound, id: i32) {
 // Create's pistons: poles behind the piston give its range (one block each, at most 64); the head moves out
 // along the facing pushing the blocks in front of it (the line ahead and what is glued to it) and, sticky,
 // pulls what is attached to it back. The rotation moves it rpm / 512 blocks a tick (at most half a block), the
-// direction by the sign of the rotation. Here the arm moves one whole block at a time, as real blocks: a pole
-// takes the place of the head and the head moves on, so what stands on it is always on solid blocks. A block
+// direction by the sign of the rotation. The blocks of the arm are real and step one block at a time (a pole
+// takes the place of the head and the head moves on); between the steps the head glides, drawn by the piston with
+// the head block hidden, and an unseen shulker carries whoever stands on an upward head. With a block ahead to
+// push, the head steps from block to block. A block
 // that cannot be pushed (a wall, a block that cannot be moved) holds the piston until it can. The block
 // entity keeps pext (blocks out) and ppg (progress to the next block, -1 to 1).
 const PISTON_HEAD: &str = "create:mechanical_piston_head";
@@ -18437,6 +18520,9 @@ fn piston_put(game: &mut Game<'_>, p: [i32; 3], name: &str, props: &[(&str, &str
     game.native_set_block(&dim, p, base, 3);
     for (k, v) in props {
         game.native_set_block_property(p, k, v);
+    }
+    if name == PISTON_HEAD {
+        game.native_set_block_property(p, "hidden", "false");
     }
     true
 }
@@ -18612,7 +18698,9 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     }
     let sign = if dir[axis_of(dir)] < 0 { -1.0 } else { 1.0 };
     let rate = (speed * sign / 512.0).clamp(-0.49, 0.49);
-    let mut prog = get_f32(nbt, "ppg");
+    // how far past the last whole block the head is, 0 to 1 (older saves kept -1 to 1)
+    let mut prog = get_f32(nbt, "ppg").max(0.0);
+    let was_smooth = get_int(nbt, "psm", 0) == 1;
     let mut moving = false;
     if rate != 0.0 {
         let range = piston_range(game, pos, dir);
@@ -18629,32 +18717,140 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
             } else {
                 prog = 0.0;
             }
-        } else if prog <= -1.0 {
+        } else if prog < 0.0 {
+            // the head passes back over a whole block: the blocks go with it now, the glide goes on
             if ext > 0 {
                 if piston_retract(game, pos, dir, ext, sticky) {
                     ext -= 1;
                     prog += 1.0;
                     changed = true;
                 } else {
-                    prog = -1.0;
+                    prog = 0.0;
                 }
             } else {
                 prog = 0.0;
             }
         }
-        if (ext >= range && prog > 0.0) || (ext <= 0 && prog < 0.0) {
+        if ext >= range && prog > 0.0 {
             prog = 0.0;
         }
         moving = (rate > 0.0 && ext < range) || (rate < 0.0 && ext > 0);
     }
+    // The head glides (drawn by the piston, the block of the head hidden) while nothing stands in its way; with a
+    // block ahead to push it steps from block to block as before.
+    let smooth = prog > 0.0 && piston_free(game, pcell(pos, dir, ext + 1));
     put_int(nbt, "pext", ext);
     put_f32(nbt, "ppg", prog);
+    put_int(nbt, "psm", i32::from(smooth));
+    put_int(nbt, "pmv", i32::from(smooth && moving));
+    if smooth != was_smooth || (smooth && moving) {
+        changed = true;
+    }
+    if ext >= 1 {
+        piston_head_hide(game, pos, dir, ext, smooth);
+    }
+    piston_platform(game, pos, dir, ext as f32 + prog, smooth);
     piston_show(game, pos, ext, moving);
     changed
 }
 
+// The block of the head is not drawn while the piston draws the gliding head itself (it still stops what hits it).
+fn piston_head_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, hide: bool) {
+    let c = pcell(pos, dir, ext);
+    if game.native_block(c).to_string() != PISTON_HEAD {
+        return;
+    }
+    let want = if hide { "true" } else { "false" };
+    let same = game.native_block_property(c, "hidden").map(|v| v == want).unwrap_or(true);
+    if !same {
+        game.native_set_block_property(c, "hidden", want);
+    }
+}
+
+// An unseen shulker under the plate of an upward head while someone stands on it: the head glides, the blocks of
+// the world only step, and the shulker keeps whoever rides it on the plate (the same carrier as a contraption's).
+fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, smooth: bool) {
+    let dim = game.dim.id().to_string();
+    let mut want = false;
+    if smooth && dir == [0, 1, 0] {
+        let top = f64::from(pos[1]) + f64::from(e) + 1.0;
+        for p in game.native_server_players() {
+            if p.dimension == dim
+                && p.game_mode != 3
+                && (p.position[0] - (f64::from(pos[0]) + 0.5)).abs() < 1.3
+                && (p.position[2] - (f64::from(pos[2]) + 0.5)).abs() < 1.3
+                && p.position[1] >= top - 0.4
+                && p.position[1] <= top + 1.8
+            {
+                want = true;
+            }
+        }
+    }
+    let have: Option<u32> = match PLATS.lock() {
+        Ok(g) => g.as_ref().and_then(|m| m.get(&pos)).and_then(|h| h.get(&0)).copied(),
+        Err(_) => None,
+    };
+    if !want {
+        if have.is_some() {
+            platforms_clear(game, pos);
+        }
+        return;
+    }
+    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + f64::from(e), f64::from(pos[2]) + 0.5];
+    if let Some(id) = have {
+        if game.native_teleport_mob(&dim, id, at) {
+            return;
+        }
+        platforms_clear(game, pos);
+    }
+    let spawn = NativeSpawn {
+        name: Some(PLATFORM_NAME.to_string()),
+        no_ai: true,
+        invisible: true,
+        silent: true,
+        invulnerable: true,
+        no_gravity: true,
+        ..NativeSpawn::default()
+    };
+    if let Some(id) = game.native_spawn_mob(&dim, "minecraft:shulker", at, &spawn) {
+        if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
+            m.name_visible = false;
+        }
+        if let Ok(mut g) = PLATS.lock() {
+            g.get_or_insert_with(HashMap::new).entry(pos).or_default().insert(0, id);
+        }
+    }
+}
+
+// Right-clicking a piston with an empty hand: how far out it is and how far it can go.
+fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
+    let (speed, ext, prog) = game
+        .native_with_mod_block_entity(pos, |e| (get_f32(&e.nbt, "speed"), get_int(&e.nbt, "pext", 0), get_f32(&e.nbt, "ppg")))
+        .unwrap_or((0.0, 0, 0.0));
+    let range = piston_range(game, pos, me.front);
+    let out = ext as f32 + prog;
+    let s = sect();
+    let line = s.clone()
+        + "7Piston: "
+        + &s
+        + "f"
+        + &(speed as i32).to_string()
+        + " rpm, out "
+        + &((out * 10.0).round() / 10.0).to_string()
+        + " of "
+        + &range.to_string()
+        + " blocks"
+        + &s
+        + "7 | poles behind: "
+        + &s
+        + "f"
+        + &range.to_string();
+    game.native_chat(&line);
+}
+
 // The piston is broken: its arm goes with it.
 fn piston_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
+    platforms_clear(game, pos);
     let dir = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string()));
     if let Some(dir) = dir {
         piston_scan_clear(game, pos, dir);
