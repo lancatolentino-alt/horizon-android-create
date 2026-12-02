@@ -3102,10 +3102,19 @@ fn belt_slope_y(up: bool, part: &str, p: f32) -> f32 {
         "end" => p.min(0.5) - 0.5,
         _ => p - 0.5,
     };
+    // The slope's surface stands 0.3125 from the middle of the block along its normal, which is 0.4419 straight up
+    // (the flat belt's 0.3125 is the surface only on the flat): an item on the ramp has to be that much higher or it
+    // sinks into the belt. A start or end piece blends in over the part next to the flat.
+    let ramp = match part {
+        "start" => ((p - 0.5) / 0.2).clamp(0.0, 1.0),
+        "end" => ((0.5 - p) / 0.2).clamp(0.0, 1.0),
+        _ => 1.0,
+    };
+    let lift = 0.1295 * ramp;
     if up {
-        c + rise
+        c + rise + lift
     } else {
-        c - rise
+        c - rise + lift
     }
 }
 
@@ -11791,6 +11800,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_f32(&mut c, "ppg", get_f32(&entity.nbt, "ppg"));
         put_int(&mut c, "psm", get_int(&entity.nbt, "psm", 0));
         put_int(&mut c, "pmv", get_int(&entity.nbt, "pmv", 0));
+        if piston_has_pc(&entity.nbt) {
+            put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
+            put_int(&mut c, "pcd", get_int(&entity.nbt, "pcd", 0));
+        }
         put_f32(&mut c, "pp", get_f32(&entity.nbt, "pp"));
         put_f32(&mut c, "mp", get_f32(&entity.nbt, "mp"));
         put_f32(&mut c, "hl", get_f32(&entity.nbt, "hl"));
@@ -12272,6 +12285,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             }
             *canceled = true;
             return;
+        }
+        // an empty hand opens the mode menu only from the box on top; the filter boxes on the sides have no menu
+        if !slot.top {
+            *canceled = true;
         }
         return;
     }
@@ -12843,7 +12860,7 @@ pub fn submit(
                     // a flat item on a slope would lie in the belt's own surface and vanish into it: it rides a little
                     // above it (along the up of the leaned item)
                     if slope == "upward" || slope == "downward" {
-                        draw.translate([0.0, 0.065, 0.0]);
+                        draw.translate([0.0, 0.03, 0.0]);
                     }
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
@@ -13034,6 +13051,18 @@ pub fn submit(
             draw.translate([d[0] * e, d[1] * e, d[2] * e]);
             game.native_draw_block(draw, "create:mechanical_piston_head", &[("facing", face), ("type", ty), ("hidden", "false")]);
             draw.pop();
+            // what the head is pushing or pulling rides with it
+            let cb = get_text(&entity.nbt, "pcb");
+            if !cb.is_empty() {
+                let off = if get_int(&entity.nbt, "pcd", 0) < 0 { prog - 1.0 } else { prog };
+                for m in moved_decode(&cb) {
+                    let props: Vec<(&str, &str)> = m.props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    draw.push();
+                    draw.translate([m.at[0] as f32 + d[0] * off, m.at[1] as f32 + d[1] * off, m.at[2] as f32 + d[2] * off]);
+                    game.native_draw_block(draw, &m.name, &props);
+                    draw.pop();
+                }
+            }
         } else if speed == 0.0 {
             draw.keep();
         }
@@ -18786,6 +18815,88 @@ fn piston_retract(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, s
     true
 }
 
+// ---- the blocks a piston pushes or pulls glide with its head ----
+// They are taken out of the world into the piston (as a bearing does with its contraption), drawn moving with the
+// head, and put down again one block on, or back where they were if the head turns round first.
+fn piston_has_pc(nbt: &Compound) -> bool {
+    !get_text(nbt, "pcb").is_empty()
+}
+
+fn piston_room(game: &Game<'_>, list: &[([i32; 3], String)], step: [i32; 3]) -> bool {
+    let cells: HashSet<[i32; 3]> = list.iter().map(|(p, _)| *p).collect();
+    list.iter().all(|(p, _)| {
+        let q = add3(*p, step);
+        cells.contains(&q) || piston_free(game, q)
+    })
+}
+
+// sign: +1 the blocks are pushed on (they go from 0 to +1 as the head goes on), -1 they are pulled back (0 to -1)
+fn piston_pc_take(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, list: &[([i32; 3], String)], sign: i32) {
+    let mut moved: Vec<Moved> = Vec::new();
+    for (p, name) in list {
+        let mut props: Vec<(String, String)> = Vec::new();
+        let state = game.world.block(p[0], p[1], p[2]);
+        if let Some(st) = game.pack.assets.registry.state(state) {
+            for (k, v) in st.properties.iter() {
+                props.push((k.to_string(), v.to_string()));
+            }
+        }
+        moved.push(Moved { at: [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]], name: name.clone(), props });
+    }
+    let carried = carried_set(pos, &moved);
+    let gl = glue_boxes_encode(&glue_take(game, pos, &carried));
+    let bes = bearing_entities(game, pos, &moved);
+    bearing_remove(game, pos, &moved);
+    put_text(nbt, "pcb", &moved_encode(&moved));
+    nbt.insert(JavaString::from("pbes"), Tag::Compound(bes));
+    put_text(nbt, "pgl", &gl);
+    put_int(nbt, "pcd", sign);
+    put_int(nbt, "pidle", 0);
+}
+
+// Sets them down `shift` blocks along the piston's way from where they were taken (a taken spot gives the item).
+fn piston_pc_land(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, dir: [i32; 3], shift: i32) {
+    let cb = get_text(nbt, "pcb");
+    if cb.is_empty() {
+        return;
+    }
+    let gl = get_text(nbt, "pgl");
+    let bes = match nbt.get(&JavaString::from("pbes")) {
+        Some(Tag::Compound(c)) => c.clone(),
+        _ => Compound::new(),
+    };
+    let at = [pos[0] + dir[0] * shift, pos[1] + dir[1] * shift, pos[2] + dir[2] * shift];
+    bearing_place_back(game, at, 0, &cb, 0.0, &bes);
+    glue_give_back(game, at, 0, &gl, 0.0);
+    put_text(nbt, "pcb", "");
+    put_text(nbt, "pgl", "");
+    nbt.insert(JavaString::from("pbes"), Tag::Compound(Compound::new()));
+    put_int(nbt, "pcd", 0);
+    put_int(nbt, "pidle", 0);
+}
+
+// The piston is broken with blocks on the way: they are put down where they were.
+fn piston_release(game: &mut Game<'_>, pos: [i32; 3]) {
+    let data = game.native_with_mod_block_entity(pos, |e| {
+        let bes = match e.nbt.get(&JavaString::from("pbes")) {
+            Some(Tag::Compound(c)) => c.clone(),
+            _ => Compound::new(),
+        };
+        (get_text(&e.nbt, "pcb"), get_text(&e.nbt, "pgl"), bes)
+    });
+    let Some((cb, gl, bes)) = data else { return };
+    if cb.is_empty() {
+        return;
+    }
+    bearing_place_back(game, pos, 0, &cb, 0.0, &bes);
+    glue_give_back(game, pos, 0, &gl, 0.0);
+    let _ = game.native_with_mod_block_entity(pos, |e| {
+        put_text(&mut e.nbt, "pcb", "");
+        put_text(&mut e.nbt, "pgl", "");
+        put_int(&mut e.nbt, "pcd", 0);
+    });
+}
+
 fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
@@ -18794,11 +18905,21 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     let sticky = game.native_block(pos).to_string() == "create:sticky_mechanical_piston";
     let mut ext = get_int(nbt, "pext", 0);
     let mut changed = false;
+    // the blocks glide only with a pack that can hide the head (else they step as before)
+    let pack_ok = game
+        .pack
+        .assets
+        .registry
+        .default_state(PISTON_HEAD)
+        .and_then(|st| game.pack.assets.registry.state(st))
+        .map(|st| st.properties.get("hidden").is_some())
+        .unwrap_or(false);
     // a head or pole lost without the piston knowing (an explosion, another piston): start again
     if ext > 0
         && (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 0
         && !piston_intact(game, pos, dir, ext)
     {
+        piston_pc_land(game, pos, nbt, dir, 0);
         piston_scan_clear(game, pos, dir);
         ext = 0;
         put_f32(nbt, "ppg", 0.0);
@@ -18809,11 +18930,24 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     // how far past the last whole block the head is, 0 to 1 (older saves kept -1 to 1)
     let mut prog = get_f32(nbt, "ppg").max(0.0);
     let was_smooth = get_int(nbt, "psm", 0) == 1;
+    let had_pc = piston_has_pc(nbt);
+    // pulled blocks that lost their head (it was broken and the piston reset): put them back
+    if had_pc && ext == 0 && get_int(nbt, "pcd", 0) < 0 {
+        piston_pc_land(game, pos, nbt, dir, 0);
+        changed = true;
+    }
     let mut moving = false;
     if rate != 0.0 {
         let range = piston_range(game, pos, dir);
         prog += rate;
         if prog >= 1.0 {
+            // the head is over the next whole block: blocks it was pushing are set down one on, blocks it was
+            // pulling go back where they were
+            let d = get_int(nbt, "pcd", 0);
+            if piston_has_pc(nbt) {
+                piston_pc_land(game, pos, nbt, dir, if d > 0 { 1 } else { 0 });
+                changed = true;
+            }
             if ext < range {
                 if piston_extend(game, pos, dir, ext, sticky) {
                     ext += 1;
@@ -18826,12 +18960,42 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
                 prog = 0.0;
             }
         } else if prog < 0.0 {
-            // the head passes back over a whole block: the blocks go with it now, the glide goes on
+            // the head passes back over a whole block
+            let d = get_int(nbt, "pcd", 0);
+            if piston_has_pc(nbt) {
+                piston_pc_land(game, pos, nbt, dir, if d < 0 { -1 } else { 0 });
+                changed = true;
+            }
             if ext > 0 {
-                if piston_retract(game, pos, dir, ext, sticky) {
-                    ext -= 1;
-                    prog += 1.0;
-                    changed = true;
+                // a sticky piston takes what is attached to its head along: it glides back with it
+                let mut group: Vec<([i32; 3], String)> = Vec::new();
+                let mut ok = true;
+                if sticky && pack_ok {
+                    match piston_collect(game, pcell(pos, dir, ext + 1), dir, false) {
+                        Ok(l) => {
+                            if piston_room(game, &l, neg(dir)) {
+                                group = l;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        Err(_) => ok = false,
+                    }
+                }
+                if ok {
+                    if !group.is_empty() {
+                        piston_pc_take(game, pos, nbt, &group, -1);
+                    }
+                    if piston_retract(game, pos, dir, ext, sticky) {
+                        ext -= 1;
+                        prog += 1.0;
+                        changed = true;
+                    } else {
+                        if !group.is_empty() {
+                            piston_pc_land(game, pos, nbt, dir, 0);
+                        }
+                        prog = 0.0;
+                    }
                 } else {
                     prog = 0.0;
                 }
@@ -18843,23 +19007,50 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
             prog = 0.0;
         }
         moving = (rate > 0.0 && ext < range) || (rate < 0.0 && ext > 0);
+        // setting off with something in front: it is taken along with the head and glides with it
+        if pack_ok && rate > 0.0 && prog > 0.0 && ext < range && !piston_has_pc(nbt) {
+            let front = pcell(pos, dir, ext + 1);
+            if !piston_free(game, front) {
+                match piston_collect(game, front, dir, true) {
+                    Ok(list) if !list.is_empty() && piston_room(game, &list, dir) => {
+                        piston_pc_take(game, pos, nbt, &list, 1);
+                        changed = true;
+                    }
+                    _ => {
+                        // nothing may move it: the head stays
+                        prog = 0.0;
+                        moving = false;
+                    }
+                }
+            }
+        }
+    } else if piston_has_pc(nbt) {
+        // the piston stopped between two blocks: after three seconds what it carries is set down at the nearer
+        let idle = get_int(nbt, "pidle", 0) + 1;
+        if idle >= 60 {
+            let d = get_int(nbt, "pcd", 0);
+            let shift = if d > 0 {
+                if prog >= 0.5 { 1 } else { 0 }
+            } else if prog >= 0.5 {
+                0
+            } else {
+                -1
+            };
+            piston_pc_land(game, pos, nbt, dir, shift);
+            changed = true;
+        } else {
+            put_int(nbt, "pidle", idle);
+        }
     }
     // The head glides (drawn by the piston, the block of the head hidden) while nothing stands in its way; with a
-    // block ahead to push it steps from block to block as before.
-    let pack_ok = game
-        .pack
-        .assets
-        .registry
-        .default_state(PISTON_HEAD)
-        .and_then(|st| game.pack.assets.registry.state(st))
-        .map(|st| st.properties.get("hidden").is_some())
-        .unwrap_or(false);
-    let smooth = pack_ok && prog > 0.0 && piston_free(game, pcell(pos, dir, ext + 1));
+    // block ahead that cannot go along (an older pack) it steps from block to block as before.
+    let has_pc = piston_has_pc(nbt);
+    let smooth = pack_ok && prog > 0.0 && (has_pc || piston_free(game, pcell(pos, dir, ext + 1)));
     put_int(nbt, "pext", ext);
     put_f32(nbt, "ppg", prog);
     put_int(nbt, "psm", i32::from(smooth));
     put_int(nbt, "pmv", i32::from(smooth && moving));
-    if smooth != was_smooth || (smooth && moving) {
+    if smooth != was_smooth || (smooth && moving) || has_pc != had_pc {
         changed = true;
     }
     if ext >= 1 {
@@ -18966,6 +19157,7 @@ fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
 
 // The piston is broken: its arm goes with it.
 fn piston_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
+    piston_release(game, pos);
     platforms_clear(game, pos);
     let dir = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string()));
     if let Some(dir) = dir {
