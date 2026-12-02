@@ -1080,11 +1080,13 @@ fn basin_catch(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         if put == 0 {
             continue;
         }
-        bag_write(nbt, "in", &inb);
         let mut rest = e.stack.clone();
         rest.count -= put;
-        let _ = game.native_set_item_entity(&dim, e.id, rest);
-        taken = true;
+        // the item is only put into the basin once it has really been taken off the ground (else it would be both)
+        if game.native_set_item_entity(&dim, e.id, rest) {
+            bag_write(nbt, "in", &inb);
+            taken = true;
+        }
     }
     if taken {
         sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.4);
@@ -5362,8 +5364,11 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
                 depot_set(game, below, Some((to.to_string(), 1)));
             } else {
                 depot_set(game, below, Some((item.clone(), count - 1)));
-                let at = [f64::from(below[0]) + 0.5, f64::from(below[1]) + 1.0, f64::from(below[2]) + 0.5];
-                game.spawn_item(stack_of(to, 1), at, [0.0, 0.1, 0.0], 10);
+                // the filled one stays on the depot beside the rest; only with no room left does it drop
+                if !depot_push_all(game, below, to, 1) {
+                    let at = [f64::from(below[0]) + 0.5, f64::from(below[1]) + 1.0, f64::from(below[2]) + 0.5];
+                    game.spawn_item(stack_of(to, 1), at, [0.0, 0.0, 0.0], 10);
+                }
             }
             done = true;
         }
@@ -8036,6 +8041,108 @@ fn glue_boxes_here(game: &Game<'_>) -> Vec<GlueBox> {
     with_glue(game, |g| g.boxes.iter().filter(|(d, _)| *d == dim).map(|(_, b)| *b).collect()).unwrap_or_default()
 }
 
+// Glue boxes whose blocks have been broken go with them: a box that holds fewer than two blocks glues nothing.
+// Vanilla blocks give no break event, so the boxes near the player are looked at every half second; one must
+// stay empty for three looks in a row (a block being moved is gone for a moment).
+static GLUE_EMPTY: Mutex<Option<HashMap<[i32; 6], u8>>> = Mutex::new(None);
+
+fn glue_prune(game: &mut Game<'_>, player: [f64; 3]) {
+    if (game.ticks as i64).rem_euclid(10) != 0 {
+        return;
+    }
+    let boxes = glue_boxes_here(game);
+    if boxes.is_empty() {
+        return;
+    }
+    let mut seen_empty: Vec<[i32; 6]> = Vec::new();
+    for b in &boxes {
+        let mid = [
+            f64::from(b.min[0] + b.max[0]) / 2.0,
+            f64::from(b.min[1] + b.max[1]) / 2.0,
+            f64::from(b.min[2] + b.max[2]) / 2.0,
+        ];
+        let d2 = (mid[0] - player[0]).powi(2) + (mid[1] - player[1]).powi(2) + (mid[2] - player[2]).powi(2);
+        if d2 > 20.0 * 20.0 {
+            continue;
+        }
+        let mut solid = 0;
+        'scan: for x in b.min[0]..=b.max[0] {
+            for y in b.min[1]..=b.max[1] {
+                for z in b.min[2]..=b.max[2] {
+                    if game.world.block(x, y, z).0 != 0 {
+                        solid += 1;
+                        if solid >= 2 {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+        }
+        if solid < 2 {
+            seen_empty.push([b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]]);
+        }
+    }
+    let mut dead: Vec<GlueBox> = Vec::new();
+    if let Ok(mut g) = GLUE_EMPTY.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        map.retain(|k, _| seen_empty.contains(k));
+        for k in &seen_empty {
+            let n = map.entry(*k).or_insert(0);
+            *n += 1;
+            if *n >= 3 {
+                dead.push(GlueBox { min: [k[0], k[1], k[2]], max: [k[3], k[4], k[5]] });
+            }
+        }
+        map.retain(|_, n| *n < 3);
+    }
+    if dead.is_empty() {
+        return;
+    }
+    let dim = game.dim.id().to_string();
+    let _ = with_glue(game, |g| g.boxes.retain(|(d, b)| !(*d == dim && dead.contains(b))));
+    glue_save(game);
+}
+
+// A piston moves the glue boxes whose blocks it carries along with them (called before the blocks move).
+fn glue_shift(game: &mut Game<'_>, cells: &HashSet<[i32; 3]>, step: [i32; 3]) {
+    let dim = game.dim.id().to_string();
+    let here = glue_boxes_here(game);
+    let mut moved: Vec<(GlueBox, GlueBox)> = Vec::new();
+    for b in here {
+        let mut inside = 0;
+        let mut solid = 0;
+        for x in b.min[0]..=b.max[0] {
+            for y in b.min[1]..=b.max[1] {
+                for z in b.min[2]..=b.max[2] {
+                    let c = [x, y, z];
+                    if cells.contains(&c) {
+                        inside += 1;
+                        solid += 1;
+                    } else if game.world.block(c[0], c[1], c[2]).0 != 0 {
+                        solid += 1;
+                    }
+                }
+            }
+        }
+        if inside > 0 && inside == solid {
+            moved.push((b, b.moved(step)));
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    let _ = with_glue(game, |g| {
+        for (d, b) in g.boxes.iter_mut() {
+            if *d == dim {
+                if let Some((_, n)) = moved.iter().find(|(o, _)| *o == *b) {
+                    *b = *n;
+                }
+            }
+        }
+    });
+    glue_save(game);
+}
+
 // Takes the glue boxes whose every block is carried (air cells do not count) out of the world, as
 // offsets from the bearing, so they travel with the contraption.
 fn glue_take(game: &mut Game<'_>, pos: [i32; 3], carried: &HashSet<[i32; 3]>) -> Vec<GlueBox> {
@@ -9809,6 +9916,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     glue_fx(game);
     belt_preview_fx(game);
     let Some(p) = game.native_player() else { return };
+    glue_prune(game, [p.x, p.y, p.z]);
     let mut kick = [0.0f32; 3];
     let mut any = false;
     if let Ok(mut guard) = SHOWN.lock() {
@@ -12735,7 +12843,7 @@ pub fn submit(
                     // a flat item on a slope would lie in the belt's own surface and vanish into it: it rides a little
                     // above it (along the up of the leaned item)
                     if slope == "upward" || slope == "downward" {
-                        draw.translate([0.0, 0.04, 0.0]);
+                        draw.translate([0.0, 0.065, 0.0]);
                     }
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
@@ -15900,7 +16008,7 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
         return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].into_iter().map(|n| (n, 0.469, y, false)).collect();
     }
     if on_belt && inline {
-        vec![(facing, -0.031, 13.0 / 16.0, false)]
+        vec![(facing, -0.065, 13.0 / 16.0, false)]
     } else if on_belt {
         vec![(facing, 0.042, 0.75, true)]
     } else {
@@ -15935,7 +16043,7 @@ fn filter_item_draw_tilt(game: &Game<'_>, draw: &mut BlockEntityDraw, flt: &str,
     };
     draw.rotate_about(axis, deg, [0.0, 0.0, 0.0]);
     if tilt {
-        draw.rotate_about([1.0, 0.0, 0.0], 22.5, [0.0, 0.0, 0.0]);
+        draw.rotate_about([1.0, 0.0, 0.0], -22.5, [0.0, 0.0, 0.0]);
     }
     draw.scale([0.5, 0.5, 0.5]);
     game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(flt));
@@ -18617,6 +18725,7 @@ fn piston_move(game: &mut Game<'_>, mut list: Vec<([i32; 3], String)>, step: [i3
             return false;
         }
     }
+    glue_shift(game, &cells, step);
     let dim = game.dim.id().to_string();
     for (p, name) in &list {
         let q = add3(*p, step);
@@ -18737,7 +18846,15 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     }
     // The head glides (drawn by the piston, the block of the head hidden) while nothing stands in its way; with a
     // block ahead to push it steps from block to block as before.
-    let smooth = prog > 0.0 && piston_free(game, pcell(pos, dir, ext + 1));
+    let pack_ok = game
+        .pack
+        .assets
+        .registry
+        .default_state(PISTON_HEAD)
+        .and_then(|st| game.pack.assets.registry.state(st))
+        .map(|st| st.properties.get("hidden").is_some())
+        .unwrap_or(false);
+    let smooth = pack_ok && prog > 0.0 && piston_free(game, pcell(pos, dir, ext + 1));
     put_int(nbt, "pext", ext);
     put_f32(nbt, "ppg", prog);
     put_int(nbt, "psm", i32::from(smooth));
