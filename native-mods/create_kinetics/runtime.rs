@@ -1261,9 +1261,10 @@ enum Route {
     Gone,
 }
 
-const TUNNEL_MODES: [&str; 6] = ["Split", "Forced split", "Round robin", "Forced round robin", "Prefer nearest", "Synchronize"];
+const TUNNEL_MODES: [&str; 7] = ["Split", "Forced Split", "Round Robin", "Forced Round Robin", "Prefer Nearest", "Randomize", "Synchronize Inputs"];
 
 // Tries to hand `count` of the item to the belt, depot or machine beside the tunnel on one side of its axis.
+#[allow(dead_code)]
 fn tunnel_give(game: &mut Game<'_>, below: [i32; 3], axis: usize, side: usize, item: &BeltItem, count: u32) -> bool {
     let mut dir = [0, 0, 0];
     dir[axis] = if side == 0 { -1 } else { 1 };
@@ -1277,7 +1278,35 @@ fn tunnel_give(game: &mut Game<'_>, below: [i32; 3], axis: usize, side: usize, i
     belt_hand_over(game, below, &out, 1.0, &part, 0.0, 16.0)
 }
 
-// A brass tunnel decides where a stack goes: on along the belt, or off to a side that has something to take it.
+// One place a tunnel group can send a stack: the belt, depot or machine beside the belt cell `from`, in direction `dir`.
+struct TunnelDest {
+    from: [i32; 3],
+    dir: [i32; 3],
+}
+
+// Hands `count` of the item over from the belt cell `from` to what stands next to it in direction `dir`.
+fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &BeltItem, count: u32) -> bool {
+    let at = add3(from, dir);
+    if is_air(&game.native_block(at)) {
+        return false;
+    }
+    let out = Node::new(Kind::Belt, axis_of(dir), dir);
+    let part = BeltItem { count, ..item.clone() };
+    belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0)
+}
+
+// One output of a tunnel group: `give` is the belt cell and direction the stack is handed over from (None is on
+// along this tunnel's own belt), `allows` whether the filter of that side lets the item through.
+struct TunnelOut {
+    give: Option<([i32; 3], [i32; 3])>,
+    allows: bool,
+}
+
+// A brass tunnel decides where a stack goes, as BrassTunnelBlockEntity.distribute does. A row of connected tunnels is
+// one distributor. Its outputs, in this order: the sides of this tunnel, on along its belt, then the other tunnels
+// of the row (nearest first): their free sides at the ends of the row and on along their belts (never backwards).
+// Modes (as in Create): 0 split, 1 forced split, 2 round robin, 3 forced round robin, 4 prefer nearest,
+// 5 randomize, 6 synchronize.
 fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &BeltItem, to_high: bool) -> Route {
     let Some(a) = game.native_block_property(tunnel, "axis") else { return Route::Pass(item.count) };
     let Some(axis) = tunnel_side_axis(&a.to_string()) else { return Route::Pass(item.count) };
@@ -1286,81 +1315,164 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             (get_int(&e.nbt, "mode", 0), get_int(&e.nbt, "rr", 0), get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3"))
         })
         .unwrap_or((0, 0, String::new(), String::new(), String::new(), String::new()));
-    let filters = [f0, f1];
+    let lets = |f: &str| f.is_empty() || f == item.item;
     // the filter on the end the stack is heading for decides whether it may go on along the belt
     let end_filter = if to_high { e1 } else { e0 };
-    let pass_ok = end_filter.is_empty() || end_filter == item.item;
+    let pass_ok = lets(&end_filter);
     let stay = |c: u32| if pass_ok { Route::Pass(c) } else { Route::Hold(c) };
-    // the sides that take this item: something stands there and the filter lets it through
-    let mut sides: Vec<usize> = Vec::new();
-    for side in 0..2usize {
-        let mut at = below;
-        at[axis] += if side == 0 { -1 } else { 1 };
-        if !is_air(&game.native_block(at)) && (filters[side].is_empty() || filters[side] == item.item) {
-            sides.push(side);
+    // Create's order of the four directions
+    let order4: [[i32; 3]; 4] = [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]];
+    let mut outs: Vec<TunnelOut> = Vec::new();
+    // this tunnel: the sides across the belt, then on along the belt
+    for dir in order4 {
+        if dir[axis] == 0 {
+            continue;
         }
+        if tunnel_name(&game.native_block(add3(tunnel, dir))) || is_air(&game.native_block(add3(below, dir))) {
+            continue;
+        }
+        let side = if dir[axis] < 0 { 0 } else { 1 };
+        outs.push(TunnelOut { give: Some((below, dir)), allows: lets(if side == 0 { &f0 } else { &f1 }) });
     }
-    if sides.is_empty() {
-        return stay(item.count);
-    }
-    let save = |game: &mut Game<'_>, next: i32| {
-        let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
-    };
-    let forced = mode == 1 || mode == 3;
-    // outputs in turn: -1 stands for on along the belt
-    let mut outs: Vec<i32> = if pass_ok { vec![-1] } else { Vec::new() };
-    outs.extend(sides.iter().map(|s| *s as i32));
-    if mode == 4 {
-        // the nearest first: the sides, one after the other, the belt last
-        let start = rr.rem_euclid(sides.len() as i32) as usize;
-        for k in 0..sides.len() {
-            let side = sides[(start + k) % sides.len()];
-            if tunnel_give(game, below, axis, side, item, item.count) {
-                save(game, rr + 1);
-                return Route::Gone;
+    outs.push(TunnelOut { give: None, allows: pass_ok });
+    // the rest of the row, each side of this tunnel in turn
+    let (lo, hi) = tunnel_group(game, tunnel, axis);
+    let mut row: Vec<i32> = Vec::new();
+    row.extend((1..=lo).map(|d| -d));
+    row.extend(1..=hi);
+    for k in row {
+        let mut p = tunnel;
+        p[axis] += k;
+        let belt = [p[0], p[1] - 1, p[2]];
+        if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt" {
+            continue;
+        }
+        let Some(n) = node_at(game, belt) else { continue };
+        let fwd = n.front;
+        let (g0, g1, g2, g3) = game
+            .native_with_mod_block_entity(p, |e| (get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3")))
+            .unwrap_or_default();
+        for dir in order4 {
+            // never backwards along the belt
+            if dir == neg(fwd) {
+                continue;
+            }
+            if dir == fwd {
+                let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
+                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter) });
+            } else if dir[axis] != 0 {
+                if tunnel_name(&game.native_block(add3(p, dir))) || is_air(&game.native_block(add3(belt, dir))) {
+                    continue;
+                }
+                let side = if dir[axis] < 0 { &g0 } else { &g1 };
+                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(side) });
             }
         }
-        return stay(item.count);
     }
-    let split = (mode == 0 || mode == 1 || mode == 5) && item.count > 1;
+    let n = outs.len();
+    let total = item.count;
+    let force = mode == 1 || mode == 3;
+    let split = mode == 0 || mode == 1 || (mode == 6 && total > 1);
+    let mut first = rr.rem_euclid(n as i32) as usize;
+    if mode == 5 {
+        first = ((fan_rand() * n as f32) as usize).min(n - 1);
+    } else if mode == 4 || mode == 6 {
+        first = 0;
+    }
+    let order: Vec<usize> = (0..n).map(|k| (first + k) % n).collect();
+    let mut moved = 0u32; // handed to other belts, depots, machines
+    let mut kept = 0u32; // goes on along this tunnel's belt
+    let mut left = total; // nobody took it
+    let mut failed = false;
     if split {
-        let share = item.count / outs.len() as u32;
-        let mut left = item.count;
-        let mut failed = false;
-        if share > 0 {
-            for side in sides.iter() {
-                if tunnel_give(game, below, axis, *side, item, share) {
-                    left -= share;
+        // every output its share (the first ones one more when it does not divide); what an output cannot take
+        // goes round once more among the others
+        let mut active = order.clone();
+        for _ in 0..2 {
+            if left == 0 || active.is_empty() {
+                break;
+            }
+            let t = active.len() as u32;
+            let share = left / t;
+            let mut rest = left % t;
+            let mut next: Vec<usize> = Vec::new();
+            let mut round = left;
+            for &i in &active {
+                let amount = share + if rest > 0 { rest -= 1; 1 } else { 0 };
+                if amount == 0 {
+                    next.push(i);
+                    continue;
+                }
+                let ok = outs[i].allows
+                    && match outs[i].give {
+                        None => {
+                            kept += amount;
+                            true
+                        }
+                        Some((f, d)) => {
+                            let done = tunnel_give_dir(game, f, d, item, amount);
+                            if done {
+                                moved += amount;
+                            }
+                            done
+                        }
+                    };
+                if ok {
+                    round -= amount;
+                    next.push(i);
                 } else {
                     failed = true;
                 }
             }
+            left = round;
+            active = next;
+            if force {
+                break;
+            }
         }
-        if left == 0 {
-            return Route::Gone;
+    } else {
+        // the whole stack to the first output that takes it (forced: only to the one whose turn it is)
+        let tries = if force { 1 } else { n };
+        for &i in order.iter().take(tries) {
+            if left == 0 {
+                break;
+            }
+            if !outs[i].allows {
+                failed = true;
+                continue;
+            }
+            match outs[i].give {
+                None => {
+                    kept += left;
+                    left = 0;
+                }
+                Some((f, d)) => {
+                    if tunnel_give_dir(game, f, d, item, left) {
+                        moved += left;
+                        left = 0;
+                    } else {
+                        failed = true;
+                    }
+                }
+            }
         }
-        if forced && failed {
-            return Route::Hold(left);
-        }
-        return stay(left);
     }
-    // whole stacks in turn
-    let start = rr.rem_euclid(outs.len() as i32) as usize;
-    for k in 0..outs.len() {
-        let out = outs[(start + k) % outs.len()];
-        if out < 0 {
-            save(game, (start + k) as i32 + 1);
-            return Route::Pass(item.count);
-        }
-        if tunnel_give(game, below, axis, out as usize, item, item.count) {
-            save(game, (start + k) as i32 + 1);
-            return Route::Gone;
-        }
-        if forced {
-            return Route::Hold(item.count);
-        }
+    if moved > 0 || kept > 0 {
+        let next = rr + 1;
+        let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
     }
-    stay(item.count)
+    let remaining = kept + left;
+    if remaining == 0 {
+        return Route::Gone;
+    }
+    if force && failed {
+        return Route::Hold(remaining);
+    }
+    if left > 0 {
+        // nobody took it
+        return if force { Route::Hold(remaining) } else { stay(remaining) };
+    }
+    Route::Pass(remaining)
 }
 
 // Steps a brass tunnel to the next (or the previous) distribution mode and says which one it is.
@@ -1368,7 +1480,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
 fn tunnel_step_mode(game: &mut Game<'_>, pos: [i32; 3], by: i32) {
     let next = game
         .native_with_mod_block_entity(pos, move |e| {
-            let next = (get_int(&e.nbt, "mode", 0) + by).rem_euclid(6);
+            let next = (get_int(&e.nbt, "mode", 0) + by).rem_euclid(7);
             put_int(&mut e.nbt, "mode", next);
             let mv = get_int(&e.nbt, "mv", 0) + 1;
             put_int(&mut e.nbt, "mv", mv);
@@ -1392,12 +1504,12 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
         if !filter_slot_aimed(game, pos, "create:brass_tunnel").map_or(false, |s| s.top) {
             return;
         }
+        let newest = tunnel_row_newest(game, pos);
         let next = game
-            .native_with_mod_block_entity(pos, |e| {
-                let next = (get_int(&e.nbt, "mode", 0) + 1) % 6;
+            .native_with_mod_block_entity(pos, move |e| {
+                let next = (get_int(&e.nbt, "mode", 0) + 1) % 7;
                 put_int(&mut e.nbt, "mode", next);
-                let mv = get_int(&e.nbt, "mv", 0) + 1;
-                put_int(&mut e.nbt, "mv", mv);
+                put_int(&mut e.nbt, "mv", newest + 1);
                 next
             })
             .unwrap_or(0);
@@ -1420,12 +1532,26 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
         })
         .unwrap_or(false);
     sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
-    let _ = game.native_with_mod_block_entity(pos, |e| {
-        let mv = get_int(&e.nbt, "mv", 0) + 1;
-        put_int(&mut e.nbt, "mv", mv);
-    });
+    let newest = tunnel_row_newest(game, pos);
+    let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "mv", newest + 1));
     game.native_block_entity_sync(pos);
     say(game, &(if clear { if had { "Brass tunnel: filter removed" } else { "Brass tunnel: no filter set" } } else { "Brass tunnel: filter set" }).to_string());
+}
+
+// The newest setting version held anywhere in the row of tunnels this one stands in.
+fn tunnel_row_newest(game: &mut Game<'_>, pos: [i32; 3]) -> i32 {
+    let Some(a) = game.native_block_property(pos, "axis") else { return 0 };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else { return 0 };
+    let (lo, hi) = tunnel_group(game, pos, axis);
+    let mut newest = 0;
+    for k in -lo..=hi {
+        let mut p = pos;
+        p[axis] += k;
+        if let Some(v) = game.native_with_mod_block_entity(p, |e| get_int(&e.nbt, "mv", 0)) {
+            newest = newest.max(v);
+        }
+    }
+    newest
 }
 
 // How many tunnels of the same axis stand in a row on the low and on the high side of this one.
@@ -1485,14 +1611,10 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         return;
     }
     let mut changed = false;
-    if amount_commit_in(pos, nbt, "mode", 0, 5) {
-        let mv = get_int(nbt, "mv", 0) + 1;
-        put_int(nbt, "mv", mv);
-        changed = true;
-    }
     let (lo, hi) = tunnel_group(game, pos, axis);
-    // the newest setting in the row wins
+    // what the rest of the row holds: the newest version and its mode
     let mut best = (get_int(nbt, "mv", 0), get_int(nbt, "mode", 0));
+    let mut newest = best.0;
     for k in -lo..=hi {
         if k == 0 {
             continue;
@@ -1500,12 +1622,18 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         let mut p = pos;
         p[axis] += k;
         if let Some(other) = game.native_with_mod_block_entity(p, |e| (get_int(&e.nbt, "mv", 0), get_int(&e.nbt, "mode", 0))) {
+            newest = newest.max(other.0);
             if other.0 > best.0 {
                 best = other;
             }
         }
     }
-    if best.0 > get_int(nbt, "mv", 0) {
+    if amount_commit_in(pos, nbt, "mode", 0, 6) {
+        // changed here (in the menu): this is now the newest setting of the row, however often the others were set
+        put_int(nbt, "mv", newest + 1);
+        changed = true;
+    } else if best.0 > get_int(nbt, "mv", 0) {
+        // the newest setting in the row wins
         put_int(nbt, "mv", best.0);
         put_int(nbt, "mode", best.1);
         changed = true;
@@ -2146,9 +2274,10 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             let out = if facing[1] == 0 {
                 (
                     [
-                        f64::from(pos[0]) + 0.5 - f64::from(facing[0]) * 0.094,
+                        // just outside the mouth, so it clears the funnel's own body and falls straight down
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.62,
                         f64::from(pos[1]) + 0.3,
-                        f64::from(pos[2]) + 0.5 - f64::from(facing[2]) * 0.094,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.62,
                     ],
                     // it falls straight down, not out to the side
                     [0.0, 0.0, 0.0],
@@ -11800,6 +11929,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_f32(&mut c, "ppg", get_f32(&entity.nbt, "ppg"));
         put_int(&mut c, "psm", get_int(&entity.nbt, "psm", 0));
         put_int(&mut c, "pmv", get_int(&entity.nbt, "pmv", 0));
+        put_int(&mut c, "prr", get_int(&entity.nbt, "prr", 0));
         if piston_has_pc(&entity.nbt) {
             put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
             put_int(&mut c, "pcd", get_int(&entity.nbt, "pcd", 0));
@@ -13026,24 +13156,19 @@ pub fn submit(
             let face = dir_name(front);
             let ty = if block == "create:sticky_mechanical_piston" { "sticky" } else { "normal" };
             let d = [front[0] as f32, front[1] as f32, front[2] as f32];
-            if ext >= 1 && prog > 0.01 {
-                // the pole between the head block that stands (unseen) and the head
-                let pl = [
-                    if front[0] < 0 { 1.0f32 } else { 0.0 },
-                    if front[1] < 0 { 1.0f32 } else { 0.0 },
-                    if front[2] < 0 { 1.0f32 } else { 0.0 },
-                ];
-                let sc = [
-                    if front[0] != 0 { prog } else { 1.0 },
-                    if front[1] != 0 { prog } else { 1.0 },
-                    if front[2] != 0 { prog } else { 1.0 },
-                ];
+            // The poles are one chain that slides along with the head: those still behind the piston, the one inside
+            // it and those already out in front (their blocks stand, unseen, one block behind this).
+            let rear = get_int(&entity.nbt, "prr", 0);
+            let mut cells: Vec<i32> = (1..=rear).map(|k| -k).collect();
+            if ext >= 1 {
+                cells.push(0);
+            }
+            cells.extend(1..ext);
+            for c in cells {
+                let at = c as f32 + prog;
                 draw.push();
-                draw.translate([d[0] * ext as f32, d[1] * ext as f32, d[2] * ext as f32]);
-                draw.translate(pl);
-                draw.scale(sc);
-                draw.translate([-pl[0], -pl[1], -pl[2]]);
-                game.native_draw_block(draw, "create:piston_extension_pole", &[("facing", face)]);
+                draw.translate([d[0] * at, d[1] * at, d[2] * at]);
+                game.native_draw_block(draw, "create:piston_extension_pole", &[("facing", face), ("hidden", "false")]);
                 draw.pop();
             }
             let e = ext as f32 + prog;
@@ -14148,7 +14273,7 @@ fn amount_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
         *at = Some(pos);
     }
     let tunnel = entity.id == TUNNEL_BE;
-    let (field, lo, hi) = if tunnel { ("mode", 0, 5) } else { ("cnt", 1, 64) };
+    let (field, lo, hi) = if tunnel { ("mode", 0, 6) } else { ("cnt", 1, 64) };
     let cur = get_int(&entity.nbt, field, if tunnel { 0 } else { 16 });
     let next = match id {
         103 => cur - 1,
@@ -14179,7 +14304,7 @@ fn amount_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch,
     let title = if tunnel { "Brass Tunnel" } else if block == SMART_CHUTE { "Smart Chute" } else { "Brass Funnel" };
     centred(game, batch, title, ox + 88.0, oy + 7.0, 0xE9D3A0);
     centred(game, batch, if tunnel { "Distribution Mode" } else { "Extraction Stack Size" }, ox + 88.0, oy + 18.0, 0xCDBA8C);
-    let shown = if tunnel { TUNNEL_MODES[now.clamp(0, 5) as usize].to_string() } else { now.to_string() };
+    let shown = if tunnel { TUNNEL_MODES[now.clamp(0, 6) as usize].to_string() } else { now.to_string() };
     centred(game, batch, &shown, ox + 88.0, oy + 29.0, 0xFFF3E3B8);
     for b in AMOUNT_BUTTONS.iter() {
         let on = false;
@@ -16039,9 +16164,9 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
     if on_belt && inline {
         vec![(facing, -0.065, 13.0 / 16.0, false)]
     } else if on_belt {
-        vec![(facing, 0.042, 0.75, true)]
+        vec![(facing, 0.042 + 0.04, 0.75 - 0.016, true)]
     } else {
-        vec![(facing, 0.034, 12.2 / 16.0, true)]
+        vec![(facing, 0.034 + 0.04, 12.2 / 16.0 - 0.016, true)]
     }
 }
 
@@ -16265,7 +16390,7 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     if name == "create:brass_tunnel" {
         if let Some(slot) = filter_slot_aimed(game, pos, &name) {
             let (title, body, hint) = if slot.top {
-                let mode = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0)).unwrap_or(0).clamp(0, 5);
+                let mode = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0)).unwrap_or(0).clamp(0, 6);
                 ("Distribution mode".to_string(), TUNNEL_MODES[mode as usize].to_string(), "Click with empty hand to change")
             } else {
                 let key = ["fl0", "fl1", "fl2", "fl3"][(slot.key as usize).min(3)];
@@ -18292,8 +18417,9 @@ fn seq_modifier(step: &SeqStep) -> f32 {
 }
 
 fn seq_show(game: &mut Game<'_>, pos: [i32; 3], state: i32) {
-    let want = state.to_string();
-    let w: &str = &want;
+    // the states of the block are named (idle, then one for each of the first five instructions)
+    let names = ["idle", "one", "two", "three", "four", "five"];
+    let w: &str = names[state.clamp(0, 5) as usize];
     let same = game.native_block_property(pos, "state").map(|v| v == w).unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "state", w);
@@ -18657,7 +18783,7 @@ fn piston_put(game: &mut Game<'_>, p: [i32; 3], name: &str, props: &[(&str, &str
     for (k, v) in props {
         game.native_set_block_property(p, k, v);
     }
-    if name == PISTON_HEAD {
+    if name == PISTON_HEAD || name == PISTON_POLE {
         game.native_set_block_property(p, "hidden", "false");
     }
     true
@@ -18788,6 +18914,13 @@ fn piston_extend(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, st
         piston_put(game, pcell(pos, dir, ext), PISTON_POLE, &[("facing", face)]);
     }
     piston_put(game, head, PISTON_HEAD, &[("facing", face), ("type", if sticky { "sticky" } else { "normal" })]);
+    // The poles are one chain that slides through the piston: what goes out in front is taken from the back (the
+    // farthest pole), so the poles behind get fewer as the arm gets longer.
+    let rear = piston_range(game, pos, dir);
+    if rear > 0 {
+        let dim = game.dim.id().to_string();
+        game.native_set_block(&dim, pcell(pos, dir, -rear), BlockStateId(0), 3);
+    }
     true
 }
 
@@ -18811,6 +18944,12 @@ fn piston_retract(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, s
     }
     if ext >= 2 {
         piston_put(game, pcell(pos, dir, ext - 1), PISTON_HEAD, &[("facing", face), ("type", kind)]);
+    }
+    // the pole that left the back comes home to it
+    let rear = piston_range(game, pos, dir);
+    let home = pcell(pos, dir, -(rear + 1));
+    if rear < PISTON_MAX_POLES && piston_free(game, home) {
+        piston_put(game, home, PISTON_POLE, &[("facing", face)]);
     }
     true
 }
@@ -18913,7 +19052,16 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
         .default_state(PISTON_HEAD)
         .and_then(|st| game.pack.assets.registry.state(st))
         .map(|st| st.properties.get("hidden").is_some())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && game
+            .pack
+            .assets
+            .registry
+            .default_state(PISTON_POLE)
+            .and_then(|st| game.pack.assets.registry.state(st))
+            .map(|st| st.properties.get("hidden").is_some())
+            .unwrap_or(false);
+    let ext_start = ext;
     // a head or pole lost without the piston knowing (an explosion, another piston): start again
     if ext > 0
         && (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 0
@@ -18938,7 +19086,8 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     }
     let mut moving = false;
     if rate != 0.0 {
-        let range = piston_range(game, pos, dir);
+        // the whole chain of poles: those behind and those already out in front
+        let range = piston_range(game, pos, dir) + ext;
         prog += rate;
         if prog >= 1.0 {
             // the head is over the next whole block: blocks it was pushing are set down one on, blocks it was
@@ -19056,9 +19205,37 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     if ext >= 1 {
         piston_head_hide(game, pos, dir, ext, smooth);
     }
-    piston_platform(game, pos, dir, ext as f32 + prog, smooth);
+    let rear = piston_range(game, pos, dir);
+    put_int(nbt, "prr", rear);
+    // the poles are drawn gliding too while the head glides (new ones start out visible, so after a step again)
+    if smooth != was_smooth || ext != ext_start {
+        piston_poles_hide(game, pos, dir, ext, rear, smooth);
+    }
+    let pc_off = if get_int(nbt, "pcd", 0) < 0 { prog - 1.0 } else { prog };
+    piston_platform(game, pos, dir, ext as f32 + prog, smooth, &get_text(nbt, "pcb"), pc_off);
     piston_show(game, pos, ext, moving);
     changed
+}
+
+// The poles stand (they still stop what hits them) but are not drawn while the piston draws the sliding chain.
+fn piston_poles_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, rear: i32, hide: bool) {
+    let want = if hide { "true" } else { "false" };
+    let mut cells: Vec<[i32; 3]> = Vec::new();
+    for k in 1..=rear {
+        cells.push(pcell(pos, dir, -k));
+    }
+    for k in 1..ext {
+        cells.push(pcell(pos, dir, k));
+    }
+    for c in cells {
+        if game.native_block(c).to_string() != PISTON_POLE {
+            continue;
+        }
+        let same = game.native_block_property(c, "hidden").map(|v| v == want).unwrap_or(true);
+        if !same {
+            game.native_set_block_property(c, "hidden", want);
+        }
+    }
 }
 
 // The block of the head is not drawn while the piston draws the gliding head itself (it still stops what hits it).
@@ -19074,41 +19251,68 @@ fn piston_head_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32,
     }
 }
 
-// An unseen shulker under the plate of an upward head while someone stands on it: the head glides, the blocks of
-// the world only step, and the shulker keeps whoever rides it on the plate (the same carrier as a contraption's).
-fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, smooth: bool) {
+// Solid ground for whoever stands on or leans against what the piston moves: unseen shulkers (the carrier a
+// bearing's contraption uses) follow the head plate of an upward piston and every block it carries, so what glides
+// keeps its collision.
+fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, smooth: bool, pcb: &str, off: f32) {
     let dim = game.dim.id().to_string();
-    let mut want = false;
-    if smooth && dir == [0, 1, 0] {
-        let top = f64::from(pos[1]) + f64::from(e) + 1.0;
-        for p in game.native_server_players() {
-            if p.dimension == dim
-                && p.game_mode != 3
-                && (p.position[0] - (f64::from(pos[0]) + 0.5)).abs() < 1.3
-                && (p.position[2] - (f64::from(pos[2]) + 0.5)).abs() < 1.3
-                && p.position[1] >= top - 0.4
-                && p.position[1] <= top + 1.8
-            {
-                want = true;
+    let mut feet: Vec<[f64; 3]> = Vec::new();
+    for p in game.native_server_players() {
+        let d = [p.position[0] - f64::from(pos[0]), p.position[1] - f64::from(pos[1]), p.position[2] - f64::from(pos[2])];
+        if p.dimension == dim && p.game_mode != 3 && d[0].abs() < SUPPORT_REACH && d[1].abs() < SUPPORT_REACH && d[2].abs() < SUPPORT_REACH {
+            feet.push(p.position);
+        }
+    }
+    let mut want: Vec<(usize, [f64; 3])> = Vec::new();
+    if !feet.is_empty() {
+        if smooth && dir == [0, 1, 0] {
+            // the plate of the head
+            let top = f64::from(pos[1]) + f64::from(e) + 1.0;
+            let near = feet.iter().any(|f| {
+                (f[0] - (f64::from(pos[0]) + 0.5)).abs() < 1.3
+                    && (f[2] - (f64::from(pos[2]) + 0.5)).abs() < 1.3
+                    && f[1] >= top - 0.4
+                    && f[1] <= top + 1.8
+            });
+            if near {
+                want.push((0, [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + f64::from(e), f64::from(pos[2]) + 0.5]));
             }
         }
-    }
-    let have: Option<u32> = match PLATS.lock() {
-        Ok(g) => g.as_ref().and_then(|m| m.get(&pos)).and_then(|h| h.get(&0)).copied(),
-        Err(_) => None,
-    };
-    if !want {
-        if have.is_some() {
-            platforms_clear(game, pos);
+        if !pcb.is_empty() {
+            let mut scored: Vec<(f64, usize, [f64; 3])> = Vec::new();
+            for (i, m) in moved_decode(pcb).iter().enumerate() {
+                let c = [
+                    f64::from(pos[0] + m.at[0]) + 0.5 + f64::from(dir[0]) * f64::from(off),
+                    f64::from(pos[1] + m.at[1]) + 0.5 + f64::from(dir[1]) * f64::from(off),
+                    f64::from(pos[2] + m.at[2]) + 0.5 + f64::from(dir[2]) * f64::from(off),
+                ];
+                let mut best = f64::MAX;
+                for f in &feet {
+                    let (dx, dy, dz) = (c[0] - f[0], c[1] - (f[1] + 0.9), c[2] - f[2]);
+                    best = best.min(dx * dx + dy * dy + dz * dz);
+                }
+                if best <= PLATFORM_RANGE * PLATFORM_RANGE {
+                    scored.push((best, i + 1, [c[0], c[1] - 0.5, c[2]]));
+                }
+            }
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(PLATFORM_MAX);
+            want.extend(scored.into_iter().map(|(_, i, p)| (i, p)));
         }
+    }
+    let mut have: HashMap<usize, u32> = match PLATS.lock() {
+        Ok(g) => g.as_ref().and_then(|m| m.get(&pos).cloned()).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    };
+    if want.is_empty() && have.is_empty() {
         return;
     }
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + f64::from(e), f64::from(pos[2]) + 0.5];
-    if let Some(id) = have {
-        if game.native_teleport_mob(&dim, id, at) {
-            return;
+    let wanted: HashSet<usize> = want.iter().map(|w| w.0).collect();
+    let gone: Vec<usize> = have.keys().filter(|k| !wanted.contains(k)).copied().collect();
+    for k in gone {
+        if let Some(id) = have.remove(&k) {
+            game.native_remove_mob(&dim, id);
         }
-        platforms_clear(game, pos);
     }
     let spawn = NativeSpawn {
         name: Some(PLATFORM_NAME.to_string()),
@@ -19119,12 +19323,29 @@ fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, sm
         no_gravity: true,
         ..NativeSpawn::default()
     };
-    if let Some(id) = game.native_spawn_mob(&dim, "minecraft:shulker", at, &spawn) {
-        if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
-            m.name_visible = false;
+    for (i, p) in &want {
+        match have.get(i).copied() {
+            Some(id) => {
+                if !game.native_teleport_mob(&dim, id, *p) {
+                    have.remove(i);
+                }
+            }
+            None => {
+                if let Some(id) = game.native_spawn_mob(&dim, "minecraft:shulker", *p, &spawn) {
+                    if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
+                        m.name_visible = false;
+                    }
+                    have.insert(*i, id);
+                }
+            }
         }
-        if let Ok(mut g) = PLATS.lock() {
-            g.get_or_insert_with(HashMap::new).entry(pos).or_default().insert(0, id);
+    }
+    if let Ok(mut g) = PLATS.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        if have.is_empty() {
+            map.remove(&pos);
+        } else {
+            map.insert(pos, have);
         }
     }
 }
@@ -19134,7 +19355,7 @@ fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
     let (speed, ext, prog) = game
         .native_with_mod_block_entity(pos, |e| (get_f32(&e.nbt, "speed"), get_int(&e.nbt, "pext", 0), get_f32(&e.nbt, "ppg")))
         .unwrap_or((0.0, 0, 0.0));
-    let range = piston_range(game, pos, me.front);
+    let range = piston_range(game, pos, me.front) + ext;
     let out = ext as f32 + prog;
     let s = sect();
     let line = s.clone()
