@@ -1292,7 +1292,26 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
     }
     let out = Node::new(Kind::Belt, axis_of(dir), dir);
     let part = BeltItem { count, ..item.clone() };
-    belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0)
+    let ok = belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0);
+    if !ok && (game.ticks as i64).rem_euclid(200) < 3 {
+        // say why, once in a while: what stands there and whether it is a belt running the same way
+        let name = game.native_block(at).to_string();
+        let belt = match node_at(game, at) {
+            Some(n) if n.kind == Kind::Belt => {
+                if n.front == dir { "a belt the same way".to_string() } else { "a belt facing another way".to_string() }
+            }
+            _ => "not a belt".to_string(),
+        };
+        let line = "Create tunnel: ".to_string()
+            + &(at[0].to_string() + " " + &at[1].to_string() + " " + &at[2].to_string())
+            + " took nothing ("
+            + &name
+            + ", "
+            + &belt
+            + ")";
+        say(game, &line);
+    }
+    ok
 }
 
 // One output of a tunnel group: `give` is the belt cell and direction the stack is handed over from (None is on
@@ -1337,9 +1356,55 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     outs.push(TunnelOut { give: None, allows: pass_ok });
     // the rest of the row, each side of this tunnel in turn
     let (lo, hi) = tunnel_group(game, tunnel, axis);
+    // BrassTunnelBlockEntity.getAdjacent: "left" is the counter-clockwise side of the tunnel's positive axis
+    // direction: north when the row runs along z, east when it runs along x; the left chain comes first
+    let left_is_low = axis == 2;
     let mut row: Vec<i32> = Vec::new();
-    row.extend((1..=lo).map(|d| -d));
-    row.extend(1..=hi);
+    if left_is_low {
+        row.extend((1..=lo).map(|d| -d));
+        row.extend(1..=hi);
+    } else {
+        row.extend(1..=hi);
+        row.extend((1..=lo).map(|d| -d));
+    }
+    // Synchronize Inputs: a stack waits until every tunnel of the row has one waiting, then all let go together
+    if mode == 6 {
+        let go = game
+            .native_with_mod_block_entity(tunnel, |e| {
+                let g = get_int(&e.nbt, "sy", 0) == 1;
+                if g {
+                    put_int(&mut e.nbt, "sy", 0);
+                }
+                g
+            })
+            .unwrap_or(false);
+        if !go {
+            let mut others: Vec<[i32; 3]> = Vec::new();
+            let mut all_waiting = true;
+            for &k in &row {
+                let mut p = tunnel;
+                p[axis] += k;
+                let belt = [p[0], p[1] - 1, p[2]];
+                if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt" {
+                    continue;
+                }
+                let waiting = game
+                    .native_with_mod_block_entity(belt, |e| belt_items(&e.nbt).iter().any(|b| !b.moving && (b.p - 0.5).abs() <= 0.35))
+                    .unwrap_or(false);
+                if waiting {
+                    others.push(p);
+                } else {
+                    all_waiting = false;
+                }
+            }
+            if !all_waiting {
+                return Route::Hold(item.count);
+            }
+            for p in others {
+                let _ = game.native_with_mod_block_entity(p, |e| put_int(&mut e.nbt, "sy", 1));
+            }
+        }
+    }
     for k in row {
         let mut p = tunnel;
         p[axis] += k;
@@ -1358,6 +1423,10 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 continue;
             }
             if dir == fwd {
+                let turning = game.native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed") != 0.0).unwrap_or(false);
+                if !turning {
+                    continue;
+                }
                 let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
                 outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter) });
             } else if dir[axis] != 0 {
@@ -1372,7 +1441,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     let n = outs.len();
     let total = item.count;
     let force = mode == 1 || mode == 3;
-    let split = mode == 0 || mode == 1 || (mode == 6 && total > 1);
+    let split = mode == 0 || mode == 1;
     let mut first = rr.rem_euclid(n as i32) as usize;
     if mode == 5 {
         first = ((fan_rand() * n as f32) as usize).min(n - 1);
@@ -2275,9 +2344,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                 (
                     [
                         // just outside the mouth, so it clears the funnel's own body and falls straight down
-                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.62,
-                        f64::from(pos[1]) + 0.3,
-                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.62,
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.55,
+                        f64::from(pos[1]) + 0.15,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.55,
                     ],
                     // it falls straight down, not out to the side
                     [0.0, 0.0, 0.0],
@@ -16162,7 +16231,7 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
         return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].into_iter().map(|n| (n, 0.469, y, false)).collect();
     }
     if on_belt && inline {
-        vec![(facing, -0.065, 13.0 / 16.0, false)]
+        vec![(facing, 0.05, 13.0 / 16.0, false)]
     } else if on_belt {
         vec![(facing, 0.042 + 0.04, 0.75 - 0.016, true)]
     } else {
@@ -18560,12 +18629,13 @@ fn seq_describe(kind: i32) -> &'static str {
     }
 }
 
+// forward turns clockwise, reverse counter-clockwise: tap to go round x2, x1, reverse x1, reverse x2
 fn seq_speed_label(modi: i32) -> &'static str {
     match modi {
-        2 => "x2",
-        -1 => "-x1",
-        -2 => "-x2",
-        _ => "x1",
+        2 => "x2 >",
+        -1 => "< x1",
+        -2 => "< x2",
+        _ => "x1 >",
     }
 }
 
@@ -18649,7 +18719,11 @@ fn seq_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 2
         let hot = |part: i32| over == Some(base + part);
         if let Some(id) = over {
             if (id - 100) / 10 == r as i32 {
-                hint = seq_describe(kind);
+                hint = if (id - 100) % 10 == 5 {
+                    "Speed: tap for x2, x1, then < reverse x1, x2"
+                } else {
+                    seq_describe(kind)
+                };
             }
         }
         // the number of the row, lit while its instruction runs
@@ -18837,6 +18911,18 @@ fn piston_collect(game: &mut Game<'_>, start: [i32; 3], dir: [i32; 3], push: boo
             }
             continue;
         };
+        // glue can reach the arm or the piston itself: they stay (the head carries only what lies ahead of it)
+        let behind = {
+            let a = axis_of(dir);
+            let along = (p[a] - start[a]) * dir[a];
+            (0..3).all(|k| k == a || p[k] == start[k]) && along < 0
+        };
+        if name == PISTON_HEAD || name == PISTON_POLE || behind {
+            if p == start {
+                return Err(());
+            }
+            continue;
+        }
         if found.len() >= BEARING_MAX_BLOCKS {
             return Err(());
         }
@@ -19083,6 +19169,25 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     if had_pc && ext == 0 && get_int(nbt, "pcd", 0) < 0 {
         piston_pc_land(game, pos, nbt, dir, 0);
         changed = true;
+    }
+    // whatever happens, what the piston carries is never kept out of the world for long
+    if had_pc {
+        let age = get_int(nbt, "pcage", 0) + 1;
+        if age > 400 {
+            let d = get_int(nbt, "pcd", 0);
+            let shift = if d > 0 {
+                if prog >= 0.5 { 1 } else { 0 }
+            } else if prog >= 0.5 {
+                0
+            } else {
+                -1
+            };
+            piston_pc_land(game, pos, nbt, dir, shift);
+            put_int(nbt, "pcage", 0);
+            changed = true;
+        } else {
+            put_int(nbt, "pcage", age);
+        }
     }
     let mut moving = false;
     if rate != 0.0 {
