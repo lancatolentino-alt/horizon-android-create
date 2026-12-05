@@ -1771,6 +1771,26 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     }
     let mut changed = false;
     let (lo, hi) = tunnel_group(game, pos, axis);
+    // TEMPORARY diagnostic: every second an orange flame over a tunnel that counts four more tunnels in its row, a
+    // blue flame on the belt past it when that belt can take what the tunnel hands on
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(20) == 0 {
+        if lo + hi >= 4 {
+            for i in 0..6 {
+                game.native_flame_particle([f64::from(pos[0]) + 0.2 + f64::from(i) * 0.12, f64::from(pos[1]) + 1.2, f64::from(pos[2]) + 0.5], false);
+            }
+        }
+        let belt = [pos[0], pos[1] - 1, pos[2]];
+        if let Some(n) = node_at(game, belt) {
+            if n.kind == Kind::Belt {
+                let b2 = add3(belt, n.front);
+                if matches!(node_at(game, b2), Some(m) if m.kind == Kind::Belt && m.front == n.front) {
+                    for i in 0..6 {
+                        game.native_flame_particle([f64::from(b2[0]) + 0.2 + f64::from(i) * 0.12, f64::from(b2[1]) + 1.0, f64::from(b2[2]) + 0.5], true);
+                    }
+                }
+            }
+        }
+    }
     // what the rest of the row holds: the newest version and its mode
     let mut best = (get_int(nbt, "mv", 0), get_int(nbt, "mode", 0));
     let mut newest = best.0;
