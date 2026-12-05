@@ -1314,6 +1314,45 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
     ok
 }
 
+// What the game sees of the row of tunnels this one is in: one line for each tunnel and its belt.
+fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
+    let Some(a) = game.native_block_property(pos, "axis") else { return };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else {
+        say(game, "Create tunnel: its axis is not understood");
+        return;
+    };
+    let (lo, hi) = tunnel_group(game, pos, axis);
+    let mode = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0)).unwrap_or(0);
+    let head = "Create tunnel: mode ".to_string() + &mode.to_string() + ", row " + &lo.to_string() + "+" + &hi.to_string();
+    say(game, &head);
+    for k in -lo..=hi {
+        let mut p = pos;
+        p[axis] += k;
+        let belt = [p[0], p[1] - 1, p[2]];
+        let tname = game.native_block(p).to_string();
+        let bname = game.native_block(belt).to_string();
+        let speed = game.native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed")).unwrap_or(-1.0);
+        let front = match node_at(game, belt) {
+            Some(n) => n.front[0].to_string() + " " + &n.front[1].to_string() + " " + &n.front[2].to_string(),
+            None => "no belt".to_string(),
+        };
+        let beyond = game.native_block(add3(belt, node_at(game, belt).map(|n| n.front).unwrap_or([0, 0, 0]))).to_string();
+        let line = "  ".to_string()
+            + &k.to_string()
+            + ": "
+            + tname.trim_start_matches("create:")
+            + ", belt "
+            + bname.trim_start_matches("create:")
+            + " speed "
+            + &(speed as i32).to_string()
+            + " facing "
+            + &front
+            + ", beyond: "
+            + beyond.trim_start_matches("create:");
+        say(game, &line);
+    }
+}
+
 // At most one note from the tunnels every three seconds, so the chat is not flooded.
 static TUNNEL_NOTE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1000);
 
@@ -12498,6 +12537,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             if !(held_item.is_some() && crouching(game)) {
                 *canceled = true;
             }
+            // an empty hand on the body says how the row looks to the game (see the chat)
+            if held_item.is_none() && !crouching(game) && fresh_click(game, pos) {
+                tunnel_info(game, pos);
+            }
             return;
         };
         if crouching(game) {
@@ -12519,8 +12562,12 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             return;
         }
         // an empty hand opens the mode menu only from the box on top; the filter boxes on the sides have no menu
+        // (they say how the row of tunnels looks to the game instead)
         if !slot.top {
             *canceled = true;
+            if fresh_click(game, pos) {
+                tunnel_info(game, pos);
+            }
         }
         return;
     }
