@@ -1293,7 +1293,7 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
     let out = Node::new(Kind::Belt, axis_of(dir), dir);
     let part = BeltItem { count, ..item.clone() };
     let ok = belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0);
-    if !ok && (game.ticks as i64).rem_euclid(200) < 3 {
+    if !ok {
         // say why, once in a while: what stands there and whether it is a belt running the same way
         let name = game.native_block(at).to_string();
         let belt = match node_at(game, at) {
@@ -1309,9 +1309,21 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
             + ", "
             + &belt
             + ")";
-        say(game, &line);
+        tunnel_note(game, &line);
     }
     ok
+}
+
+// At most one note from the tunnels every three seconds, so the chat is not flooded.
+static TUNNEL_NOTE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1000);
+
+fn tunnel_note(game: &mut Game<'_>, text: &str) {
+    let now = game.ticks as i64;
+    let last = TUNNEL_NOTE.load(std::sync::atomic::Ordering::Relaxed);
+    if now - last >= 60 || now < last {
+        TUNNEL_NOTE.store(now, std::sync::atomic::Ordering::Relaxed);
+        say(game, text);
+    }
 }
 
 // One output of a tunnel group: `give` is the belt cell and direction the stack is handed over from (None is on
@@ -1531,6 +1543,27 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
     }
     let remaining = kept + left;
+    {
+        let line = "Create tunnel: mode ".to_string()
+            + &mode.to_string()
+            + ", row "
+            + &lo.to_string()
+            + "+"
+            + &hi.to_string()
+            + ", "
+            + &n.to_string()
+            + " outputs, stack "
+            + &total.to_string()
+            + ", started at "
+            + &first.to_string()
+            + ", handed on "
+            + &moved.to_string()
+            + ", kept "
+            + &kept.to_string()
+            + ", refused "
+            + &left.to_string();
+        tunnel_note(game, &line);
+    }
     if remaining == 0 {
         return Route::Gone;
     }
