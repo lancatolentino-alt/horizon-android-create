@@ -1350,6 +1350,24 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
             + ", beyond: "
             + beyond.trim_start_matches("create:");
         say(game, &line);
+        // also shown in the world, in case the chat is not seen: orange flames over every tunnel the game counts in
+        // the row, blue flames on the belt beyond a tunnel when that belt can take what the tunnel sends it
+        for i in 0..8 {
+            let j = f64::from(i) * 0.09;
+            game.native_flame_particle([f64::from(p[0]) + 0.2 + j, f64::from(p[1]) + 1.15, f64::from(p[2]) + 0.5], false);
+        }
+        if let Some(n) = node_at(game, belt) {
+            if n.kind == Kind::Belt {
+                let b2 = add3(belt, n.front);
+                let takes = matches!(node_at(game, b2), Some(m) if m.kind == Kind::Belt && m.front == n.front);
+                if takes {
+                    for i in 0..8 {
+                        let j = f64::from(i) * 0.09;
+                        game.native_flame_particle([f64::from(b2[0]) + 0.2 + j, f64::from(b2[1]) + 0.95, f64::from(b2[2]) + 0.5], true);
+                    }
+                }
+            }
+        }
     }
 }
 
