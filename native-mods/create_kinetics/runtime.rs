@@ -1380,7 +1380,7 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
 // TEMPORARY diagnostic that cannot be missed: a marker item dropped in the world (picked up by nobody for a while).
 // gold nugget over a tunnel that is routing a stack; redstone on the belt that took a stack, stick on the one that
 // refused it. At most one every half second.
-static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 2] = [std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000)];
+static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 3] = [std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000)];
 
 fn tunnel_marker(game: &mut Game<'_>, at: [f64; 3], item: &str, which: usize) {
     let now = game.ticks as i64;
@@ -1499,10 +1499,17 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         let mut p = tunnel;
         p[axis] += k;
         let belt = [p[0], p[1] - 1, p[2]];
+        let above = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 1.6, f64::from(p[2]) + 0.5];
         if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt" {
+            // apple: a tunnel of the row that is not a brass tunnel on a belt
+            tunnel_marker(game, above, "minecraft:apple", 2);
             continue;
         }
-        let Some(n) = node_at(game, belt) else { continue };
+        let Some(n) = node_at(game, belt) else {
+            // bone: the belt under it is not understood as a belt piece
+            tunnel_marker(game, above, "minecraft:bone", 2);
+            continue;
+        };
         let fwd = n.front;
         let (g0, g1, g2, g3) = game
             .native_with_mod_block_entity(p, |e| (get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3")))
@@ -1515,6 +1522,8 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             if dir == fwd {
                 let turning = game.native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed") != 0.0).unwrap_or(false);
                 if !turning {
+                    // coal: that belt does not turn
+                    tunnel_marker(game, above, "minecraft:coal", 2);
                     continue;
                 }
                 let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
