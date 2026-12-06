@@ -1293,6 +1293,12 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
     let out = Node::new(Kind::Belt, axis_of(dir), dir);
     let part = BeltItem { count, ..item.clone() };
     let ok = belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0);
+    tunnel_marker(
+        game,
+        [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.2, f64::from(at[2]) + 0.5],
+        if ok { "minecraft:redstone" } else { "minecraft:stick" },
+        0,
+    );
     if !ok {
         // say why, once in a while: what stands there and whether it is a belt running the same way
         let name = game.native_block(at).to_string();
@@ -1371,6 +1377,20 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
     }
 }
 
+// TEMPORARY diagnostic that cannot be missed: a marker item dropped in the world (picked up by nobody for a while).
+// gold nugget over a tunnel that is routing a stack; redstone on the belt that took a stack, stick on the one that
+// refused it. At most one every half second.
+static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 2] = [std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000)];
+
+fn tunnel_marker(game: &mut Game<'_>, at: [f64; 3], item: &str, which: usize) {
+    let now = game.ticks as i64;
+    let last = TUNNEL_MARK[which].load(std::sync::atomic::Ordering::Relaxed);
+    if now - last >= 10 || now < last {
+        TUNNEL_MARK[which].store(now, std::sync::atomic::Ordering::Relaxed);
+        game.spawn_item(stack_of(item, 1), at, [0.0, 0.0, 0.0], 6000);
+    }
+}
+
 // At most one note from the tunnels every three seconds, so the chat is not flooded.
 static TUNNEL_NOTE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1000);
 
@@ -1396,6 +1416,7 @@ struct TunnelOut {
 // Modes (as in Create): 0 split, 1 forced split, 2 round robin, 3 forced round robin, 4 prefer nearest,
 // 5 randomize, 6 synchronize.
 fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &BeltItem, to_high: bool) -> Route {
+    tunnel_marker(game, [f64::from(tunnel[0]) + 0.5, f64::from(tunnel[1]) + 1.6, f64::from(tunnel[2]) + 0.5], "minecraft:gold_nugget", 1);
     let Some(a) = game.native_block_property(tunnel, "axis") else { return Route::Pass(item.count) };
     let Some(axis) = tunnel_side_axis(&a.to_string()) else { return Route::Pass(item.count) };
     let (mode, rr, f0, f1, e0, e1) = game
