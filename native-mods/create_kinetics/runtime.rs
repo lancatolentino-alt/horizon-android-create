@@ -1391,6 +1391,15 @@ fn tunnel_marker(game: &mut Game<'_>, at: [f64; 3], item: &str, which: usize) {
     }
 }
 
+// paper: an output that a filter keeps this item out of (the hand-over is never tried)
+fn tunnel_filtered(game: &mut Game<'_>, out: &TunnelOut, tunnel: [i32; 3]) {
+    let at = match out.give {
+        Some((f, d)) => add3(f, d),
+        None => tunnel,
+    };
+    tunnel_marker(game, [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.6, f64::from(at[2]) + 0.5], "minecraft:paper", 2);
+}
+
 // At most one note from the tunnels every three seconds, so the chat is not flooded.
 static TUNNEL_NOTE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1000);
 
@@ -1408,6 +1417,24 @@ fn tunnel_note(game: &mut Game<'_>, text: &str) {
 struct TunnelOut {
     give: Option<([i32; 3], [i32; 3])>,
     allows: bool,
+}
+
+// Whether something that takes a stack stands next to the belt cell `from` in direction `dir`: a belt running that way,
+// a saw, a depot or a basin. A solid block that cannot take it is no output (Create lists only real targets).
+fn tunnel_can_take(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> bool {
+    let next = add3(from, dir);
+    if let Some(n) = node_at(game, next) {
+        if n.kind == Kind::Belt && n.front == dir {
+            return true;
+        }
+        if n.kind == Kind::Saw {
+            return true;
+        }
+    }
+    if game.native_block(next) == BASIN_BLOCK {
+        return true;
+    }
+    matches!(depot_at(game, next), Some(_))
 }
 
 // A brass tunnel decides where a stack goes, as BrassTunnelBlockEntity.distribute does. A row of connected tunnels is
@@ -1437,7 +1464,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         if dir[axis] == 0 {
             continue;
         }
-        if tunnel_name(&game.native_block(add3(tunnel, dir))) || is_air(&game.native_block(add3(below, dir))) {
+        if tunnel_name(&game.native_block(add3(tunnel, dir))) || !tunnel_can_take(game, below, dir) {
             continue;
         }
         let side = if dir[axis] < 0 { 0 } else { 1 };
@@ -1529,7 +1556,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
                 outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter) });
             } else if dir[axis] != 0 {
-                if tunnel_name(&game.native_block(add3(p, dir))) || is_air(&game.native_block(add3(belt, dir))) {
+                if tunnel_name(&game.native_block(add3(p, dir))) || !tunnel_can_take(game, belt, dir) {
                     continue;
                 }
                 let side = if dir[axis] < 0 { &g0 } else { &g1 };
@@ -1571,6 +1598,9 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                     next.push(i);
                     continue;
                 }
+                if !outs[i].allows {
+                    tunnel_filtered(game, &outs[i], tunnel);
+                }
                 let ok = outs[i].allows
                     && match outs[i].give {
                         None => {
@@ -1606,6 +1636,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 break;
             }
             if !outs[i].allows {
+                tunnel_filtered(game, &outs[i], tunnel);
                 failed = true;
                 continue;
             }
