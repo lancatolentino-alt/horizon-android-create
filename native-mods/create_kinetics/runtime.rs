@@ -1383,6 +1383,11 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
 static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 3] = [std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000)];
 
 fn tunnel_marker(game: &mut Game<'_>, at: [f64; 3], item: &str, which: usize) {
+    // the debug markers are switched off (they dropped items on the belts)
+    const MARKERS: bool = false;
+    if !MARKERS {
+        return;
+    }
     let now = game.ticks as i64;
     let last = TUNNEL_MARK[which].load(std::sync::atomic::Ordering::Relaxed);
     if now - last >= 10 || now < last {
@@ -1412,11 +1417,30 @@ fn tunnel_note(game: &mut Game<'_>, text: &str) {
     }
 }
 
+// The turn each tunnel's round robin is on, kept in memory as well as in the tunnel (so it never depends on a write
+// into the tunnel getting through while a belt is being ticked).
+static TUNNEL_TURN: Mutex<Option<HashMap<[i32; 3], i32>>> = Mutex::new(None);
+
+fn tunnel_turn_get(tunnel: [i32; 3]) -> Option<i32> {
+    match TUNNEL_TURN.lock() {
+        Ok(g) => g.as_ref().and_then(|m| m.get(&tunnel).copied()),
+        Err(_) => None,
+    }
+}
+
+fn tunnel_turn_set(tunnel: [i32; 3], turn: i32) {
+    if let Ok(mut g) = TUNNEL_TURN.lock() {
+        g.get_or_insert_with(HashMap::new).insert(tunnel, turn);
+    }
+}
+
 // One output of a tunnel group: `give` is the belt cell and direction the stack is handed over from (None is on
 // along this tunnel's own belt), `allows` whether the filter of that side lets the item through.
 struct TunnelOut {
     give: Option<([i32; 3], [i32; 3])>,
     allows: bool,
+    // where it lies from left to right (seen standing at the ends of the belts, looking at the tunnels)
+    lat: i32,
 }
 
 // Whether something that takes a stack stands next to the belt cell `from` in direction `dir`: a belt running that way,
@@ -1446,11 +1470,12 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     tunnel_marker(game, [f64::from(tunnel[0]) + 0.5, f64::from(tunnel[1]) + 1.6, f64::from(tunnel[2]) + 0.5], "minecraft:gold_nugget", 1);
     let Some(a) = game.native_block_property(tunnel, "axis") else { return Route::Pass(item.count) };
     let Some(axis) = tunnel_side_axis(&a.to_string()) else { return Route::Pass(item.count) };
-    let (mode, rr, f0, f1, e0, e1) = game
+    let (mode, rr_saved, f0, f1, e0, e1) = game
         .native_with_mod_block_entity(tunnel, |e| {
             (get_int(&e.nbt, "mode", 0), get_int(&e.nbt, "rr", 0), get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3"))
         })
         .unwrap_or((0, 0, String::new(), String::new(), String::new(), String::new()));
+    let _ = rr_saved;
     let lets = |f: &str| f.is_empty() || f == item.item;
     // the filter on the end the stack is heading for decides whether it may go on along the belt
     let end_filter = if to_high { e1 } else { e0 };
@@ -1458,6 +1483,12 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     let stay = |c: u32| if pass_ok { Route::Pass(c) } else { Route::Hold(c) };
     // Create's order of the four directions
     let order4: [[i32; 3]; 4] = [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]];
+    // to the right of someone who stands where the belts end and looks back at the tunnels
+    let right: [i32; 3] = match node_at(game, below) {
+        Some(n) => [n.front[2], 0, -n.front[0]],
+        None => [0, 0, 0],
+    };
+    let lat_of = |c: [i32; 3]| c[0] * right[0] + c[1] * right[1] + c[2] * right[2];
     let mut outs: Vec<TunnelOut> = Vec::new();
     // this tunnel: the sides across the belt, then on along the belt
     for dir in order4 {
@@ -1468,9 +1499,9 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             continue;
         }
         let side = if dir[axis] < 0 { 0 } else { 1 };
-        outs.push(TunnelOut { give: Some((below, dir)), allows: lets(if side == 0 { &f0 } else { &f1 }) });
+        outs.push(TunnelOut { give: Some((below, dir)), allows: lets(if side == 0 { &f0 } else { &f1 }), lat: lat_of(add3(below, dir)) });
     }
-    outs.push(TunnelOut { give: None, allows: pass_ok });
+    outs.push(TunnelOut { give: None, allows: pass_ok, lat: lat_of(below) });
     // the rest of the row, each side of this tunnel in turn
     let (lo, hi) = tunnel_group(game, tunnel, axis);
     // BrassTunnelBlockEntity.getAdjacent: "left" is the counter-clockwise side of the tunnel's positive axis
@@ -1554,17 +1585,25 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                     continue;
                 }
                 let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
-                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter) });
+                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter), lat: lat_of(belt) });
             } else if dir[axis] != 0 {
                 if tunnel_name(&game.native_block(add3(p, dir))) || !tunnel_can_take(game, belt, dir) {
                     continue;
                 }
                 let side = if dir[axis] < 0 { &g0 } else { &g1 };
-                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(side) });
+                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(side), lat: lat_of(add3(belt, dir)) });
             }
         }
     }
+    // Split and round robin go from left to right, starting with the lane the stack came in on
+    if mode <= 3 && right != [0, 0, 0] {
+        outs.sort_by_key(|o| o.lat);
+    }
     let n = outs.len();
+    let rr = match tunnel_turn_get(tunnel) {
+        Some(v) => v,
+        None => outs.iter().position(|o| o.give.is_none()).unwrap_or(0) as i32,
+    };
     let total = item.count;
     let force = mode == 1 || mode == 3;
     let split = mode == 0 || mode == 1;
@@ -1579,6 +1618,9 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     let mut kept = 0u32; // goes on along this tunnel's belt
     let mut left = total; // nobody took it
     let mut failed = false;
+    // the output that took the stack: the next one in turn is the one after it, so an output that refuses does not
+    // give its neighbour a double turn
+    let mut accepted: Option<usize> = None;
     if split {
         // every output its share (the first ones one more when it does not divide); what an output cannot take
         // goes round once more among the others
@@ -1618,6 +1660,9 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 if ok {
                     round -= amount;
                     next.push(i);
+                    if accepted.is_none() {
+                        accepted = Some(i);
+                    }
                 } else {
                     failed = true;
                 }
@@ -1644,11 +1689,13 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 None => {
                     kept += left;
                     left = 0;
+                    accepted = Some(i);
                 }
                 Some((f, d)) => {
                     if tunnel_give_dir(game, f, d, item, left) {
                         moved += left;
                         left = 0;
+                        accepted = Some(i);
                     } else {
                         failed = true;
                     }
@@ -1657,7 +1704,11 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         }
     }
     if moved > 0 || kept > 0 {
-        let next = rr + 1;
+        let next = match accepted {
+            Some(i) => i as i32 + 1,
+            None => rr + 1,
+        };
+        tunnel_turn_set(tunnel, next.rem_euclid(1000));
         let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
     }
     let remaining = kept + left;
@@ -2515,9 +2566,11 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                 (
                     [
                         // just outside the mouth, so it clears the funnel's own body and falls straight down
-                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.55,
-                        f64::from(pos[1]) + 0.15,
-                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.55,
+                        // the middle of the funnel, in the open half of its block (the closed half is solid), so it
+                        // does not get shoved aside
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.12,
+                        f64::from(pos[1]) + 0.2,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.12,
                     ],
                     // it falls straight down, not out to the side
                     [0.0, 0.0, 0.0],
