@@ -1284,15 +1284,34 @@ struct TunnelDest {
     dir: [i32; 3],
 }
 
+// The way the belt at `at` really carries its items in the world: its front, turned round when its rotation or its
+// placement makes it run the other way (next to each other, belts are often driven opposite ways).
+fn belt_move_dir(game: &mut Game<'_>, at: [i32; 3]) -> Option<[i32; 3]> {
+    let n = node_at(game, at)?;
+    if n.kind != Kind::Belt {
+        return None;
+    }
+    let speed = game.native_with_mod_block_entity(at, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+    let sign = (if speed > 0.0 { 1.0f32 } else { -1.0 }) * belt_flip_of(&n);
+    Some(if sign < 0.0 { neg(n.front) } else { n.front })
+}
+
 // Hands `count` of the item over from the belt cell `from` to what stands next to it in direction `dir`.
 fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &BeltItem, count: u32) -> bool {
     let at = add3(from, dir);
     if is_air(&game.native_block(at)) {
         return false;
     }
-    let out = Node::new(Kind::Belt, axis_of(dir), dir);
+    // along the belt: its own front, and the sign of the way it runs; across it: a belt running that way
+    let (out, sign) = match node_at(game, from) {
+        Some(n) if n.kind == Kind::Belt && n.slope == 0 && axis_of(dir) == axis_of(n.front) => {
+            let sg = if dir == n.front { 1.0f32 } else { -1.0 };
+            (n, sg)
+        }
+        _ => (Node::new(Kind::Belt, axis_of(dir), dir), 1.0f32),
+    };
     let part = BeltItem { count, ..item.clone() };
-    let ok = belt_hand_over(game, from, &out, 1.0, &part, 0.0, 16.0);
+    let ok = belt_hand_over(game, from, &out, sign, &part, 0.0, 16.0);
     tunnel_marker(
         game,
         [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.2, f64::from(at[2]) + 0.5],
@@ -1419,7 +1438,9 @@ fn tunnel_note(game: &mut Game<'_>, text: &str) {
 
 // The turn each tunnel's round robin is on, kept in memory as well as in the tunnel (so it never depends on a write
 // into the tunnel getting through while a belt is being ticked).
-// After ten seconds without a stack the turn is forgotten: the next stack starts again on the lane it came in on.
+// The turn stays as long as the game runs (as Create's pointer does), so the lanes are served in one steady order
+// however slowly or quickly stacks arrive. Changing the tunnel's mode (and back) starts the rotation again, on the
+// lane the next stack comes in on.
 static TUNNEL_TURN: Mutex<Option<HashMap<[i32; 3], (i32, i64)>>> = Mutex::new(None);
 
 fn tunnel_turn_get(tunnel: [i32; 3], now: i64) -> Option<i32> {
@@ -1427,15 +1448,55 @@ fn tunnel_turn_get(tunnel: [i32; 3], now: i64) -> Option<i32> {
         Ok(g) => g
             .as_ref()
             .and_then(|m| m.get(&tunnel).copied())
-            .filter(|(_, last)| now >= *last && now - *last <= 200)
-            .map(|(turn, _)| turn),
+            .map(|(turn, last)| {
+                let _ = (now, last);
+                turn
+            }),
         Err(_) => None,
     }
+}
+
+fn tunnel_turn_clear(tunnel: [i32; 3]) {
+    if let Ok(mut g) = TUNNEL_TURN.lock() {
+        if let Some(m) = g.as_mut() {
+            m.remove(&tunnel);
+        }
+    }
+    tunnel_wait_clear(tunnel);
 }
 
 fn tunnel_turn_set(tunnel: [i32; 3], turn: i32, now: i64) {
     if let Ok(mut g) = TUNNEL_TURN.lock() {
         g.get_or_insert_with(HashMap::new).insert(tunnel, (turn, now));
+    }
+}
+
+// An output that is only busy for a moment (a belt whose entry still holds the last item) is waited for, up to two
+// seconds, instead of passing the stack on to the next output at once: that is what made one lane get fewer and its
+// neighbour more. Returns true while the wait goes on.
+static TUNNEL_WAIT: Mutex<Option<HashMap<[i32; 3], i64>>> = Mutex::new(None);
+
+fn tunnel_wait(tunnel: [i32; 3], now: i64) -> bool {
+    let Ok(mut g) = TUNNEL_WAIT.lock() else { return false };
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get(&tunnel).copied() {
+        None => {
+            map.insert(tunnel, now);
+            true
+        }
+        Some(start) if now >= start && now - start <= 40 => true,
+        Some(_) => {
+            map.remove(&tunnel);
+            false
+        }
+    }
+}
+
+fn tunnel_wait_clear(tunnel: [i32; 3]) {
+    if let Ok(mut g) = TUNNEL_WAIT.lock() {
+        if let Some(m) = g.as_mut() {
+            m.remove(&tunnel);
+        }
     }
 }
 
@@ -1452,8 +1513,11 @@ struct TunnelOut {
 // a saw, a depot or a basin. A solid block that cannot take it is no output (Create lists only real targets).
 fn tunnel_can_take(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> bool {
     let next = add3(from, dir);
+    // on along the belt the next piece has the same front as this one (it may run either way); to the side it has
+    // to be a belt whose front is that side
+    let along = matches!(node_at(game, from), Some(m) if m.kind == Kind::Belt && axis_of(m.front) == axis_of(dir));
     if let Some(n) = node_at(game, next) {
-        if n.kind == Kind::Belt && n.front == dir {
+        if n.kind == Kind::Belt && (if along { axis_of(n.front) == axis_of(dir) && n.slope == 0 } else { n.front == dir }) {
             return true;
         }
         if n.kind == Kind::Saw {
@@ -1489,8 +1553,8 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     // Create's order of the four directions
     let order4: [[i32; 3]; 4] = [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]];
     // to the right of someone who stands where the belts end and looks back at the tunnels
-    let right: [i32; 3] = match node_at(game, below) {
-        Some(n) => [n.front[2], 0, -n.front[0]],
+    let right: [i32; 3] = match belt_move_dir(game, below) {
+        Some(m) => [m[2], 0, -m[0]],
         None => [0, 0, 0],
     };
     let lat_of = |c: [i32; 3]| c[0] * right[0] + c[1] * right[1] + c[2] * right[2];
@@ -1568,12 +1632,11 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             tunnel_marker(game, above, "minecraft:apple", 2);
             continue;
         }
-        let Some(n) = node_at(game, belt) else {
+        let Some(fwd) = belt_move_dir(game, belt) else {
             // bone: the belt under it is not understood as a belt piece
             tunnel_marker(game, above, "minecraft:bone", 2);
             continue;
         };
-        let fwd = n.front;
         let (g0, g1, g2, g3) = game
             .native_with_mod_block_entity(p, |e| (get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3")))
             .unwrap_or_default();
@@ -1669,6 +1732,13 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                         accepted = Some(i);
                     }
                 } else {
+                    if total == 1 && accepted.is_none() && outs[i].allows {
+                        if let Some((f, d)) = outs[i].give {
+                            if tunnel_can_take(game, f, d) && tunnel_wait(tunnel, game.ticks as i64) {
+                                return Route::Hold(total);
+                            }
+                        }
+                    }
                     failed = true;
                 }
             }
@@ -1702,6 +1772,10 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                         left = 0;
                         accepted = Some(i);
                     } else {
+                        // the output whose turn it is, only busy: wait for it a little
+                        if accepted.is_none() && i == order[0] && tunnel_can_take(game, f, d) && tunnel_wait(tunnel, game.ticks as i64) {
+                            return Route::Hold(left);
+                        }
                         failed = true;
                     }
                 }
@@ -1709,6 +1783,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         }
     }
     if moved > 0 || kept > 0 {
+        tunnel_wait_clear(tunnel);
         let next = match accepted {
             Some(i) => i as i32 + 1,
             None => rr + 1,
@@ -1781,6 +1856,7 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
             return;
         }
         let newest = tunnel_row_newest(game, pos);
+        tunnel_row_reset(game, pos);
         let next = game
             .native_with_mod_block_entity(pos, move |e| {
                 let next = (get_int(&e.nbt, "mode", 0) + 1) % 7;
@@ -1812,6 +1888,18 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
     let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "mv", newest + 1));
     game.native_block_entity_sync(pos);
     say(game, &(if clear { if had { "Brass tunnel: filter removed" } else { "Brass tunnel: no filter set" } } else { "Brass tunnel: filter set" }).to_string());
+}
+
+// Starts the rotation of every tunnel in the row over.
+fn tunnel_row_reset(game: &mut Game<'_>, pos: [i32; 3]) {
+    let Some(a) = game.native_block_property(pos, "axis") else { return };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else { return };
+    let (lo, hi) = tunnel_group(game, pos, axis);
+    for k in -lo..=hi {
+        let mut p = pos;
+        p[axis] += k;
+        tunnel_turn_clear(p);
+    }
 }
 
 // The newest setting version held anywhere in the row of tunnels this one stands in.
@@ -1927,6 +2015,12 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     if amount_commit_in(pos, nbt, "mode", 0, 6) {
         // changed here (in the menu): this is now the newest setting of the row, however often the others were set
         put_int(nbt, "mv", newest + 1);
+        // and the rotation of every tunnel in the row starts over
+        for k in -lo..=hi {
+            let mut p = pos;
+            p[axis] += k;
+            tunnel_turn_clear(p);
+        }
         changed = true;
     } else if best.0 > get_int(nbt, "mv", 0) {
         // the newest setting in the row wins
@@ -13156,11 +13250,13 @@ pub fn submit(
             if !pipe_open(game, pos, *d) {
                 continue;
             }
+            // The block's own model already draws the arm of every connection (the same 8x8x4 box as the
+            // "connection" and "rim_connector" parts): drawing it again on top made the two fight over the same
+            // faces and flicker. Only what the model does not have is drawn here.
             let parts: &[&str] = match pipe_attachment(game, pos, *d) {
-                1 => &["connection"],
-                2 => &["rim_connector"],
-                3 => &["rim_connector", "rim"],
-                _ => &["rim_connector", "drain"],
+                1 | 2 => &[],
+                3 => &["rim"],
+                _ => &["drain"],
             };
             for kind in parts {
                 game.native_draw_block(draw, "create:pipe_attach_part", &[("facing", dir_name(*d)), ("kind", *kind)]);
