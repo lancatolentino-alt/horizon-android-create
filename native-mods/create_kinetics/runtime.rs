@@ -1419,18 +1419,23 @@ fn tunnel_note(game: &mut Game<'_>, text: &str) {
 
 // The turn each tunnel's round robin is on, kept in memory as well as in the tunnel (so it never depends on a write
 // into the tunnel getting through while a belt is being ticked).
-static TUNNEL_TURN: Mutex<Option<HashMap<[i32; 3], i32>>> = Mutex::new(None);
+// After ten seconds without a stack the turn is forgotten: the next stack starts again on the lane it came in on.
+static TUNNEL_TURN: Mutex<Option<HashMap<[i32; 3], (i32, i64)>>> = Mutex::new(None);
 
-fn tunnel_turn_get(tunnel: [i32; 3]) -> Option<i32> {
+fn tunnel_turn_get(tunnel: [i32; 3], now: i64) -> Option<i32> {
     match TUNNEL_TURN.lock() {
-        Ok(g) => g.as_ref().and_then(|m| m.get(&tunnel).copied()),
+        Ok(g) => g
+            .as_ref()
+            .and_then(|m| m.get(&tunnel).copied())
+            .filter(|(_, last)| now >= *last && now - *last <= 200)
+            .map(|(turn, _)| turn),
         Err(_) => None,
     }
 }
 
-fn tunnel_turn_set(tunnel: [i32; 3], turn: i32) {
+fn tunnel_turn_set(tunnel: [i32; 3], turn: i32, now: i64) {
     if let Ok(mut g) = TUNNEL_TURN.lock() {
-        g.get_or_insert_with(HashMap::new).insert(tunnel, turn);
+        g.get_or_insert_with(HashMap::new).insert(tunnel, (turn, now));
     }
 }
 
@@ -1600,7 +1605,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         outs.sort_by_key(|o| o.lat);
     }
     let n = outs.len();
-    let rr = match tunnel_turn_get(tunnel) {
+    let rr = match tunnel_turn_get(tunnel, game.ticks as i64) {
         Some(v) => v,
         None => outs.iter().position(|o| o.give.is_none()).unwrap_or(0) as i32,
     };
@@ -1708,7 +1713,7 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             Some(i) => i as i32 + 1,
             None => rr + 1,
         };
-        tunnel_turn_set(tunnel, next.rem_euclid(1000));
+        tunnel_turn_set(tunnel, next.rem_euclid(1000), game.ticks as i64);
         let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
     }
     let remaining = kept + left;
@@ -6729,9 +6734,58 @@ fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound)
     }
 }
 
+// SpoutBlockEntity: while the stream runs (the first 12 of its 20 ticks) a drop falls from the nozzle every tick
+// (spawnProcessingParticles), and when the item is filled a splash of 20 bursts up where the stream lands
+// (spawnSplash). The window game keeps when it first saw the spout working, since the server's clock is not its own.
+static SPOUT_FX: Mutex<Option<HashMap<[i32; 3], (i64, bool)>>> = Mutex::new(None);
+
+fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
+    use horizon_client::particles::{ParticleOptions, ParticleType};
+    if !game.native_window() {
+        return;
+    }
+    let now = game.ticks as i64;
+    let working = get_int(nbt, "sw", 0) == 1;
+    let (start, splashed) = {
+        let Ok(mut g) = SPOUT_FX.lock() else { return };
+        let map = g.get_or_insert_with(HashMap::new);
+        if !working {
+            map.remove(&pos);
+            return;
+        }
+        *map.entry(pos).or_insert((now, false))
+    };
+    let kind = match get_text(nbt, "sf").as_str() {
+        "lava" => ParticleType::Flame,
+        "" => return,
+        _ => ParticleType::Splash,
+    };
+    let options = ParticleOptions::simple(kind);
+    let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+    if now - start <= 12 {
+        game.particles.add_with(&options, [x + 0.5, y, z + 0.5], [0.0, -0.1, 0.0], true, true);
+    }
+    if get_int(nbt, "sd", 0) == 1 && !splashed {
+        for k in 0..20 {
+            let r = |salt: i32| (f64::from(pseudo(game, pos, k * 5 + salt)) - 0.5) * 0.25;
+            let vel = [r(1), r(2).abs(), r(3)];
+            game.particles.add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
+        }
+        if let Ok(mut g) = SPOUT_FX.lock() {
+            if let Some(e) = g.get_or_insert_with(HashMap::new).get_mut(&pos) {
+                e.1 = true;
+            }
+        }
+    }
+}
+
 fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     let name = game.native_block(pos);
     window_cracks(game, pos, &name, nbt);
+    if name == "create:spout" {
+        spout_fx(game, pos, nbt);
+        return;
+    }
     if name != "create:millstone"
         && name != "create:mechanical_saw"
         && name != "create:crushing_wheel"
@@ -12200,6 +12254,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "sw", get_int(&entity.nbt, "sw", 0));
         // the spout's filling: when it began and what it pours (the stream is drawn from these)
         put_int(&mut c, "st", get_int(&entity.nbt, "st", 0));
+        put_int(&mut c, "sd", get_int(&entity.nbt, "sd", 0));
         put_text(&mut c, "sf", &get_text(&entity.nbt, "sf"));
         let hi = get_text(&entity.nbt, "hi");
         c.insert(JavaString::from("hi"), Tag::String(JavaString::from(hi.as_str())));
