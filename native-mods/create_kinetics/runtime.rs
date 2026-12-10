@@ -1552,9 +1552,10 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     let stay = |c: u32| if pass_ok { Route::Pass(c) } else { Route::Hold(c) };
     // Create's order of the four directions
     let order4: [[i32; 3]; 4] = [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]];
-    // to the right of someone who stands where the belts end and looks back at the tunnels
+    // the side that is to the left of someone who stands where the belts end and looks back at the tunnels
     let right: [i32; 3] = match belt_move_dir(game, below) {
-        Some(m) => [m[2], 0, -m[0]],
+        // from right to left, as someone at the ends of the belts sees the row
+        Some(m) => [-m[2], 0, m[0]],
         None => [0, 0, 0],
     };
     let lat_of = |c: [i32; 3]| c[0] * right[0] + c[1] * right[1] + c[2] * right[2];
@@ -6832,6 +6833,15 @@ fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound)
 // (spawnProcessingParticles), and when the item is filled a splash of 20 bursts up where the stream lands
 // (spawnSplash). The window game keeps when it first saw the spout working, since the server's clock is not its own.
 static SPOUT_FX: Mutex<Option<HashMap<[i32; 3], (i64, bool)>>> = Mutex::new(None);
+// the last fluid amount seen in each spout and when it last dropped by about a bucket (that is a fill)
+static SPOUT_FA: Mutex<Option<HashMap<[i32; 3], (i32, i64)>>> = Mutex::new(None);
+// what the spout's drawing keeps: when it saw the spout start working, the last fluid amount, when it last saw a fill
+static SPOUT_ANIM: Mutex<Option<HashMap<[i32; 3], (f32, i32, f32)>>> = Mutex::new(None);
+
+#[allow(dead_code)]
+fn spout_fill_time(pos: [i32; 3]) -> Option<i64> {
+    SPOUT_FA.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&pos).map(|e| e.1)))
+}
 
 fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     use horizon_client::particles::{ParticleOptions, ParticleType};
@@ -6840,6 +6850,35 @@ fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     }
     let now = game.ticks as i64;
     let working = get_int(nbt, "sw", 0) == 1;
+    // A drop of the fluid level by a bucket is a fill whether or not the "working" flag reached this game: the
+    // splash and the falling drops are made from it too.
+    let fa = get_int(nbt, "fa", 0);
+    let mut filled_now = false;
+    let mut since_fill = i64::MAX;
+    if let Ok(mut g) = SPOUT_FA.lock() {
+        let e = g.get_or_insert_with(HashMap::new).entry(pos).or_insert((fa, -1000));
+        if fa + 500 <= e.0 {
+            e.1 = now;
+            filled_now = true;
+        }
+        e.0 = fa;
+        since_fill = now - e.1;
+    }
+    if !working {
+        use horizon_client::particles::{ParticleOptions, ParticleType};
+        let options = ParticleOptions::simple(ParticleType::Splash);
+        let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+        if filled_now {
+            for k in 0..20 {
+                let r = |salt: i32| (f64::from(pseudo(game, pos, k * 5 + salt)) - 0.5) * 0.25;
+                let vel = [r(1), r(2).abs(), r(3)];
+                game.particles.add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
+            }
+        }
+        if (0..=12).contains(&since_fill) {
+            game.particles.add_with(&options, [x + 0.5, y, z + 0.5], [0.0, -0.1, 0.0], true, true);
+        }
+    }
     let (start, splashed) = {
         let Ok(mut g) = SPOUT_FX.lock() else { return };
         let map = g.get_or_insert_with(HashMap::new);
@@ -13165,8 +13204,39 @@ pub fn submit(
         // left); the three nozzle rings telescope up by 3/32 each by `squeeze`.
         let sf = get_text(&entity.nbt, "sf");
         let working = get_int(&entity.nbt, "sw", 0) == 1;
-        let el = draw.game_time as f32 + draw.partial - get_int(&entity.nbt, "st", 0) as f32;
-        let left = if working { 20.0 - el } else { -1.0 };
+        // The drawing keeps its own clock (the server's tick count is not this game's): it notes when it first saw the
+        // spout working, and when the fluid level last dropped by a bucket (a fill, seen even without the flag).
+        let now_f = draw.game_time as f32 + draw.partial;
+        let fa_now = get_int(&entity.nbt, "fa", 0);
+        let (started, filled) = match SPOUT_ANIM.lock() {
+            Ok(mut g) => {
+                let e = g.get_or_insert_with(HashMap::new).entry(pos).or_insert((-1.0e9, fa_now, -1.0e9));
+                if working {
+                    if e.0 < -1.0e8 || now_f < e.0 {
+                        e.0 = now_f;
+                    }
+                } else {
+                    e.0 = -1.0e9;
+                }
+                if fa_now + 500 <= e.1 {
+                    e.2 = now_f;
+                }
+                e.1 = fa_now;
+                (e.0, e.2)
+            }
+            Err(_) => (-1.0e9, -1.0e9),
+        };
+        let since_fill = now_f - filled;
+        let left = if working {
+            20.0 - (now_f - started)
+        } else if (0.0..5.0).contains(&since_fill) {
+            // a fill seen only by the level is the 15th of the 20 ticks: the nozzle goes back down
+            5.0 - since_fill
+        } else {
+            -1.0
+        };
+        // the window game makes the particles from what this drawing hands over
+        fx_register(pos, &entity.nbt);
         let p = (1.0 - (left - 5.0) / 10.0).clamp(0.0, 1.0);
         let radius = if working && !sf.is_empty() { (2.0 * p - 1.0) * (2.0 * p - 1.0) - 1.0 } else { 0.0 };
         let squeeze = if left < 0.0 {
