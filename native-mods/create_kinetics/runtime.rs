@@ -8,13 +8,14 @@
 // its whole network: if the consumers stress (impact x rpm) beats the sources capacity the
 // sources stop until the load is cut.
 use super::native_block_entity_draw::BlockEntityDraw;
-use super::native_mobs::NativeSpawn;
 use super::native_hooks::{NativeScreen, NativeScreenView};
+use super::native_mobs::NativeSpawn;
 use super::{Game, GameLevel};
+use horizon_assets::item_model::DisplayContext;
 use horizon_client::containers::{ModBlockEntity, ModContainer};
 use horizon_client::hud::HudBatch;
-use horizon_assets::item_model::DisplayContext;
 use horizon_client::items::ItemStack;
+use horizon_client::mobs::{Damage, DamageKind, Who};
 use horizon_core::geometry::Direction;
 use horizon_core::position::BlockPos;
 use horizon_world::level::{LevelAccess, PlacementContext};
@@ -40,7 +41,9 @@ const DEPOT_BE: &str = "create:depot_be";
 const HANDLE_RPM: f32 = 16.0;
 // A flat item (a sheet, an ingot, a stick) lies down; an item with a solid model (a block) does not.
 fn flat_item(game: &Game<'_>, stack: &ItemStack) -> bool {
-    !game.resolve_item(stack, DisplayContext::Ground, None, 0).uses_block_light()
+    !game
+        .resolve_item(stack, DisplayContext::Ground, None, 0)
+        .uses_block_light()
 }
 
 // Where the k-th of n stacks lies on a depot, from its middle.
@@ -81,7 +84,13 @@ fn puff(game: &mut Game<'_>, kind: horizon_client::particles::ParticleType, at: 
     if !game.native_window() {
         return;
     }
-    game.particles.add_with(&ParticleOptions::simple(kind), at, [0.0, 0.05, 0.0], true, true);
+    game.particles.add_with(
+        &ParticleOptions::simple(kind),
+        at,
+        [0.0, 0.05, 0.0],
+        true,
+        true,
+    );
 }
 
 const FUNNEL_BE: &str = "create:funnel_be";
@@ -127,6 +136,10 @@ pub enum Kind {
     Arm,
     Sequenced,
     Piston,
+    Speedo,
+    Stressometer,
+    Controller,
+    Backtank,
 }
 
 pub fn kind_of(block: &str) -> Option<Kind> {
@@ -165,16 +178,59 @@ pub fn kind_of(block: &str) -> Option<Kind> {
         "create:deployer" => Some(Kind::Deployer),
         "create:sequenced_gearshift" => Some(Kind::Sequenced),
         "create:mechanical_piston" | "create:sticky_mechanical_piston" => Some(Kind::Piston),
+        "create:andesite_encased_shaft"
+        | "create:brass_encased_shaft"
+        | "create:metal_girder_encased_shaft" => Some(Kind::Shaft),
+        "create:andesite_encased_cogwheel" | "create:brass_encased_cogwheel" => {
+            Some(Kind::Cogwheel)
+        }
+        "create:andesite_encased_large_cogwheel" | "create:brass_encased_large_cogwheel" => {
+            Some(Kind::LargeCogwheel)
+        }
+        "create:speedometer" => Some(Kind::Speedo),
+        "create:stressometer" => Some(Kind::Stressometer),
+        "create:rotation_speed_controller" => Some(Kind::Controller),
+        "create:copper_backtank" | "create:netherite_backtank" => Some(Kind::Backtank),
         _ => None,
     }
 }
 
 impl Kind {
     fn uses_facing(self) -> bool {
-        matches!(self, Kind::Motor | Kind::Crank | Kind::Wheel | Kind::LargeWheel | Kind::Drill | Kind::Press | Kind::Belt | Kind::Pump | Kind::Handle | Kind::Hose | Kind::Saw | Kind::Crafter | Kind::Fan | Kind::Deployer | Kind::Piston | Kind::Bearing | Kind::Windmill | Kind::Psi)
+        matches!(
+            self,
+            Kind::Motor
+                | Kind::Crank
+                | Kind::Wheel
+                | Kind::LargeWheel
+                | Kind::Drill
+                | Kind::Press
+                | Kind::Belt
+                | Kind::Pump
+                | Kind::Handle
+                | Kind::Hose
+                | Kind::Saw
+                | Kind::Crafter
+                | Kind::Fan
+                | Kind::Deployer
+                | Kind::Piston
+                | Kind::Bearing
+                | Kind::Windmill
+                | Kind::Psi
+                | Kind::Backtank
+        )
     }
     fn is_source(self) -> bool {
-        matches!(self, Kind::Motor | Kind::Crank | Kind::Wheel | Kind::LargeWheel | Kind::Powered | Kind::Handle | Kind::Windmill)
+        matches!(
+            self,
+            Kind::Motor
+                | Kind::Crank
+                | Kind::Wheel
+                | Kind::LargeWheel
+                | Kind::Powered
+                | Kind::Handle
+                | Kind::Windmill
+        )
     }
     // Stress units per rpm a consumer asks for.
     fn impact(self) -> i32 {
@@ -193,6 +249,7 @@ impl Kind {
             Kind::Deployer => 4,
             Kind::Arm => 2,
             Kind::Piston => 4,
+            Kind::Backtank => 4,
             _ => 0,
         }
     }
@@ -243,6 +300,10 @@ impl Kind {
             Kind::Arm => "Mechanical Arm",
             Kind::Sequenced => "Sequenced Gearshift",
             Kind::Piston => "Mechanical Piston",
+            Kind::Speedo => "Speedometer",
+            Kind::Stressometer => "Stressometer",
+            Kind::Controller => "Rotation Speed Controller",
+            Kind::Backtank => "Backtank",
         }
     }
 }
@@ -267,11 +328,29 @@ pub struct Node {
     pub slope: u8,
     // Sequenced gearshifts: the speed modifier handed on now (0 idle, then 2, 1, -1 or -2).
     pub modi: f32,
+    // Encased cogwheels: 4 when encased, 1 with a shaft out of the positive end, 2 out of the negative end.
+    pub enc: u8,
+    // Rotation speed controllers: the rpm they are set to. The speed of the neighbour this node was read from.
+    pub set: f32,
+    pub speed: f32,
 }
 
 impl Node {
     fn new(kind: Kind, axis: usize, front: [i32; 3]) -> Node {
-        Node { kind, axis, front, src: [0; 3], first: false, shaft: false, powered: false, slope: 0, modi: 1.0 }
+        Node {
+            kind,
+            axis,
+            front,
+            src: [0; 3],
+            first: false,
+            shaft: false,
+            powered: false,
+            slope: 0,
+            modi: 1.0,
+            enc: 0,
+            set: 0.0,
+            speed: 0.0,
+        }
     }
     // The step from one piece of a belt to the next, from its start towards its end.
     fn along(&self) -> [i32; 3] {
@@ -299,7 +378,13 @@ impl Node {
     fn is_cog(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Cogwheel | Kind::LargeCogwheel | Kind::Pump | Kind::Crusher | Kind::Millstone | Kind::Crafter | Kind::Mixer
+            Kind::Cogwheel
+                | Kind::LargeCogwheel
+                | Kind::Pump
+                | Kind::Crusher
+                | Kind::Millstone
+                | Kind::Crafter
+                | Kind::Mixer
         )
     }
     // The axis the saw shaft runs along: across its facing, the lower axis when first is set.
@@ -319,7 +404,10 @@ impl Node {
     }
     // A small cog: the cogwheel, the mixer, pump, millstone and crafter, whose cogs mesh with their neighbours.
     fn small_cog(&self) -> bool {
-        matches!(self.kind, Kind::Cogwheel | Kind::Mixer | Kind::Pump | Kind::Millstone | Kind::Crafter)
+        matches!(
+            self.kind,
+            Kind::Cogwheel | Kind::Mixer | Kind::Pump | Kind::Millstone | Kind::Crafter
+        )
     }
     // The presss shaft runs across its facing.
     fn shaft_axis(&self) -> usize {
@@ -334,7 +422,14 @@ impl Node {
         let unit = d.iter().filter(|c| **c != 0).count() == 1;
         match self.kind {
             Kind::Motor => d == self.front,
-            Kind::Crank | Kind::Drill | Kind::Handle | Kind::Fan | Kind::Bearing | Kind::Windmill | Kind::Arm => d == neg(self.front),
+            Kind::Crank
+            | Kind::Drill
+            | Kind::Handle
+            | Kind::Fan
+            | Kind::Bearing
+            | Kind::Windmill
+            | Kind::Arm
+            | Kind::Backtank => d == neg(self.front),
             Kind::Gearbox => unit && d[self.axis] == 0,
             Kind::Pump => false,
             Kind::Crafter => false,
@@ -348,6 +443,14 @@ impl Node {
                 }
             }
             Kind::Hose => d == cw(self.front),
+            Kind::Cogwheel | Kind::LargeCogwheel if self.enc & 4 != 0 => {
+                unit && d[self.axis] != 0
+                    && (if d[self.axis] > 0 {
+                        self.enc & 1
+                    } else {
+                        self.enc & 2
+                    }) != 0
+            }
             Kind::Mixer => false,
             Kind::Clutch if self.powered => false,
             Kind::Belt => self.shaft && unit && d[self.shaft_axis()] != 0,
@@ -464,6 +567,16 @@ pub fn link(me: &Node, d: [i32; 3], nb: &Node) -> Option<f32> {
         };
         return Some(f);
     }
+    // A large cogwheel on a rotation speed controller turns at the speed the controller is set to.
+    if me.kind == Kind::LargeCogwheel
+        && nb.kind == Kind::Controller
+        && d == [0, -1, 0]
+        && me.axis != 1
+        && nb.axis != me.axis
+        && nb.speed != 0.0
+    {
+        return Some(nb.set / nb.speed.abs());
+    }
     // Chain to chain: each drive has one chain line, across its shaft. Two drives next to each other on
     // that line link whichever way their shafts run, as long as the line of each points at the other. A
     // shaft end never pairs with a chain side (it fails the checks above and here).
@@ -473,7 +586,11 @@ pub fn link(me: &Node, d: [i32; 3], nb: &Node) -> Option<f32> {
             return Some(1.0);
         }
     }
-    if me.kind == Kind::Belt && nb.kind == Kind::Belt && me.front == nb.front && me.slope == nb.slope {
+    if me.kind == Kind::Belt
+        && nb.kind == Kind::Belt
+        && me.front == nb.front
+        && me.slope == nb.slope
+    {
         let a = me.along();
         if d == a || d == [-a[0], -a[1], -a[2]] {
             return Some(1.0);
@@ -485,7 +602,11 @@ pub fn link(me: &Node, d: [i32; 3], nb: &Node) -> Option<f32> {
     let nonzero = d.iter().filter(|c| **c != 0).count();
     let (small_me, small_nb) = (me.small_cog(), nb.small_cog());
     if small_me && small_nb {
-        return if me.axis == nb.axis && d[me.axis] == 0 && nonzero == 1 { Some(-1.0) } else { None };
+        return if me.axis == nb.axis && d[me.axis] == 0 && nonzero == 1 {
+            Some(-1.0)
+        } else {
+            None
+        };
     }
     if !small_me && !small_nb {
         if me.axis == nb.axis {
@@ -528,6 +649,9 @@ pub fn offsets(me: &Node) -> Vec<[i32; 3]> {
             d[me.chain_axis()] = sgn;
             out.push(d);
         }
+    }
+    if me.kind == Kind::LargeCogwheel && me.axis != 1 {
+        out.push([0, -1, 0]);
     }
     if me.kind == Kind::Belt {
         let a = me.along();
@@ -643,8 +767,15 @@ fn node_at(game: &Game<'_>, p: [i32; 3]) -> Option<Node> {
     }
     if kind == Kind::Arm {
         // the shaft is under the arm, over it on a ceiling
-        let ceiling = game.native_block_property(p, "ceiling").map(|v| v.to_string()) == Some("true".to_string());
-        return Some(Node::new(kind, 1, if ceiling { [0, -1, 0] } else { [0, 1, 0] }));
+        let ceiling = game
+            .native_block_property(p, "ceiling")
+            .map(|v| v.to_string())
+            == Some("true".to_string());
+        return Some(Node::new(
+            kind,
+            1,
+            if ceiling { [0, -1, 0] } else { [0, 1, 0] },
+        ));
     }
     if kind == Kind::Hose {
         let front = parse_dir(&game.native_block_property(p, "facing")?)?;
@@ -652,32 +783,77 @@ fn node_at(game: &Game<'_>, p: [i32; 3]) -> Option<Node> {
     }
     if kind == Kind::Valve {
         let front = parse_dir(&game.native_block_property(p, "facing")?)?;
-        let first = game.native_block_property(p, "axis_along_first").map(|v| v == "true").unwrap_or(false);
+        let first = game
+            .native_block_property(p, "axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         return Some(Node::new(kind, valve_axis(axis_of(front), first), front));
+    }
+    if matches!(kind, Kind::Speedo | Kind::Stressometer) {
+        let front = parse_dir(&game.native_block_property(p, "facing")?)?;
+        let first = game
+            .native_block_property(p, "axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let mut node = Node::new(kind, gauge_axis(front, first), front);
+        node.first = first;
+        return Some(node);
     }
     if kind.uses_facing() {
         let front = parse_dir(&game.native_block_property(p, "facing")?)?;
         let mut node = Node::new(kind, axis_of(front), front);
         if kind == Kind::Belt {
-            node.shaft = game.native_block_property(p, "part").map(|v| v != "middle").unwrap_or(false);
-            let sl = game.native_block_property(p, "slope").map(|v| v.to_string());
+            node.shaft = game
+                .native_block_property(p, "part")
+                .map(|v| v != "middle")
+                .unwrap_or(false);
+            let sl = game
+                .native_block_property(p, "slope")
+                .map(|v| v.to_string());
             node.slope = slope_code(sl.as_deref());
         }
         if matches!(kind, Kind::Saw | Kind::Deployer | Kind::Piston) {
-            node.first = game.native_block_property(p, "axis_along_first").map(|v| v == "true").unwrap_or(false);
+            node.first = game
+                .native_block_property(p, "axis_along_first")
+                .map(|v| v == "true")
+                .unwrap_or(false);
         }
         Some(node)
     } else {
         let mut axis = parse_axis(&game.native_block_property(p, "axis")?)?;
-        if kind == Kind::Sequenced && game.native_block_property(p, "vertical").map(|v| v == "true").unwrap_or(false) {
+        if kind == Kind::Sequenced
+            && game
+                .native_block_property(p, "vertical")
+                .map(|v| v == "true")
+                .unwrap_or(false)
+        {
             axis = 1;
         }
         let mut node = Node::new(kind, axis, [0; 3]);
         if node.is_chain() {
-            node.first = game.native_block_property(p, "axis_along_first").map(|v| v == "true").unwrap_or(false);
+            node.first = game
+                .native_block_property(p, "axis_along_first")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+        }
+        if matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel)
+            && encased_cog(&game.native_block(p).to_string())
+        {
+            let top = game
+                .native_block_property(p, "top_shaft")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            let bottom = game
+                .native_block_property(p, "bottom_shaft")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            node.enc = 4 | u8::from(top) | (u8::from(bottom) << 1);
         }
         if matches!(kind, Kind::Clutch | Kind::Gearshift) {
-            node.powered = game.native_block_property(p, "powered").map(|v| v == "true").unwrap_or(false);
+            node.powered = game
+                .native_block_property(p, "powered")
+                .map(|v| v == "true")
+                .unwrap_or(false);
         }
         Some(node)
     }
@@ -692,6 +868,7 @@ struct Reading {
     target: f32,
     parent: Option<[i32; 3]>,
     modi: f32,
+    rpm: f32,
 }
 
 // What the kinetic block entity at `p` holds.
@@ -706,6 +883,7 @@ fn read_neighbour(game: &mut Game<'_>, p: [i32; 3]) -> Option<Reading> {
                 target: get_f32(&e.nbt, "target"),
                 parent: get_parent(&e.nbt),
                 modi: get_f32(&e.nbt, "sqm"),
+                rpm: get_int(&e.nbt, "rpm", 16) as f32,
             })
         } else {
             None
@@ -723,7 +901,13 @@ struct Out {
 }
 
 fn idle() -> Out {
-    Out { speed: 0.0, hops: NONE_HOPS, parent: None, load: 0, cap: 0 }
+    Out {
+        speed: 0.0,
+        hops: NONE_HOPS,
+        parent: None,
+        load: 0,
+        cap: 0,
+    }
 }
 
 // Follows the parent links from the block at `pos` (whose parent is at offset `d`) up to a
@@ -731,7 +915,9 @@ fn idle() -> Out {
 fn chain_ok(game: &mut Game<'_>, pos: [i32; 3], d: [i32; 3]) -> bool {
     let mut at = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
     for _ in 0..=MAX_HOPS {
-        let Some(r) = read_neighbour(game, at) else { return false };
+        let Some(r) = read_neighbour(game, at) else {
+            return false;
+        };
         if r.speed == 0.0 {
             return false;
         }
@@ -754,10 +940,27 @@ fn step(game: &mut Game<'_>, pos: [i32; 3], me: &Node, nbt: &Compound) -> Out {
         if let (Some(mut nb), Some(r)) = (node_at(game, p), read_neighbour(game, p)) {
             nb.src = r.parent.unwrap_or([0; 3]);
             nb.modi = r.modi;
+            nb.set = r.rpm;
+            nb.speed = r.speed;
             if let Some(f) = link(me, d, &nb) {
-                let due = (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) * 2 + i64::from(pos[2]) * 3).rem_euclid(3) == 0;
-                if r.speed != 0.0 && r.hops < hops && r.hops + 1 <= MAX_HOPS && (!due || chain_ok(game, pos, d)) {
-                    return Out { speed: r.speed * f, hops: r.hops + 1, parent: Some(d), load: r.load, cap: r.cap };
+                let due = (game.ticks as i64
+                    + i64::from(pos[0])
+                    + i64::from(pos[1]) * 2
+                    + i64::from(pos[2]) * 3)
+                    .rem_euclid(3)
+                    == 0;
+                if r.speed != 0.0
+                    && r.hops < hops
+                    && r.hops + 1 <= MAX_HOPS
+                    && (!due || chain_ok(game, pos, d))
+                {
+                    return Out {
+                        speed: r.speed * f,
+                        hops: r.hops + 1,
+                        parent: Some(d),
+                        load: r.load,
+                        cap: r.cap,
+                    };
                 }
             }
         }
@@ -769,10 +972,16 @@ fn step(game: &mut Game<'_>, pos: [i32; 3], me: &Node, nbt: &Compound) -> Out {
     let mut best: Option<(i32, f32, [i32; 3], i32, i32)> = None;
     for d in offsets(me) {
         let p = at(d);
-        let Some(mut nb) = node_at(game, p) else { continue };
-        let Some(r) = read_neighbour(game, p) else { continue };
+        let Some(mut nb) = node_at(game, p) else {
+            continue;
+        };
+        let Some(r) = read_neighbour(game, p) else {
+            continue;
+        };
         nb.src = r.parent.unwrap_or([0; 3]);
-            nb.modi = r.modi;
+        nb.modi = r.modi;
+        nb.set = r.rpm;
+        nb.speed = r.speed;
         let Some(f) = link(me, d, &nb) else { continue };
         if r.speed == 0.0 || r.hops >= MAX_HOPS {
             continue;
@@ -787,7 +996,13 @@ fn step(game: &mut Game<'_>, pos: [i32; 3], me: &Node, nbt: &Compound) -> Out {
         }
     }
     match best {
-        Some((h, s, d, load, cap)) => Out { speed: s, hops: h, parent: Some(d), load, cap },
+        Some((h, s, d, load, cap)) => Out {
+            speed: s,
+            hops: h,
+            parent: Some(d),
+            load,
+            cap,
+        },
         None => idle(),
     }
 }
@@ -836,7 +1051,10 @@ fn depot_list(n: &Compound) -> Vec<(String, u32)> {
 fn depot_store(n: &mut Compound, list: &[(String, u32)]) {
     match list.first() {
         Some((item, count)) => {
-            n.insert(JavaString::from("item"), Tag::String(JavaString::from(item.as_str())));
+            n.insert(
+                JavaString::from("item"),
+                Tag::String(JavaString::from(item.as_str())),
+            );
             put_int(n, "count", *count as i32);
         }
         None => {
@@ -909,8 +1127,12 @@ fn bag_read(n: &Compound, key: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let mut f = part.splitn(2, '|');
-        let (Some(item), Some(count)) = (f.next(), f.next()) else { continue };
-        let Ok(count) = count.parse::<u32>() else { continue };
+        let (Some(item), Some(count)) = (f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(count) = count.parse::<u32>() else {
+            continue;
+        };
         if !item.is_empty() && count > 0 {
             out.push((item.to_string(), count));
         }
@@ -928,12 +1150,16 @@ fn bag_write(n: &mut Compound, key: &str, bag: &[(String, u32)]) {
         text.push('|');
         text.push_str(&count.to_string());
     }
-    n.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+    n.insert(
+        JavaString::from(key),
+        Tag::String(JavaString::from(text.as_str())),
+    );
 }
 
 // Adds as much of `count` as fits (first into stacks of the same item, then into new stacks); returns
 // how many went in.
 fn bag_add(bag: &mut Vec<(String, u32)>, item: &str, count: u32) -> u32 {
+    let item = base_id(item);
     let mut left = count;
     for entry in bag.iter_mut() {
         if entry.0 == item && entry.1 < 64 {
@@ -987,7 +1213,13 @@ fn basin_click(game: &mut Game<'_>, pos: [i32; 3]) {
         })
         .flatten();
     if let Some((item, count)) = got {
-        sfx(game, "minecraft:entity.item.frame.remove_item", pos, 0.6, 1.1);
+        sfx(
+            game,
+            "minecraft:entity.item.frame.remove_item",
+            pos,
+            0.6,
+            1.1,
+        );
         game.native_block_entity_sync(pos);
         let at = at_player(game, pos);
         game.spawn_item(stack_of(&item, count), at, [0.0, 0.0, 0.0], 0);
@@ -1001,7 +1233,11 @@ fn basin_spill(game: &mut Game<'_>, pos: [i32; 3]) {
         all.extend(bag_read(&e.nbt, "out"));
         all
     });
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     for (item, count) in got.unwrap_or_default() {
         game.spawn_item(stack_of(&item, count), at, [0.0, 0.1, 0.0], 10);
     }
@@ -1035,8 +1271,18 @@ fn basin_give(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32) -> bool 
         let ok = game
             .native_with_mod_block_entity(p, move |e| {
                 let mut v = belt_items(&e.nbt);
-                let Some(spot) = belt_free_spot(&v) else { return false };
-                v.push(BeltItem { item, count, p: spot, moving: false, pt: 0, pm: 0 });
+                let Some(spot) = belt_free_spot(&v) else {
+                    return false;
+                };
+                v.push(BeltItem {
+                    item,
+                    count,
+                    p: spot,
+                    moving: false,
+                    pt: 0,
+                    pm: 0,
+                    data: String::new(),
+                });
                 belt_store(&mut e.nbt, &v);
                 true
             })
@@ -1068,7 +1314,11 @@ fn basin_catch(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     let dim = game.dim.id().to_string();
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     // over the opening, resting on the rim or already inside it
-    let found = game.native_item_entities(&dim, [x + 0.1, y + 0.3, z + 0.1], [x + 0.9, y + 1.7, z + 0.9]);
+    let found = game.native_item_entities(
+        &dim,
+        [x + 0.1, y + 0.3, z + 0.1],
+        [x + 0.9, y + 1.7, z + 0.9],
+    );
     let mut taken = false;
     for e in found {
         if e.stack.count == 0 || e.stack.extra.is_some() {
@@ -1103,15 +1353,26 @@ fn basin_tick_outlet(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> 
     if n % 4 != 0 {
         return false;
     }
-    let dirs: [(&str, [i32; 3]); 5] =
-        [("down", [0, -1, 0]), ("east", [1, 0, 0]), ("north", [0, 0, -1]), ("south", [0, 0, 1]), ("west", [-1, 0, 0])];
-    let current = game.native_block_property(pos, "facing").map(|v| v.to_string()).unwrap_or_default();
+    let dirs: [(&str, [i32; 3]); 5] = [
+        ("down", [0, -1, 0]),
+        ("east", [1, 0, 0]),
+        ("north", [0, 0, -1]),
+        ("south", [0, 0, 1]),
+        ("west", [-1, 0, 0]),
+    ];
+    let current = game
+        .native_block_property(pos, "facing")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     // where each outlet would hand over: straight down, or across the rim at the basin level or one lower
     let spots = |d: [i32; 3]| -> Vec<[i32; 3]> {
         if d[1] != 0 {
             vec![[pos[0], pos[1] - 1, pos[2]]]
         } else {
-            vec![[pos[0] + d[0], pos[1], pos[2] + d[2]], [pos[0] + d[0], pos[1] - 1, pos[2] + d[2]]]
+            vec![
+                [pos[0] + d[0], pos[1], pos[2] + d[2]],
+                [pos[0] + d[0], pos[1] - 1, pos[2] + d[2]],
+            ]
         }
     };
     let mut wanted = current.clone();
@@ -1125,8 +1386,16 @@ fn basin_tick_outlet(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> 
         game.native_set_block_property(pos, "facing", &wanted);
     }
     let out = bag_read(nbt, "out");
-    let Some((item, count)) = out.first().cloned() else { return false };
-    let Some(d) = dirs.iter().find(|(name, _)| *name == wanted.as_str()).map(|(_, d)| *d) else { return false };
+    let Some((item, count)) = out.first().cloned() else {
+        return false;
+    };
+    let Some(d) = dirs
+        .iter()
+        .find(|(name, _)| *name == wanted.as_str())
+        .map(|(_, d)| *d)
+    else {
+        return false;
+    };
     for p in spots(d) {
         if basin_give(game, p, &item, count) {
             let mut rest = out.clone();
@@ -1158,13 +1427,22 @@ fn tunnel_end_cap(game: &Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Option<bool
         return Some(false);
     }
     if funnel_brass(&name).is_some() {
-        let on_belt = game.native_block_property(q, "on_belt").map(|v| v.to_string() == "true").unwrap_or(false);
-        let facing = game.native_block_property(q, "facing").and_then(|v| parse_dir(&v.to_string()));
+        let on_belt = game
+            .native_block_property(q, "on_belt")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
+        let facing = game
+            .native_block_property(q, "facing")
+            .and_then(|v| parse_dir(&v.to_string()));
         // BeltFunnelBlock.getShapeForPosition: extended only when the belt under the funnel runs across the way
         // it faces (along the belt it is retracted)
         let belt_q = [q[0], q[1] - 1, q[2]];
         let across = game.native_block(belt_q) == "create:belt"
-            && game.native_block_property(belt_q, "facing").and_then(|v| parse_dir(&v.to_string())).map(|b| axis_of(b) != axis_of(neg(dir))).unwrap_or(false);
+            && game
+                .native_block_property(belt_q, "facing")
+                .and_then(|v| parse_dir(&v.to_string()))
+                .map(|b| axis_of(b) != axis_of(neg(dir)))
+                .unwrap_or(false);
         if on_belt && across && facing == Some(neg(dir)) {
             return Some(true);
         }
@@ -1177,7 +1455,10 @@ fn tunnel_end_cap(game: &Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Option<bool
 // of the cross. Returns (key, normal): keys 0/1 are the low/high face across the belt, 2/3 the low/high end along it.
 // `axis` is the side axis (across the belt).
 fn tunnel_filter_faces(game: &Game<'_>, pos: [i32; 3], axis: usize) -> Vec<(usize, [i32; 3])> {
-    let shape = game.native_block_property(pos, "shape").map(|v| v.to_string()).unwrap_or_default();
+    let shape = game
+        .native_block_property(pos, "shape")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let mut out = Vec::new();
     if shape == "closed" {
         return out;
@@ -1217,13 +1498,19 @@ fn tunnel_shape(game: &mut Game<'_>, pos: [i32; 3], axis: usize) -> &'static str
     }
     let belt_axis = if axis == 0 { 2 } else { 0 };
     // Create: d is the positive way along the belt turned clockwise
-    let d: [i32; 3] = if belt_axis == 0 { [0, 0, 1] } else { [-1, 0, 0] };
+    let d: [i32; 3] = if belt_axis == 0 {
+        [0, 0, 1]
+    } else {
+        [-1, 0, 0]
+    };
     // BeltTunnelBlock.hasValidOutput: a belt beside the belt that runs away from it, or something that takes items
     let valid = |game: &mut Game<'_>, side: [i32; 3]| -> bool {
         let q = add3(below, side);
         let b = game.native_block(q);
         if b == "create:belt" {
-            node_at(game, q).map(|n| axis_of(n.front) == axis_of(side)).unwrap_or(false)
+            node_at(game, q)
+                .map(|n| axis_of(n.front) == axis_of(side))
+                .unwrap_or(false)
         } else {
             b == DEPOT_BLOCK
         }
@@ -1245,7 +1532,10 @@ fn tunnel_shape(game: &mut Game<'_>, pos: [i32; 3], axis: usize) -> &'static str
     let mut after = [0i32; 3];
     before[belt_axis] = -1;
     after[belt_axis] = 1;
-    match (tunnel_end_cap(game, pos, before), tunnel_end_cap(game, pos, after)) {
+    match (
+        tunnel_end_cap(game, pos, before),
+        tunnel_end_cap(game, pos, after),
+    ) {
         (Some(a), Some(b)) if !(a && b) => "window",
         _ => "straight",
     }
@@ -1261,11 +1551,26 @@ enum Route {
     Gone,
 }
 
-const TUNNEL_MODES: [&str; 7] = ["Split", "Forced Split", "Round Robin", "Forced Round Robin", "Prefer Nearest", "Randomize", "Synchronize Inputs"];
+const TUNNEL_MODES: [&str; 7] = [
+    "Split",
+    "Forced Split",
+    "Round Robin",
+    "Forced Round Robin",
+    "Prefer Nearest",
+    "Randomize",
+    "Synchronize Inputs",
+];
 
 // Tries to hand `count` of the item to the belt, depot or machine beside the tunnel on one side of its axis.
 #[allow(dead_code)]
-fn tunnel_give(game: &mut Game<'_>, below: [i32; 3], axis: usize, side: usize, item: &BeltItem, count: u32) -> bool {
+fn tunnel_give(
+    game: &mut Game<'_>,
+    below: [i32; 3],
+    axis: usize,
+    side: usize,
+    item: &BeltItem,
+    count: u32,
+) -> bool {
     let mut dir = [0, 0, 0];
     dir[axis] = if side == 0 { -1 } else { 1 };
     let mut at = below;
@@ -1274,7 +1579,10 @@ fn tunnel_give(game: &mut Game<'_>, below: [i32; 3], axis: usize, side: usize, i
         return false;
     }
     let out = Node::new(Kind::Belt, axis, dir);
-    let part = BeltItem { count, ..item.clone() };
+    let part = BeltItem {
+        count,
+        ..item.clone()
+    };
     belt_hand_over(game, below, &out, 1.0, &part, 0.0, 16.0)
 }
 
@@ -1291,13 +1599,21 @@ fn belt_move_dir(game: &mut Game<'_>, at: [i32; 3]) -> Option<[i32; 3]> {
     if n.kind != Kind::Belt {
         return None;
     }
-    let speed = game.native_with_mod_block_entity(at, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+    let speed = game
+        .native_with_mod_block_entity(at, |e| get_f32(&e.nbt, "speed"))
+        .unwrap_or(0.0);
     let sign = (if speed > 0.0 { 1.0f32 } else { -1.0 }) * belt_flip_of(&n);
     Some(if sign < 0.0 { neg(n.front) } else { n.front })
 }
 
 // Hands `count` of the item over from the belt cell `from` to what stands next to it in direction `dir`.
-fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &BeltItem, count: u32) -> bool {
+fn tunnel_give_dir(
+    game: &mut Game<'_>,
+    from: [i32; 3],
+    dir: [i32; 3],
+    item: &BeltItem,
+    count: u32,
+) -> bool {
     let at = add3(from, dir);
     if is_air(&game.native_block(at)) {
         return false;
@@ -1310,12 +1626,23 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
         }
         _ => (Node::new(Kind::Belt, axis_of(dir), dir), 1.0f32),
     };
-    let part = BeltItem { count, ..item.clone() };
+    let part = BeltItem {
+        count,
+        ..item.clone()
+    };
     let ok = belt_hand_over(game, from, &out, sign, &part, 0.0, 16.0);
     tunnel_marker(
         game,
-        [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.2, f64::from(at[2]) + 0.5],
-        if ok { "minecraft:redstone" } else { "minecraft:stick" },
+        [
+            f64::from(at[0]) + 0.5,
+            f64::from(at[1]) + 1.2,
+            f64::from(at[2]) + 0.5,
+        ],
+        if ok {
+            "minecraft:redstone"
+        } else {
+            "minecraft:stick"
+        },
         0,
     );
     if !ok {
@@ -1323,7 +1650,11 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
         let name = game.native_block(at).to_string();
         let belt = match node_at(game, at) {
             Some(n) if n.kind == Kind::Belt => {
-                if n.front == dir { "a belt the same way".to_string() } else { "a belt facing another way".to_string() }
+                if n.front == dir {
+                    "a belt the same way".to_string()
+                } else {
+                    "a belt facing another way".to_string()
+                }
             }
             _ => "not a belt".to_string(),
         };
@@ -1341,14 +1672,23 @@ fn tunnel_give_dir(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3], item: &Be
 
 // What the game sees of the row of tunnels this one is in: one line for each tunnel and its belt.
 fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
-    let Some(a) = game.native_block_property(pos, "axis") else { return };
+    let Some(a) = game.native_block_property(pos, "axis") else {
+        return;
+    };
     let Some(axis) = tunnel_side_axis(&a.to_string()) else {
         say(game, "Create tunnel: its axis is not understood");
         return;
     };
     let (lo, hi) = tunnel_group(game, pos, axis);
-    let mode = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0)).unwrap_or(0);
-    let head = "Create tunnel: mode ".to_string() + &mode.to_string() + ", row " + &lo.to_string() + "+" + &hi.to_string();
+    let mode = game
+        .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0))
+        .unwrap_or(0);
+    let head = "Create tunnel: mode ".to_string()
+        + &mode.to_string()
+        + ", row "
+        + &lo.to_string()
+        + "+"
+        + &hi.to_string();
     say(game, &head);
     for k in -lo..=hi {
         let mut p = pos;
@@ -1356,12 +1696,25 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
         let belt = [p[0], p[1] - 1, p[2]];
         let tname = game.native_block(p).to_string();
         let bname = game.native_block(belt).to_string();
-        let speed = game.native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed")).unwrap_or(-1.0);
+        let speed = game
+            .native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed"))
+            .unwrap_or(-1.0);
         let front = match node_at(game, belt) {
-            Some(n) => n.front[0].to_string() + " " + &n.front[1].to_string() + " " + &n.front[2].to_string(),
+            Some(n) => {
+                n.front[0].to_string()
+                    + " "
+                    + &n.front[1].to_string()
+                    + " "
+                    + &n.front[2].to_string()
+            }
             None => "no belt".to_string(),
         };
-        let beyond = game.native_block(add3(belt, node_at(game, belt).map(|n| n.front).unwrap_or([0, 0, 0]))).to_string();
+        let beyond = game
+            .native_block(add3(
+                belt,
+                node_at(game, belt).map(|n| n.front).unwrap_or([0, 0, 0]),
+            ))
+            .to_string();
         let line = "  ".to_string()
             + &k.to_string()
             + ": "
@@ -1379,7 +1732,14 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
         // the row, blue flames on the belt beyond a tunnel when that belt can take what the tunnel sends it
         for i in 0..8 {
             let j = f64::from(i) * 0.09;
-            game.native_flame_particle([f64::from(p[0]) + 0.2 + j, f64::from(p[1]) + 1.15, f64::from(p[2]) + 0.5], false);
+            game.native_flame_particle(
+                [
+                    f64::from(p[0]) + 0.2 + j,
+                    f64::from(p[1]) + 1.15,
+                    f64::from(p[2]) + 0.5,
+                ],
+                false,
+            );
         }
         if let Some(n) = node_at(game, belt) {
             if n.kind == Kind::Belt {
@@ -1388,7 +1748,14 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
                 if takes {
                     for i in 0..8 {
                         let j = f64::from(i) * 0.09;
-                        game.native_flame_particle([f64::from(b2[0]) + 0.2 + j, f64::from(b2[1]) + 0.95, f64::from(b2[2]) + 0.5], true);
+                        game.native_flame_particle(
+                            [
+                                f64::from(b2[0]) + 0.2 + j,
+                                f64::from(b2[1]) + 0.95,
+                                f64::from(b2[2]) + 0.5,
+                            ],
+                            true,
+                        );
                     }
                 }
             }
@@ -1399,7 +1766,11 @@ fn tunnel_info(game: &mut Game<'_>, pos: [i32; 3]) {
 // TEMPORARY diagnostic that cannot be missed: a marker item dropped in the world (picked up by nobody for a while).
 // gold nugget over a tunnel that is routing a stack; redstone on the belt that took a stack, stick on the one that
 // refused it. At most one every half second.
-static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 3] = [std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000), std::sync::atomic::AtomicI64::new(-1000)];
+static TUNNEL_MARK: [std::sync::atomic::AtomicI64; 3] = [
+    std::sync::atomic::AtomicI64::new(-1000),
+    std::sync::atomic::AtomicI64::new(-1000),
+    std::sync::atomic::AtomicI64::new(-1000),
+];
 
 fn tunnel_marker(game: &mut Game<'_>, at: [f64; 3], item: &str, which: usize) {
     // the debug markers are switched off (they dropped items on the belts)
@@ -1421,7 +1792,16 @@ fn tunnel_filtered(game: &mut Game<'_>, out: &TunnelOut, tunnel: [i32; 3]) {
         Some((f, d)) => add3(f, d),
         None => tunnel,
     };
-    tunnel_marker(game, [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.6, f64::from(at[2]) + 0.5], "minecraft:paper", 2);
+    tunnel_marker(
+        game,
+        [
+            f64::from(at[0]) + 0.5,
+            f64::from(at[1]) + 1.6,
+            f64::from(at[2]) + 0.5,
+        ],
+        "minecraft:paper",
+        2,
+    );
 }
 
 // At most one note from the tunnels every three seconds, so the chat is not flooded.
@@ -1467,7 +1847,8 @@ fn tunnel_turn_clear(tunnel: [i32; 3]) {
 
 fn tunnel_turn_set(tunnel: [i32; 3], turn: i32, now: i64) {
     if let Ok(mut g) = TUNNEL_TURN.lock() {
-        g.get_or_insert_with(HashMap::new).insert(tunnel, (turn, now));
+        g.get_or_insert_with(HashMap::new)
+            .insert(tunnel, (turn, now));
     }
 }
 
@@ -1477,7 +1858,9 @@ fn tunnel_turn_set(tunnel: [i32; 3], turn: i32, now: i64) {
 static TUNNEL_WAIT: Mutex<Option<HashMap<[i32; 3], i64>>> = Mutex::new(None);
 
 fn tunnel_wait(tunnel: [i32; 3], now: i64) -> bool {
-    let Ok(mut g) = TUNNEL_WAIT.lock() else { return false };
+    let Ok(mut g) = TUNNEL_WAIT.lock() else {
+        return false;
+    };
     let map = g.get_or_insert_with(HashMap::new);
     match map.get(&tunnel).copied() {
         None => {
@@ -1517,7 +1900,13 @@ fn tunnel_can_take(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> bool {
     // to be a belt whose front is that side
     let along = matches!(node_at(game, from), Some(m) if m.kind == Kind::Belt && axis_of(m.front) == axis_of(dir));
     if let Some(n) = node_at(game, next) {
-        if n.kind == Kind::Belt && (if along { axis_of(n.front) == axis_of(dir) && n.slope == 0 } else { n.front == dir }) {
+        if n.kind == Kind::Belt
+            && (if along {
+                axis_of(n.front) == axis_of(dir) && n.slope == 0
+            } else {
+                n.front == dir
+            })
+        {
             return true;
         }
         if n.kind == Kind::Saw {
@@ -1535,21 +1924,61 @@ fn tunnel_can_take(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> bool {
 // of the row (nearest first): their free sides at the ends of the row and on along their belts (never backwards).
 // Modes (as in Create): 0 split, 1 forced split, 2 round robin, 3 forced round robin, 4 prefer nearest,
 // 5 randomize, 6 synchronize.
-fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &BeltItem, to_high: bool) -> Route {
-    tunnel_marker(game, [f64::from(tunnel[0]) + 0.5, f64::from(tunnel[1]) + 1.6, f64::from(tunnel[2]) + 0.5], "minecraft:gold_nugget", 1);
-    let Some(a) = game.native_block_property(tunnel, "axis") else { return Route::Pass(item.count) };
-    let Some(axis) = tunnel_side_axis(&a.to_string()) else { return Route::Pass(item.count) };
+fn tunnel_route(
+    game: &mut Game<'_>,
+    tunnel: [i32; 3],
+    below: [i32; 3],
+    item: &BeltItem,
+    to_high: bool,
+) -> Route {
+    tunnel_marker(
+        game,
+        [
+            f64::from(tunnel[0]) + 0.5,
+            f64::from(tunnel[1]) + 1.6,
+            f64::from(tunnel[2]) + 0.5,
+        ],
+        "minecraft:gold_nugget",
+        1,
+    );
+    let Some(a) = game.native_block_property(tunnel, "axis") else {
+        return Route::Pass(item.count);
+    };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else {
+        return Route::Pass(item.count);
+    };
     let (mode, rr_saved, f0, f1, e0, e1) = game
         .native_with_mod_block_entity(tunnel, |e| {
-            (get_int(&e.nbt, "mode", 0), get_int(&e.nbt, "rr", 0), get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3"))
+            (
+                get_int(&e.nbt, "mode", 0),
+                get_int(&e.nbt, "rr", 0),
+                get_text(&e.nbt, "fl0"),
+                get_text(&e.nbt, "fl1"),
+                get_text(&e.nbt, "fl2"),
+                get_text(&e.nbt, "fl3"),
+            )
         })
-        .unwrap_or((0, 0, String::new(), String::new(), String::new(), String::new()));
+        .unwrap_or((
+            0,
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ));
     let _ = rr_saved;
-    let lets = |f: &str| f.is_empty() || f == item.item;
+    // the filter text may be an item id, a List Filter or an Attribute Filter: the stack's data is respected
+    let lets = |f: &str| belt_filter_ok(f, item);
     // the filter on the end the stack is heading for decides whether it may go on along the belt
     let end_filter = if to_high { e1 } else { e0 };
     let pass_ok = lets(&end_filter);
-    let stay = |c: u32| if pass_ok { Route::Pass(c) } else { Route::Hold(c) };
+    let stay = |c: u32| {
+        if pass_ok {
+            Route::Pass(c)
+        } else {
+            Route::Hold(c)
+        }
+    };
     // Create's order of the four directions
     let order4: [[i32; 3]; 4] = [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]];
     // the side that is to the left of someone who stands where the belts end and looks back at the tunnels
@@ -1565,13 +1994,22 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         if dir[axis] == 0 {
             continue;
         }
-        if tunnel_name(&game.native_block(add3(tunnel, dir))) || !tunnel_can_take(game, below, dir) {
+        if tunnel_name(&game.native_block(add3(tunnel, dir))) || !tunnel_can_take(game, below, dir)
+        {
             continue;
         }
         let side = if dir[axis] < 0 { 0 } else { 1 };
-        outs.push(TunnelOut { give: Some((below, dir)), allows: lets(if side == 0 { &f0 } else { &f1 }), lat: lat_of(add3(below, dir)) });
+        outs.push(TunnelOut {
+            give: Some((below, dir)),
+            allows: lets(if side == 0 { &f0 } else { &f1 }),
+            lat: lat_of(add3(below, dir)),
+        });
     }
-    outs.push(TunnelOut { give: None, allows: pass_ok, lat: lat_of(below) });
+    outs.push(TunnelOut {
+        give: None,
+        allows: pass_ok,
+        lat: lat_of(below),
+    });
     // the rest of the row, each side of this tunnel in turn
     let (lo, hi) = tunnel_group(game, tunnel, axis);
     // BrassTunnelBlockEntity.getAdjacent: "left" is the counter-clockwise side of the tunnel's positive axis
@@ -1603,11 +2041,17 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 let mut p = tunnel;
                 p[axis] += k;
                 let belt = [p[0], p[1] - 1, p[2]];
-                if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt" {
+                if game.native_block(p) != "create:brass_tunnel"
+                    || game.native_block(belt) != "create:belt"
+                {
                     continue;
                 }
                 let waiting = game
-                    .native_with_mod_block_entity(belt, |e| belt_items(&e.nbt).iter().any(|b| !b.moving && (b.p - 0.5).abs() <= 0.35))
+                    .native_with_mod_block_entity(belt, |e| {
+                        belt_items(&e.nbt)
+                            .iter()
+                            .any(|b| !b.moving && (b.p - 0.5).abs() <= 0.35)
+                    })
                     .unwrap_or(false);
                 if waiting {
                     others.push(p);
@@ -1627,8 +2071,13 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
         let mut p = tunnel;
         p[axis] += k;
         let belt = [p[0], p[1] - 1, p[2]];
-        let above = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 1.6, f64::from(p[2]) + 0.5];
-        if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt" {
+        let above = [
+            f64::from(p[0]) + 0.5,
+            f64::from(p[1]) + 1.6,
+            f64::from(p[2]) + 0.5,
+        ];
+        if game.native_block(p) != "create:brass_tunnel" || game.native_block(belt) != "create:belt"
+        {
             // apple: a tunnel of the row that is not a brass tunnel on a belt
             tunnel_marker(game, above, "minecraft:apple", 2);
             continue;
@@ -1639,7 +2088,14 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             continue;
         };
         let (g0, g1, g2, g3) = game
-            .native_with_mod_block_entity(p, |e| (get_text(&e.nbt, "fl0"), get_text(&e.nbt, "fl1"), get_text(&e.nbt, "fl2"), get_text(&e.nbt, "fl3")))
+            .native_with_mod_block_entity(p, |e| {
+                (
+                    get_text(&e.nbt, "fl0"),
+                    get_text(&e.nbt, "fl1"),
+                    get_text(&e.nbt, "fl2"),
+                    get_text(&e.nbt, "fl3"),
+                )
+            })
             .unwrap_or_default();
         for dir in order4 {
             // never backwards along the belt
@@ -1647,20 +2103,32 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 continue;
             }
             if dir == fwd {
-                let turning = game.native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed") != 0.0).unwrap_or(false);
+                let turning = game
+                    .native_with_mod_block_entity(belt, |e| get_f32(&e.nbt, "speed") != 0.0)
+                    .unwrap_or(false);
                 if !turning {
                     // coal: that belt does not turn
                     tunnel_marker(game, above, "minecraft:coal", 2);
                     continue;
                 }
                 let filter = if fwd[axis_of(fwd)] > 0 { &g3 } else { &g2 };
-                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(filter), lat: lat_of(belt) });
+                outs.push(TunnelOut {
+                    give: Some((belt, dir)),
+                    allows: lets(filter),
+                    lat: lat_of(belt),
+                });
             } else if dir[axis] != 0 {
-                if tunnel_name(&game.native_block(add3(p, dir))) || !tunnel_can_take(game, belt, dir) {
+                if tunnel_name(&game.native_block(add3(p, dir)))
+                    || !tunnel_can_take(game, belt, dir)
+                {
                     continue;
                 }
                 let side = if dir[axis] < 0 { &g0 } else { &g1 };
-                outs.push(TunnelOut { give: Some((belt, dir)), allows: lets(side), lat: lat_of(add3(belt, dir)) });
+                outs.push(TunnelOut {
+                    give: Some((belt, dir)),
+                    allows: lets(side),
+                    lat: lat_of(add3(belt, dir)),
+                });
             }
         }
     }
@@ -1704,7 +2172,13 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             let mut next: Vec<usize> = Vec::new();
             let mut round = left;
             for &i in &active {
-                let amount = share + if rest > 0 { rest -= 1; 1 } else { 0 };
+                let amount = share
+                    + if rest > 0 {
+                        rest -= 1;
+                        1
+                    } else {
+                        0
+                    };
                 if amount == 0 {
                     next.push(i);
                     continue;
@@ -1735,7 +2209,8 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                 } else {
                     if total == 1 && accepted.is_none() && outs[i].allows {
                         if let Some((f, d)) = outs[i].give {
-                            if tunnel_can_take(game, f, d) && tunnel_wait(tunnel, game.ticks as i64) {
+                            if tunnel_can_take(game, f, d) && tunnel_wait(tunnel, game.ticks as i64)
+                            {
                                 return Route::Hold(total);
                             }
                         }
@@ -1774,7 +2249,11 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
                         accepted = Some(i);
                     } else {
                         // the output whose turn it is, only busy: wait for it a little
-                        if accepted.is_none() && i == order[0] && tunnel_can_take(game, f, d) && tunnel_wait(tunnel, game.ticks as i64) {
+                        if accepted.is_none()
+                            && i == order[0]
+                            && tunnel_can_take(game, f, d)
+                            && tunnel_wait(tunnel, game.ticks as i64)
+                        {
                             return Route::Hold(left);
                         }
                         failed = true;
@@ -1790,7 +2269,9 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
             None => rr + 1,
         };
         tunnel_turn_set(tunnel, next.rem_euclid(1000), game.ticks as i64);
-        let _ = game.native_with_mod_block_entity(tunnel, move |e| put_int(&mut e.nbt, "rr", next.rem_euclid(1000)));
+        let _ = game.native_with_mod_block_entity(tunnel, move |e| {
+            put_int(&mut e.nbt, "rr", next.rem_euclid(1000))
+        });
     }
     let remaining = kept + left;
     {
@@ -1822,7 +2303,11 @@ fn tunnel_route(game: &mut Game<'_>, tunnel: [i32; 3], below: [i32; 3], item: &B
     }
     if left > 0 {
         // nobody took it
-        return if force { Route::Hold(remaining) } else { stay(remaining) };
+        return if force {
+            Route::Hold(remaining)
+        } else {
+            stay(remaining)
+        };
     }
     Route::Pass(remaining)
 }
@@ -1841,7 +2326,10 @@ fn tunnel_step_mode(game: &mut Game<'_>, pos: [i32; 3], by: i32) {
         .unwrap_or(0);
     game.native_block_entity_sync(pos);
     sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.4);
-    say(game, &format!("Brass tunnel: {}", TUNNEL_MODES[next as usize]));
+    say(
+        game,
+        &format!("Brass tunnel: {}", TUNNEL_MODES[next as usize]),
+    );
 }
 
 // A click on a tunnel: the wrench steps a brass tunnel through its modes; an item on a side face sets the
@@ -1867,20 +2355,32 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
             })
             .unwrap_or(0);
         sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.4);
-        say(game, &format!("Brass tunnel: {}", TUNNEL_MODES[next as usize]));
+        say(
+            game,
+            &format!("Brass tunnel: {}", TUNNEL_MODES[next as usize]),
+        );
         return;
     }
-    let Some(slot) = filter_slot_aimed(game, pos, "create:brass_tunnel") else { return };
+    let Some(slot) = filter_slot_aimed(game, pos, "create:brass_tunnel") else {
+        return;
+    };
     if slot.top {
         return;
     }
     let side = slot.key as usize;
     let key = format!("fl{}", side);
-    let item = if clear { String::new() } else { held.unwrap_or("").to_string() };
+    let item = if clear {
+        String::new()
+    } else {
+        held_filter(game, held.unwrap_or(""))
+    };
     let had = game
         .native_with_mod_block_entity(pos, move |e| {
             let had = !get_text(&e.nbt, &key).is_empty();
-            e.nbt.insert(JavaString::from(key.as_str()), Tag::String(JavaString::from(item.as_str())));
+            e.nbt.insert(
+                JavaString::from(key.as_str()),
+                Tag::String(JavaString::from(item.as_str())),
+            );
             had
         })
         .unwrap_or(false);
@@ -1888,13 +2388,29 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
     let newest = tunnel_row_newest(game, pos);
     let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "mv", newest + 1));
     game.native_block_entity_sync(pos);
-    say(game, &(if clear { if had { "Brass tunnel: filter removed" } else { "Brass tunnel: no filter set" } } else { "Brass tunnel: filter set" }).to_string());
+    say(
+        game,
+        &(if clear {
+            if had {
+                "Brass tunnel: filter removed"
+            } else {
+                "Brass tunnel: no filter set"
+            }
+        } else {
+            "Brass tunnel: filter set"
+        })
+        .to_string(),
+    );
 }
 
 // Starts the rotation of every tunnel in the row over.
 fn tunnel_row_reset(game: &mut Game<'_>, pos: [i32; 3]) {
-    let Some(a) = game.native_block_property(pos, "axis") else { return };
-    let Some(axis) = tunnel_side_axis(&a.to_string()) else { return };
+    let Some(a) = game.native_block_property(pos, "axis") else {
+        return;
+    };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else {
+        return;
+    };
     let (lo, hi) = tunnel_group(game, pos, axis);
     for k in -lo..=hi {
         let mut p = pos;
@@ -1905,8 +2421,12 @@ fn tunnel_row_reset(game: &mut Game<'_>, pos: [i32; 3]) {
 
 // The newest setting version held anywhere in the row of tunnels this one stands in.
 fn tunnel_row_newest(game: &mut Game<'_>, pos: [i32; 3]) -> i32 {
-    let Some(a) = game.native_block_property(pos, "axis") else { return 0 };
-    let Some(axis) = tunnel_side_axis(&a.to_string()) else { return 0 };
+    let Some(a) = game.native_block_property(pos, "axis") else {
+        return 0;
+    };
+    let Some(axis) = tunnel_side_axis(&a.to_string()) else {
+        return 0;
+    };
     let (lo, hi) = tunnel_group(game, pos, axis);
     let mut newest = 0;
     for k in -lo..=hi {
@@ -1924,7 +2444,10 @@ fn tunnel_group(game: &mut Game<'_>, pos: [i32; 3], axis: usize) -> (i32, i32) {
     let want = tunnel_model_axis(axis);
     let linked = |game: &mut Game<'_>, p: [i32; 3]| -> bool {
         tunnel_name(&game.native_block(p))
-            && game.native_block_property(p, "axis").map(|v| v.to_string() == want).unwrap_or(false)
+            && game
+                .native_block_property(p, "axis")
+                .map(|v| v.to_string() == want)
+                .unwrap_or(false)
     };
     let mut lo = 0;
     while lo < 16 {
@@ -1953,8 +2476,12 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return;
     }
-    let Some(a) = game.native_block_property(pos, "axis") else { return };
-    let Some(mut axis) = tunnel_side_axis(&a.to_string()) else { return };
+    let Some(a) = game.native_block_property(pos, "axis") else {
+        return;
+    };
+    let Some(mut axis) = tunnel_side_axis(&a.to_string()) else {
+        return;
+    };
     // as in Create a tunnel's axis is the belt's: its open ends are on the belt line, its sides across it
     let under = [pos[0], pos[1] - 1, pos[2]];
     if game.native_block(under) == "create:belt" {
@@ -1968,7 +2495,10 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         }
     }
     let want = tunnel_shape(game, pos, axis);
-    let now = game.native_block_property(pos, "shape").map(|v| v.to_string()).unwrap_or_default();
+    let now = game
+        .native_block_property(pos, "shape")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if now != want {
         game.native_set_block_property(pos, "shape", want);
     }
@@ -1982,16 +2512,31 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(20) == 0 {
         if lo + hi >= 4 {
             for i in 0..6 {
-                game.native_flame_particle([f64::from(pos[0]) + 0.2 + f64::from(i) * 0.12, f64::from(pos[1]) + 1.2, f64::from(pos[2]) + 0.5], false);
+                game.native_flame_particle(
+                    [
+                        f64::from(pos[0]) + 0.2 + f64::from(i) * 0.12,
+                        f64::from(pos[1]) + 1.2,
+                        f64::from(pos[2]) + 0.5,
+                    ],
+                    false,
+                );
             }
         }
         let belt = [pos[0], pos[1] - 1, pos[2]];
         if let Some(n) = node_at(game, belt) {
             if n.kind == Kind::Belt {
                 let b2 = add3(belt, n.front);
-                if matches!(node_at(game, b2), Some(m) if m.kind == Kind::Belt && m.front == n.front) {
+                if matches!(node_at(game, b2), Some(m) if m.kind == Kind::Belt && m.front == n.front)
+                {
                     for i in 0..6 {
-                        game.native_flame_particle([f64::from(b2[0]) + 0.2 + f64::from(i) * 0.12, f64::from(b2[1]) + 1.0, f64::from(b2[2]) + 0.5], true);
+                        game.native_flame_particle(
+                            [
+                                f64::from(b2[0]) + 0.2 + f64::from(i) * 0.12,
+                                f64::from(b2[1]) + 1.0,
+                                f64::from(b2[2]) + 0.5,
+                            ],
+                            true,
+                        );
                     }
                 }
             }
@@ -2006,7 +2551,9 @@ fn tunnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         }
         let mut p = pos;
         p[axis] += k;
-        if let Some(other) = game.native_with_mod_block_entity(p, |e| (get_int(&e.nbt, "mv", 0), get_int(&e.nbt, "mode", 0))) {
+        if let Some(other) = game.native_with_mod_block_entity(p, |e| {
+            (get_int(&e.nbt, "mv", 0), get_int(&e.nbt, "mode", 0))
+        }) {
             newest = newest.max(other.0);
             if other.0 > best.0 {
                 best = other;
@@ -2069,9 +2616,19 @@ thread_local! {
 }
 
 // BeltTunnelRenderer: four flaps hang across each open end, pivoting at their top, easing back to rest.
-fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn tunnel_flaps_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     // a tunnel with no belt under it is only the plate: no flaps, no filters, no mode box
-    if game.native_block_state_property(state, "shape").map(|v| v.to_string() == "closed").unwrap_or(false) {
+    if game
+        .native_block_state_property(state, "shape")
+        .map(|v| v.to_string() == "closed")
+        .unwrap_or(false)
+    {
         return;
     }
     let axis = game
@@ -2091,7 +2648,9 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
         let dir = get_int(&entity.nbt, &format!("fd{}", end), 1) as f32;
         let value = TUNNEL_FLAPS.with(|m| {
             let mut m = m.borrow_mut();
-            let slot = m.entry((pos, end)).or_insert((counter, now - 100000.0, dir));
+            let slot = m
+                .entry((pos, end))
+                .or_insert((counter, now - 100000.0, dir));
             if slot.0 != counter {
                 *slot = (counter, now, dir);
             }
@@ -2114,7 +2673,11 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
         draw.rotate_about([0.0, 1.0, 0.0], turn, [0.5, 0.5, 0.5]);
         for i in 0..4 {
             draw.push();
-            draw.rotate_about([1.0, 0.0, 0.0], flap_angle(value, i), [0.0, 0.628125, 0.090625]);
+            draw.rotate_about(
+                [1.0, 0.0, 0.0],
+                flap_angle(value, i),
+                [0.0, 0.628125, 0.090625],
+            );
             game.native_draw_block(draw, "create:tunnel_flap_part", &[]);
             draw.pop();
             draw.translate([-0.190625, 0.0, 0.0]);
@@ -2122,7 +2685,10 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
         draw.pop();
     }
     // the sides that have an output (the arms of a T or of the cross) hang a flap too, as in Create
-    let shape = game.native_block_state_property(state, "shape").map(|v| v.to_string()).unwrap_or_default();
+    let shape = game
+        .native_block_state_property(state, "shape")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if shape == "t_left" || shape == "t_right" || shape == "cross" {
         for sign in [-1i32, 1] {
             let mut side = [0i32; 3];
@@ -2132,7 +2698,8 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
             }
             // b6 of Create: the direction is positive, flipped when the axis is z
             let b6 = (sign > 0) ^ (axis == 2);
-            let wanted = shape == "cross" || (shape == "t_left" && !b6) || (shape == "t_right" && b6);
+            let wanted =
+                shape == "cross" || (shape == "t_left" && !b6) || (shape == "t_right" && b6);
             if !wanted {
                 continue;
             }
@@ -2147,7 +2714,11 @@ fn tunnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
             draw.rotate_about([0.0, 1.0, 0.0], turn, [0.5, 0.5, 0.5]);
             for i in 0..4 {
                 draw.push();
-                draw.rotate_about([1.0, 0.0, 0.0], flap_angle(0.0, i), [0.0, 0.628125, 0.090625]);
+                draw.rotate_about(
+                    [1.0, 0.0, 0.0],
+                    flap_angle(0.0, i),
+                    [0.0, 0.628125, 0.090625],
+                );
                 game.native_draw_block(draw, "create:tunnel_flap_part", &[]);
                 draw.pop();
                 draw.translate([-0.190625, 0.0, 0.0]);
@@ -2214,9 +2785,81 @@ fn funnel_storage(game: &mut Game<'_>, p: [i32; 3]) -> u8 {
     }
 }
 
+fn with_count(s: &ItemStack, count: u32) -> ItemStack {
+    let mut x = s.clone();
+    x.count = count;
+    x
+}
+
+// storage_take with the stack's data: a belt's item and a container's slot keep theirs, the other storages give plain ids
+fn storage_take(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    amount: u32,
+    face: Direction,
+    filter: &str,
+) -> Option<ItemStack> {
+    match funnel_storage(game, p) {
+        3 => {
+            let want = filter.to_string();
+            let got = game
+                .native_with_mod_block_entity(p, move |e| {
+                    let mut v = belt_items(&e.nbt);
+                    let i = v.iter().position(|b| belt_filter_ok(&want, b))?;
+                    let t = v[i].count.min(amount);
+                    let st = belt_stack(&v[i], t);
+                    if t == v[i].count {
+                        v.remove(i);
+                    } else {
+                        v[i].count -= t;
+                    }
+                    belt_store(&mut e.nbt, &v);
+                    Some(st)
+                })
+                .flatten();
+            if got.is_some() {
+                game.native_block_entity_sync(p);
+            }
+            got
+        }
+        0 => {
+            let dim = game.native_dimension().to_string();
+            let slots = game.native_container_slots(&dim, p, face)?;
+            for slot in slots {
+                if !slot.can_take {
+                    continue;
+                }
+                let Some(have) = slot.stack.as_ref().map(|st| st.count) else {
+                    continue;
+                };
+                if !slot
+                    .stack
+                    .as_ref()
+                    .is_some_and(|st| filter_ok_stack(filter, st))
+                {
+                    continue;
+                }
+                if let Some(out) =
+                    game.native_extract_item(&dim, p, face, slot.slot, have.min(amount))
+                {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        _ => storage_take_ids(game, p, amount, face, filter).map(|(n, c)| stack_of(&n, c)),
+    }
+}
+
 // Takes up to `amount` items of the first stack the storage at `p` lets go of (a basin gives up only
 // what it finished).
-fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, filter: &str) -> Option<(String, u32)> {
+fn storage_take_ids(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    amount: u32,
+    face: Direction,
+    filter: &str,
+) -> Option<(String, u32)> {
     let want = filter.to_string();
     match funnel_storage(game, p) {
         5 => {
@@ -2224,7 +2867,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
             let got = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut out = pair_list(&e.nbt, "mo");
-                    let i = out.iter().position(|st| want.is_empty() || st.0 == want)?;
+                    let i = out.iter().position(|st| filter_ok(&want, &st.0))?;
                     let (item, count) = out[i].clone();
                     let t = count.min(amount);
                     if t == count {
@@ -2246,7 +2889,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
             let got = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut out = bag_read(&e.nbt, "out");
-                    let i = out.iter().position(|st| want.is_empty() || st.0 == want)?;
+                    let i = out.iter().position(|st| filter_ok(&want, &st.0))?;
                     let (item, count) = out[i].clone();
                     let t = count.min(amount);
                     if t == count {
@@ -2267,7 +2910,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
             let got = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut list = depot_list(&e.nbt);
-                    let i = list.iter().position(|st| want.is_empty() || st.0 == want)?;
+                    let i = list.iter().position(|st| filter_ok(&want, &st.0))?;
                     let (item, count) = list[i].clone();
                     let t = count.min(amount);
                     if t == count {
@@ -2288,7 +2931,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
             let got = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut v = belt_items(&e.nbt);
-                    let i = v.iter().position(|b| want.is_empty() || b.item == want)?;
+                    let i = v.iter().position(|b| belt_filter_ok(&want, b))?;
                     let item = v[i].item.clone();
                     let t = v[i].count.min(amount);
                     if t == v[i].count {
@@ -2310,7 +2953,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
             let got = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut ov = pair_list(&e.nbt, "dov");
-                    if let Some(i) = ov.iter().position(|st| want.is_empty() || st.0 == want) {
+                    if let Some(i) = ov.iter().position(|st| filter_ok(&want, &st.0)) {
                         let (item, count) = ov[i].clone();
                         let t = count.min(amount);
                         if t == count {
@@ -2323,7 +2966,8 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
                     }
                     let fil = dep_filter(&e.nbt);
                     let (h, c) = dep_held(&e.nbt)?;
-                    if fil.is_empty() || h == fil || !(want.is_empty() || h == want) {
+                    let hs = dep_data_stack(&e.nbt, &h, c);
+                    if filter_ok_stack(&fil, &hs) || !filter_ok_stack(&want, &hs) {
                         return None;
                     }
                     let t = c.min(amount);
@@ -2333,7 +2977,7 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
                     } else {
                         dep_set(&mut e.nbt, Some((h.clone(), c - t)), dmg);
                     }
-                    Some((h, t))
+                    Some((cid(&hs), t))
                 })
                 .flatten();
             if got.is_some() {
@@ -2344,16 +2988,30 @@ fn storage_take(game: &mut Game<'_>, p: [i32; 3], amount: u32, face: Direction, 
         _ => {
             // a chest, barrel, furnace and the like: the first slot its side `face` lets go of
             let dim = game.native_dimension().to_string();
-            let Some(slots) = game.native_container_slots(&dim, p, face) else { return None };
+            let Some(slots) = game.native_container_slots(&dim, p, face) else {
+                return None;
+            };
             for slot in slots {
                 if !slot.can_take {
                     continue;
                 }
-                let Some((have, name)) = slot.stack.as_ref().map(|st| (st.count, st.item.to_string())) else { continue };
-                if !filter.is_empty() && name != filter {
+                let Some((have, _name)) = slot
+                    .stack
+                    .as_ref()
+                    .map(|st| (st.count, st.item.to_string()))
+                else {
+                    continue;
+                };
+                if !slot
+                    .stack
+                    .as_ref()
+                    .is_some_and(|st| filter_ok_stack(&filter, st))
+                {
                     continue;
                 }
-                if let Some(out) = game.native_extract_item(&dim, p, face, slot.slot, have.min(amount)) {
+                if let Some(out) =
+                    game.native_extract_item(&dim, p, face, slot.slot, have.min(amount))
+                {
                     return Some((out.item.to_string(), out.count));
                 }
             }
@@ -2412,19 +3070,31 @@ fn storage_give(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32) -> u32
         4 => {
             // DeployerItemHandler.insertItem: only into the hand, when the filter lets the item in
             let max = dep_max_stack(game, item);
-            let item = item.to_string();
+            let full = item.to_string();
+            let item = base_id(item).to_string();
+            let inc = full
+                .split_once('@')
+                .map(|x| x.1.to_string())
+                .unwrap_or_default();
+            let dmg0 = stack_of(&full, 1).damage;
             let added = game
                 .native_with_mod_block_entity(p, move |e| {
-                    if !dep_passes(&e.nbt, &item) {
+                    if !dep_passes(&e.nbt, &full) {
                         return 0;
                     }
                     match dep_held(&e.nbt) {
                         None => {
                             let n = count.min(max);
-                            dep_set(&mut e.nbt, Some((item.clone(), n)), 0);
+                            dep_set(&mut e.nbt, Some((item.clone(), n)), dmg0);
+                            dep_put_data(&mut e.nbt, &inc);
                             n
                         }
-                        Some((h, c)) if h == item && dep_dmg(&e.nbt) == 0 => {
+                        Some((h, c))
+                            if h == item
+                                && dmg0 == 0
+                                && dep_dmg(&e.nbt) == 0
+                                && get_text(&e.nbt, "dhx") == inc =>
+                        {
                             let n = max.saturating_sub(c).min(count);
                             if n > 0 {
                                 dep_set(&mut e.nbt, Some((h, c + n)), 0);
@@ -2451,16 +3121,35 @@ fn storage_give(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32) -> u32
 // 16, 32 and 64.
 fn funnel_click(game: &mut Game<'_>, pos: [i32; 3], brass: bool, held: Option<&str>) {
     if held == Some("create:wrench") {
-        let on_belt = game.native_block_property(pos, "on_belt").map(|v| v == "true").unwrap_or(false);
-        let face = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)).unwrap_or([0, 1, 0]);
+        let on_belt = game
+            .native_block_property(pos, "on_belt")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let face = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v))
+            .unwrap_or([0, 1, 0]);
         if on_belt && belt_funnel_pushes(game, pos, face).is_some() {
-            say(game, "Funnel: on a straight belt it follows the belt's direction");
+            say(
+                game,
+                "Funnel: on a straight belt it follows the belt's direction",
+            );
             return;
         }
-        let now = game.native_block_property(pos, "unloading").map(|v| v == "true").unwrap_or(false);
+        let now = game
+            .native_block_property(pos, "unloading")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         game.native_set_block_property(pos, "unloading", if now { "false" } else { "true" });
         sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.4);
-        say(game, if now { "Funnel: pulling items in" } else { "Funnel: taking items out" });
+        say(
+            game,
+            if now {
+                "Funnel: pulling items in"
+            } else {
+                "Funnel: taking items out"
+            },
+        );
         return;
     }
     if !brass {
@@ -2468,16 +3157,21 @@ fn funnel_click(game: &mut Game<'_>, pos: [i32; 3], brass: bool, held: Option<&s
     }
     match held {
         Some(item) => {
-            let item = item.to_string();
+            let item = held_filter(game, item);
             let _ = game.native_with_mod_block_entity(pos, move |e| {
-                e.nbt.insert(JavaString::from("flt"), Tag::String(JavaString::from(item.as_str())));
+                e.nbt.insert(
+                    JavaString::from("flt"),
+                    Tag::String(JavaString::from(item.as_str())),
+                );
             });
             sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
             game.native_block_entity_sync(pos);
             say(game, "Brass funnel: filter set");
         }
         None => {
-            let now = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16)).unwrap_or(16);
+            let now = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16))
+                .unwrap_or(16);
             let next = match now {
                 1 => 2,
                 2 => 4,
@@ -2487,21 +3181,102 @@ fn funnel_click(game: &mut Game<'_>, pos: [i32; 3], brass: bool, held: Option<&s
                 32 => 64,
                 _ => 1,
             };
-            let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "cnt", next));
-            say(game, &("Brass funnel: ".to_string() + &next.to_string() + " items at a time"));
+            let _ =
+                game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "cnt", next));
+            say(
+                game,
+                &("Brass funnel: ".to_string() + &next.to_string() + " items at a time"),
+            );
         }
     }
 }
 
-fn funnel_deliver(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32, face: Direction, drop_ok: bool, drop_at: Option<([f64; 3], [f64; 3])>) -> u32 {
-    if funnel_storage(game, p) != 0 {
-        return storage_give(game, p, item, count);
+fn funnel_deliver(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    item: &str,
+    count: u32,
+    face: Direction,
+    drop_ok: bool,
+    drop_at: Option<([f64; 3], [f64; 3])>,
+) -> u32 {
+    funnel_deliver_stack(game, p, &stack_of(item, count), face, drop_ok, drop_at)
+}
+
+// a belt takes the stack onto a free spot, with its data
+fn belt_give_stack(game: &mut Game<'_>, p: [i32; 3], st: &ItemStack) -> bool {
+    let item = st.item.to_string();
+    let count = st.count;
+    let data = belt_data(st);
+    let ok = game
+        .native_with_mod_block_entity(p, move |e| {
+            let mut v = belt_items(&e.nbt);
+            let Some(spot) = belt_free_spot(&v) else {
+                return false;
+            };
+            v.push(BeltItem {
+                item,
+                count,
+                p: spot,
+                moving: false,
+                pt: 0,
+                pm: 0,
+                data,
+            });
+            belt_store(&mut e.nbt, &v);
+            true
+        })
+        .unwrap_or(false);
+    if ok {
+        game.native_block_entity_sync(p);
     }
-    let leftover = game.native_insert_item(p, face, stack_of(item, count));
+    ok
+}
+
+// funnel_deliver for a stack: a container takes it with its data, a belt keeps it on the belt, a deployer's filter sees it whole
+fn funnel_deliver_stack(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    stack: &ItemStack,
+    face: Direction,
+    drop_ok: bool,
+    drop_at: Option<([f64; 3], [f64; 3])>,
+) -> u32 {
+    let item = stack.item.to_string();
+    let count = stack.count;
+    match funnel_storage(game, p) {
+        0 => {}
+        3 => {
+            return if belt_give_stack(game, p, stack) {
+                count
+            } else {
+                0
+            };
+        }
+        4 => {
+            let f = game
+                .native_with_mod_block_entity(p, |e| dep_filter(&e.nbt))
+                .unwrap_or_default();
+            if !filter_ok_stack(&f, stack) {
+                return 0;
+            }
+            return storage_give(game, p, &cid(stack), count);
+        }
+        2 => return storage_give(game, p, &cid(stack), count),
+        _ => return storage_give(game, p, &item, count),
+    }
+    let leftover = game.native_insert_item(p, face, stack.clone());
     let rest = leftover.map(|st| st.count).unwrap_or(0).min(count);
     if rest > 0 && drop_ok && is_air(&game.native_block(p)) {
-        let (at, vel) = drop_at.unwrap_or(([f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.3, f64::from(p[2]) + 0.5], [0.0, 0.0, 0.0]));
-        game.spawn_item(stack_of(item, rest), at, vel, 10);
+        let (at, vel) = drop_at.unwrap_or((
+            [
+                f64::from(p[0]) + 0.5,
+                f64::from(p[1]) + 0.3,
+                f64::from(p[2]) + 0.5,
+            ],
+            [0.0, 0.0, 0.0],
+        ));
+        game.spawn_item(with_count(stack, rest), at, vel, 10);
         return count;
     }
     count - rest
@@ -2535,7 +3310,13 @@ fn flap_angle(f: f32, i: i32) -> f32 {
 
 // FunnelRenderer: four flaps hang across the mouth of a funnel that faces a side, each pivoting at its top
 // and chasing back to rest (LerpedFloat chase to 0 at 0.05 a tick) after a flap.
-fn funnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn funnel_flaps_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     let facing = game
         .native_block_state_property(state, "facing")
         .and_then(|v| parse_dir(&v.to_string()))
@@ -2569,8 +3350,15 @@ fn funnel_flaps_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, enti
     };
     // a funnel on a belt has the longer flap that hangs down over the belt (BELT_FUNNEL_FLAP); the short one left
     // a gap under it
-    let on_belt = game.native_block_state_property(state, "on_belt").map(|v| v.to_string() == "true").unwrap_or(false);
-    let flap_part = if on_belt { "create:belt_funnel_flap_part" } else { "create:funnel_flap_part" };
+    let on_belt = game
+        .native_block_state_property(state, "on_belt")
+        .map(|v| v.to_string() == "true")
+        .unwrap_or(false);
+    let flap_part = if on_belt {
+        "create:belt_funnel_flap_part"
+    } else {
+        "create:funnel_flap_part"
+    };
     draw.push();
     draw.rotate_about([0.0, 1.0, 0.0], turn, [0.5, 0.5, 0.5]);
     draw.translate([0.0046875, 0.0, -0.0625]);
@@ -2595,7 +3383,11 @@ fn belt_funnel_inline(game: &Game<'_>, pos: [i32; 3], facing: [i32; 3]) -> Optio
         return None;
     }
     let node = node_at(game, [pos[0], pos[1] - 1, pos[2]])?;
-    if node.kind != Kind::Belt || node.slope == 3 || node.front[1] != 0 || axis_of(node.front) != axis_of(facing) {
+    if node.kind != Kind::Belt
+        || node.slope == 3
+        || node.front[1] != 0
+        || axis_of(node.front) != axis_of(facing)
+    {
         return None;
     }
     Some(node)
@@ -2604,12 +3396,18 @@ fn belt_funnel_inline(game: &Game<'_>, pos: [i32; 3], facing: [i32; 3]) -> Optio
 fn belt_funnel_pushes(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3]) -> Option<bool> {
     let below = [pos[0], pos[1] - 1, pos[2]];
     let node = belt_funnel_inline(game, pos, facing)?;
-    let speed = game.native_with_mod_block_entity(below, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+    let speed = game
+        .native_with_mod_block_entity(below, |e| get_f32(&e.nbt, "speed"))
+        .unwrap_or(0.0);
     if speed.abs() < 1.0 {
         return None;
     }
     let sign = (if speed > 0.0 { 1.0f32 } else { -1.0 }) * belt_flip_of(&node);
-    let moving = if sign > 0.0 { node.front } else { neg(node.front) };
+    let moving = if sign > 0.0 {
+        node.front
+    } else {
+        neg(node.front)
+    };
     Some(moving == facing)
 }
 
@@ -2619,31 +3417,55 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         return false;
     }
     let name = game.native_block(pos);
-    let Some(brass) = funnel_brass(&name) else { return false };
+    let Some(brass) = funnel_brass(&name) else {
+        return false;
+    };
     let n = get_int(nbt, "ft", 0) + 1;
     put_int(nbt, "ft", n % 100000);
     if n % (if brass { 4 } else { 8 }) != 0 {
         return false;
     }
-    let facing = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)).unwrap_or([0, 1, 0]);
-    let mut extracting = game.native_block_property(pos, "unloading").map(|v| v == "true").unwrap_or(false);
+    let facing = game
+        .native_block_property(pos, "facing")
+        .and_then(|v| parse_dir(&v))
+        .unwrap_or([0, 1, 0]);
+    let mut extracting = game
+        .native_block_property(pos, "unloading")
+        .map(|v| v == "true")
+        .unwrap_or(false);
     // on a straight belt the belt's direction decides between taking in and putting out, and the model follows
-    if game.native_block_property(pos, "on_belt").map(|v| v == "true").unwrap_or(false) {
+    if game
+        .native_block_property(pos, "on_belt")
+        .map(|v| v == "true")
+        .unwrap_or(false)
+    {
         // the retracted model (curtain across the mouth) while the belt runs along the funnel
         let inline = belt_funnel_inline(game, pos, facing).is_some();
-        if game.native_block_property(pos, "inline").map(|v| v == "true").unwrap_or(false) != inline {
+        if game
+            .native_block_property(pos, "inline")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+            != inline
+        {
             game.native_set_block_property(pos, "inline", if inline { "true" } else { "false" });
         }
         if let Some(push) = belt_funnel_pushes(game, pos, facing) {
             if push != extracting {
-                game.native_set_block_property(pos, "unloading", if push { "true" } else { "false" });
+                game.native_set_block_property(
+                    pos,
+                    "unloading",
+                    if push { "true" } else { "false" },
+                );
                 extracting = push;
             }
         }
     }
     let dim = game.dim.id().to_string();
     let powered = game.native_neighbor_signal(&dim, pos) > 0;
-    let was = game.native_block_property(pos, "powered").map(|v| v == "true").unwrap_or(false);
+    let was = game
+        .native_block_property(pos, "powered")
+        .map(|v| v == "true")
+        .unwrap_or(false);
     if powered != was {
         game.native_set_block_property(pos, "powered", if powered { "true" } else { "false" });
     }
@@ -2651,14 +3473,30 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         return false;
     }
     let attached = [pos[0] - facing[0], pos[1] - facing[1], pos[2] - facing[2]];
-    let on_belt = game.native_block_property(pos, "on_belt").map(|v| v == "true").unwrap_or(false);
+    let on_belt = game
+        .native_block_property(pos, "on_belt")
+        .map(|v| v == "true")
+        .unwrap_or(false);
     // a belt funnel works on the belt below it instead of the block in front
-    let mouth = if on_belt { [pos[0], pos[1] - 1, pos[2]] } else { [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]] };
+    let mouth = if on_belt {
+        [pos[0], pos[1] - 1, pos[2]]
+    } else {
+        [pos[0] + facing[0], pos[1] + facing[1], pos[2] + facing[2]]
+    };
     // the brass funnel has a filter item and a count; the andesite one takes anything, one at a time
-    let filter = if brass { get_text(nbt, "flt") } else { String::new() };
-    let amount = if brass { get_int(nbt, "cnt", 16).clamp(1, 64) as u32 } else { 1 };
+    let filter = if brass {
+        get_text(nbt, "flt")
+    } else {
+        String::new()
+    };
+    let amount = if brass {
+        get_int(nbt, "cnt", 16).clamp(1, 64) as u32
+    } else {
+        1
+    };
     if extracting {
-        if let Some((item, count)) = storage_take(game, attached, amount, direction_of(facing), &filter) {
+        if let Some(taken) = storage_take(game, attached, amount, direction_of(facing), &filter) {
+            let count = taken.count;
             // What the funnel cannot hand on drops where its flaps hang (a horizontal funnel's flaps are 0.094 behind
             // the middle of the block, in the open side) and falls straight down; a vertical funnel drops its
             // item straight out of its opening.
@@ -2677,14 +3515,32 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                 )
             } else {
                 (
-                    [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * 0.62, f64::from(pos[2]) + 0.5],
+                    [
+                        f64::from(pos[0]) + 0.5,
+                        f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * 0.62,
+                        f64::from(pos[2]) + 0.5,
+                    ],
                     [0.0, 0.0, 0.0],
                 )
             };
             // (onto a belt it is handed to the belt, never dropped beside it)
-            let accepted = funnel_deliver(game, mouth, &item, count, direction_of(neg(facing)), !on_belt, Some(out));
+            let accepted = funnel_deliver_stack(
+                game,
+                mouth,
+                &taken,
+                direction_of(neg(facing)),
+                !on_belt,
+                Some(out),
+            );
             if accepted < count {
-                funnel_deliver(game, attached, &item, count - accepted, direction_of(facing), false, None);
+                funnel_deliver_stack(
+                    game,
+                    attached,
+                    &with_count(&taken, count - accepted),
+                    direction_of(facing),
+                    false,
+                    None,
+                );
             }
             if accepted > 0 {
                 sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.6);
@@ -2695,7 +3551,11 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         return false;
     }
     // pulling in: first anything lying in the mouth, then a belt, depot or basin there
-    let (x, y, z) = (f64::from(mouth[0]), f64::from(mouth[1]), f64::from(mouth[2]));
+    let (x, y, z) = (
+        f64::from(mouth[0]),
+        f64::from(mouth[1]),
+        f64::from(mouth[2]),
+    );
     let found = game.native_item_entities(&dim, [x, y, z], [x + 1.0, y + 1.0, z + 1.0]);
     let across = [(axis_of(facing) + 1) % 3, (axis_of(facing) + 2) % 3];
     for e in found {
@@ -2703,15 +3563,24 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             continue;
         }
         // only what lies near the middle of the mouth is taken, as in Java
-        if across.iter().any(|a| (e.position[*a] - (f64::from(mouth[*a]) + 0.5)).abs() > 0.3) {
+        if across
+            .iter()
+            .any(|a| (e.position[*a] - (f64::from(mouth[*a]) + 0.5)).abs() > 0.3)
+        {
             continue;
         }
-        let item = e.stack.item.to_string();
-        if !filter.is_empty() && item != filter {
+        if !filter_ok_stack(&filter, &e.stack) {
             continue;
         }
         let t = e.stack.count.min(amount);
-        let accepted = funnel_deliver(game, attached, &item, t, direction_of(facing), false, None);
+        let accepted = funnel_deliver_stack(
+            game,
+            attached,
+            &with_count(&e.stack, t),
+            direction_of(facing),
+            false,
+            None,
+        );
         if accepted > 0 {
             let mut rest = e.stack.clone();
             rest.count -= accepted;
@@ -2721,10 +3590,19 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             return true;
         }
     }
-    if let Some((item, count)) = storage_take(game, mouth, amount, direction_of(neg(facing)), &filter) {
-        let accepted = funnel_deliver(game, attached, &item, count, direction_of(facing), false, None);
+    if let Some(taken) = storage_take(game, mouth, amount, direction_of(neg(facing)), &filter) {
+        let count = taken.count;
+        let accepted =
+            funnel_deliver_stack(game, attached, &taken, direction_of(facing), false, None);
         if accepted < count {
-            funnel_deliver(game, mouth, &item, count - accepted, direction_of(neg(facing)), false, None);
+            funnel_deliver_stack(
+                game,
+                mouth,
+                &with_count(&taken, count - accepted),
+                direction_of(neg(facing)),
+                false,
+                None,
+            );
         }
         if accepted > 0 {
             sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.6);
@@ -2761,7 +3639,9 @@ fn burner_fuel_time(item: &str) -> i32 {
 
 // Feeds the burner one item of the held stack. True when it took it.
 fn burner_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
-    let Some(h) = game.held().cloned() else { return false };
+    let Some(h) = game.held().cloned() else {
+        return false;
+    };
     let item = h.item.to_string();
     let time = burner_fuel_time(&item);
     if time == 0 || h.count == 0 {
@@ -2798,12 +3678,22 @@ fn burner_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     }
     put_int(nbt, "fuel", fuel - 1);
     if fuel % 6 == 0 {
-        let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.9, f64::from(pos[2]) + 0.5];
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.9,
+            f64::from(pos[2]) + 0.5,
+        ];
         game.native_flame_particle(at, false);
     }
     // the fire of the burner crackles with the flames
     if fuel % 30 == 0 {
-        sfx(game, "minecraft:block.fire.ambient", pos, 0.35, 0.9 + 0.2 * fan_rand());
+        sfx(
+            game,
+            "minecraft:block.fire.ambient",
+            pos,
+            0.35,
+            0.9 + 0.2 * fan_rand(),
+        );
     }
     if fuel == 1 {
         put_int(nbt, "sup", 0);
@@ -2847,11 +3737,15 @@ const EMPTY_BURNER: &str = "create:empty_blaze_burner";
 // A blaze spawn egg on an empty blaze burner puts a blaze in it (Create catches one with the burner; there is
 // no hook for using an item on a mob here). True when it was done.
 fn burner_fill(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
-    let Some(h) = game.held().cloned() else { return false };
+    let Some(h) = game.held().cloned() else {
+        return false;
+    };
     if &*h.item != "minecraft:blaze_spawn_egg" || h.count == 0 {
         return false;
     }
-    let Some(state) = game.pack.assets.registry.default_state(BURNER_BLOCK) else { return false };
+    let Some(state) = game.pack.assets.registry.default_state(BURNER_BLOCK) else {
+        return false;
+    };
     let dim = game.dim.id().to_string();
     if !game.native_set_block(&dim, pos, state, 3) {
         return false;
@@ -2890,21 +3784,30 @@ const PULPIFIABLE: &[&str] = &[
 fn mixing_recipes() -> Vec<MixRecipe> {
     vec![
         MixRecipe {
-            inputs: vec![(alts(&["minecraft:andesite"]), 1), (alts(&["minecraft:iron_nugget"]), 1)],
+            inputs: vec![
+                (alts(&["minecraft:andesite"]), 1),
+                (alts(&["minecraft:iron_nugget"]), 1),
+            ],
             outputs: vec![("create:andesite_alloy", 1)],
             fluid_in: None,
             fluid_out: None,
             heat: 0,
         },
         MixRecipe {
-            inputs: vec![(alts(&["minecraft:andesite"]), 1), (alts(&["create:zinc_nugget"]), 1)],
+            inputs: vec![
+                (alts(&["minecraft:andesite"]), 1),
+                (alts(&["create:zinc_nugget"]), 1),
+            ],
             outputs: vec![("create:andesite_alloy", 1)],
             fluid_in: None,
             fluid_out: None,
             heat: 0,
         },
         MixRecipe {
-            inputs: vec![(alts(&["minecraft:copper_ingot"]), 1), (alts(&["create:zinc_ingot"]), 1)],
+            inputs: vec![
+                (alts(&["minecraft:copper_ingot"]), 1),
+                (alts(&["create:zinc_ingot"]), 1),
+            ],
             outputs: vec![("create:brass_ingot", 2)],
             fluid_in: None,
             fluid_out: None,
@@ -2925,14 +3828,28 @@ fn mixing_recipes() -> Vec<MixRecipe> {
             heat: 0,
         },
         MixRecipe {
-            inputs: vec![(alts(&["minecraft:dirt", "minecraft:coarse_dirt", "minecraft:rooted_dirt"]), 1)],
+            inputs: vec![(
+                alts(&[
+                    "minecraft:dirt",
+                    "minecraft:coarse_dirt",
+                    "minecraft:rooted_dirt",
+                ]),
+                1,
+            )],
             outputs: vec![("minecraft:mud", 1)],
             fluid_in: Some(("water", 250)),
             fluid_out: None,
             heat: 0,
         },
         MixRecipe {
-            inputs: vec![(alts(&["minecraft:cobblestone", "minecraft:mossy_cobblestone", "minecraft:cobbled_deepslate"]), 1)],
+            inputs: vec![(
+                alts(&[
+                    "minecraft:cobblestone",
+                    "minecraft:mossy_cobblestone",
+                    "minecraft:cobbled_deepslate",
+                ]),
+                1,
+            )],
             outputs: vec![],
             fluid_in: None,
             fluid_out: Some(("lava", 50)),
@@ -2965,7 +3882,11 @@ fn basin_heat(game: &mut Game<'_>, basin: [i32; 3]) -> u8 {
     let below = [basin[0], basin[1] - 1, basin[2]];
     let name = game.native_block(below);
     if name == BURNER_BLOCK {
-        let (fuel, sup) = game.native_with_mod_block_entity(below, |e| (get_int(&e.nbt, "fuel", 0), get_int(&e.nbt, "sup", 0))).unwrap_or((0, 0));
+        let (fuel, sup) = game
+            .native_with_mod_block_entity(below, |e| {
+                (get_int(&e.nbt, "fuel", 0), get_int(&e.nbt, "sup", 0))
+            })
+            .unwrap_or((0, 0));
         if fuel > 0 {
             return if sup == 1 { 2 } else { 1 };
         }
@@ -2974,12 +3895,25 @@ fn basin_heat(game: &mut Game<'_>, basin: [i32; 3]) -> u8 {
         return 1;
     }
     if name == "minecraft:campfire" || name == "minecraft:soul_campfire" {
-        return if game.native_block_property(below, "lit").map(|v| v == "true").unwrap_or(false) { 1 } else { 0 };
+        return if game
+            .native_block_property(below, "lit")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
     }
     0
 }
 
-fn find_mixing(inb: &[(String, u32)], outb: &[(String, u32)], tank: (&str, i32), heat: u8) -> Option<MixRecipe> {
+fn find_mixing(
+    inb: &[(String, u32)],
+    outb: &[(String, u32)],
+    tank: (&str, i32),
+    heat: u8,
+) -> Option<MixRecipe> {
     for r in mixing_recipes() {
         if r.heat > heat {
             continue;
@@ -3006,7 +3940,10 @@ fn find_mixing(inb: &[(String, u32)], outb: &[(String, u32)], tank: (&str, i32),
             alt_take(&mut trial_in, alts, *n);
         }
         let mut trial_out: Vec<(String, u32)> = outb.to_vec();
-        let fits = r.outputs.iter().all(|(item, n)| bag_add(&mut trial_out, item, *n) == *n);
+        let fits = r
+            .outputs
+            .iter()
+            .all(|(item, n)| bag_add(&mut trial_out, item, *n) == *n);
         if fits {
             return Some(r);
         }
@@ -3039,9 +3976,14 @@ fn mixer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32
     if !present || rpm < 1.0 {
         return mixer_stop(game, nbt, basin, present);
     }
-    let Some((inb, outb, tf, ta)) =
-        game.native_with_mod_block_entity(basin, |e| (bag_read(&e.nbt, "in"), bag_read(&e.nbt, "out"), get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0)))
-    else {
+    let Some((inb, outb, tf, ta)) = game.native_with_mod_block_entity(basin, |e| {
+        (
+            bag_read(&e.nbt, "in"),
+            bag_read(&e.nbt, "out"),
+            get_text(&e.nbt, "fl"),
+            get_int(&e.nbt, "fa", 0),
+        )
+    }) else {
         return mixer_stop(game, nbt, basin, present);
     };
     let heat = basin_heat(game, basin);
@@ -3089,7 +4031,11 @@ fn mixer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32
     let names: Vec<String> = inb.iter().map(|(i, _)| i.clone()).collect();
     put_text(nbt, "mq", &names.join(";"));
     if (next as i32) % 3 == 0 {
-        let at = [f64::from(basin[0]) + 0.5, f64::from(basin[1]) + 0.75, f64::from(basin[2]) + 0.5];
+        let at = [
+            f64::from(basin[0]) + 0.5,
+            f64::from(basin[1]) + 0.75,
+            f64::from(basin[2]) + 0.5,
+        ];
         puff(game, horizon_client::particles::ParticleType::Splash, at);
     }
     true
@@ -3106,9 +4052,17 @@ fn mixer_submit(
 ) {
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let t = draw.game_time as f64 + f64::from(draw.partial);
-    let offset = if (pos[0] + pos[2]).rem_euclid(2) == 0 { 22.5 } else { 0.0 };
+    let offset = if (pos[0] + pos[2]).rem_euclid(2) == 0 {
+        22.5
+    } else {
+        0.0
+    };
     draw.push();
-    draw.rotate_about([0.0, 1.0, 0.0], ((speed * 0.3 * t) % 360.0 + offset) as f32, [0.5, 0.5, 0.5]);
+    draw.rotate_about(
+        [0.0, 1.0, 0.0],
+        ((speed * 0.3 * t) % 360.0 + offset) as f32,
+        [0.5, 0.5, 0.5],
+    );
     game.native_draw_block(draw, "create:mixer_cog_part", &[("axis", "y")]);
     draw.pop();
     let mp = f64::from(get_f32(&entity.nbt, "mp"));
@@ -3135,15 +4089,30 @@ fn mixer_submit(
 }
 
 // The basin on screen: what is in it floats in a ring and turns round while the mixer works.
-fn basin_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn basin_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     let fl = get_text(&entity.nbt, "fl");
     let amt = get_int(&entity.nbt, "fa", 0);
     if amt > 0 && matches!(fl.as_str(), "water" | "lava" | "milk") {
-        let level = ((amt * 8 + BASIN_CAP - 1) / BASIN_CAP).clamp(1, 8).to_string();
+        let level = ((amt * 8 + BASIN_CAP - 1) / BASIN_CAP)
+            .clamp(1, 8)
+            .to_string();
         draw.push();
         draw.translate([0.125, 0.25, 0.125]);
         draw.scale([0.75, 0.6, 0.75]);
-        game.native_draw_block(draw, "create:fluid_level_part", &[("ext", "0"), ("fluid", fl.as_str()), ("level", level.as_str())]);
+        game.native_draw_block(
+            draw,
+            "create:fluid_level_part",
+            &[
+                ("ext", "0"),
+                ("fluid", fl.as_str()),
+                ("level", level.as_str()),
+            ],
+        );
         draw.pop();
     }
     let mut shown = bag_read(&entity.nbt, "in");
@@ -3160,14 +4129,24 @@ fn basin_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
         let a = turn + (k as f64) * std::f64::consts::TAU / (n as f64);
         let r = if n > 1 { 0.2 } else { 0.0 };
         let bob = 0.015 * (t * 0.15 + k as f64).sin();
-        let stack = ItemStack { item: Arc::from(item.as_str()), count: *count, damage: 0, extra: None };
+        let stack = stack_of(item, *count);
         let is_block = game.pack.assets.registry.default_state(item).is_some();
         draw.push();
-        draw.translate([(0.5 + r * a.cos()) as f32, (0.45 + bob) as f32, (0.5 + r * a.sin()) as f32]);
+        draw.translate([
+            (0.5 + r * a.cos()) as f32,
+            (0.45 + bob) as f32,
+            (0.5 + r * a.sin()) as f32,
+        ]);
         if !is_block {
             draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
         }
-        game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (k as i32));
+        game.native_draw_item(
+            draw,
+            &stack,
+            DisplayContext::Ground,
+            None,
+            pos[0] ^ pos[2] ^ (k as i32),
+        );
         draw.pop();
     }
 }
@@ -3178,7 +4157,10 @@ fn redstone_sync(game: &mut Game<'_>, pos: [i32; 3]) {
     let dim = game.dim.id().to_string();
     let on = game.native_neighbor_signal(&dim, pos) > 0;
     let want = if on { "true" } else { "false" };
-    let same = game.native_block_property(pos, "powered").map(|v| v == want).unwrap_or(true);
+    let same = game
+        .native_block_property(pos, "powered")
+        .map(|v| v == want)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "powered", want);
     }
@@ -3228,19 +4210,29 @@ fn chain_part(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
                 if !n.is_chain() || n.axis == a {
                     continue;
                 }
-                let alone = game.native_block_property(p, "part").map(|v| v == "none").unwrap_or(false);
+                let alone = game
+                    .native_block_property(p, "part")
+                    .map(|v| v == "none")
+                    .unwrap_or(false);
                 if n.chain_axis() != a && !alone {
                     continue;
                 }
                 let first = chain_first_towards(me.axis, a);
                 if first != me.first {
-                    game.native_set_block_property(pos, "axis_along_first", if first { "true" } else { "false" });
+                    game.native_set_block_property(
+                        pos,
+                        "axis_along_first",
+                        if first { "true" } else { "false" },
+                    );
                 }
                 return;
             }
         }
     }
-    let same = game.native_block_property(pos, "part").map(|v| v == want).unwrap_or(true);
+    let same = game
+        .native_block_property(pos, "part")
+        .map(|v| v == want)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "part", want);
     }
@@ -3301,7 +4293,11 @@ fn analyse(game: &mut Game<'_>, pos: [i32; 3], me: &Node, target: f32) -> (i32, 
             } else {
                 read_neighbour(game, p).map(|r| r.target).unwrap_or(0.0)
             };
-            let own_cap = if node.kind == Kind::Powered { powered_cap(p) } else { node.kind.capacity(tgt) };
+            let own_cap = if node.kind == Kind::Powered {
+                powered_cap(p)
+            } else {
+                node.kind.capacity(tgt)
+            };
             cap = cap.saturating_add(own_cap);
         }
         load = load.saturating_add((node.kind.impact() as f32 * speed.abs()) as i32);
@@ -3310,12 +4306,24 @@ fn analyse(game: &mut Game<'_>, pos: [i32; 3], me: &Node, target: f32) -> (i32, 
             if seen.contains(&q) {
                 continue;
             }
-            let Some(mut nb) = node_at(game, q) else { continue };
-            let Some(f) = link(&nb, neg(d), &node) else { continue };
+            let Some(mut nb) = node_at(game, q) else {
+                continue;
+            };
+            let Some(f) = link(&nb, neg(d), &node) else {
+                continue;
+            };
             nb.src = neg(d);
             if nb.kind == Kind::Sequenced {
                 if let Some(r) = read_neighbour(game, q) {
                     nb.modi = r.modi;
+                    nb.set = r.rpm;
+                    nb.speed = r.speed;
+                }
+            }
+            nb.speed = speed * f;
+            if nb.kind == Kind::Controller {
+                if let Some(r) = read_neighbour(game, q) {
+                    nb.set = r.rpm;
                 }
             }
             seen.insert(q);
@@ -3356,7 +4364,11 @@ fn pressable_below(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
         let p = [pos[0], pos[1] - below, pos[2]];
         if game.native_block(p) == DEPOT_BLOCK {
             let any = game
-                .native_with_mod_block_entity(p, |e| depot_list(&e.nbt).iter().any(|st| pressing(&st.0).is_some()))
+                .native_with_mod_block_entity(p, |e| {
+                    depot_list(&e.nbt)
+                        .iter()
+                        .any(|st| pressing(&st.0).is_some())
+                })
                 .unwrap_or(false);
             if any {
                 return true;
@@ -3366,7 +4378,10 @@ fn pressable_below(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     for below in [1, 2] {
         let p = [pos[0], pos[1] - below, pos[2]];
         if let Some(items) = belt_items_at(game, p) {
-            if items.iter().any(|b| pressing(&b.item).is_some() && (b.p - 0.5).abs() < 0.12) {
+            if items
+                .iter()
+                .any(|b| pressing(&b.item).is_some() && (b.p - 0.5).abs() < 0.12)
+            {
                 return true;
             }
         }
@@ -3399,7 +4414,15 @@ fn press_one(game: &mut Game<'_>, p: [i32; 3]) -> bool {
                         // one item at a time: the rest of the stack stays as it is
                         if v[i].count > 1 {
                             v[i].count -= 1;
-                            let extra = BeltItem { item: r.to_string(), count: 1, p: (v[i].p + 0.05).min(1.0), moving: v[i].moving, pt: 0, pm: 0 };
+                            let extra = BeltItem {
+                                item: r.to_string(),
+                                count: 1,
+                                p: (v[i].p + 0.05).min(1.0),
+                                moving: v[i].moving,
+                                pt: 0,
+                                pm: 0,
+                                data: String::new(),
+                            };
                             v.push(extra);
                         } else {
                             v[i].item = r.to_string();
@@ -3450,7 +4473,11 @@ fn press_one(game: &mut Game<'_>, p: [i32; 3]) -> bool {
             })
             .unwrap_or((false, None));
         if let Some(r) = spill {
-            let at = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 1.0, f64::from(p[2]) + 0.5];
+            let at = [
+                f64::from(p[0]) + 0.5,
+                f64::from(p[1]) + 1.0,
+                f64::from(p[2]) + 0.5,
+            ];
             game.spawn_item(stack_of(&r, 1), at, [0.12, 0.15, 0.0], 10);
         }
         if hit {
@@ -3469,14 +4496,22 @@ fn press_target(game: &mut Game<'_>, pos: [i32; 3]) -> Option<(String, i32, bool
         let p = [pos[0], pos[1] - below, pos[2]];
         if game.native_block(p) == DEPOT_BLOCK {
             let hit = game
-                .native_with_mod_block_entity(p, |e| depot_list(&e.nbt).iter().find(|st| pressing(&st.0).is_some()).map(|st| st.0.clone()))
+                .native_with_mod_block_entity(p, |e| {
+                    depot_list(&e.nbt)
+                        .iter()
+                        .find(|st| pressing(&st.0).is_some())
+                        .map(|st| st.0.clone())
+                })
                 .unwrap_or(None);
             if let Some(item) = hit {
                 return Some((item, below, false));
             }
         }
         if let Some(items) = belt_items_at(game, p) {
-            if let Some(b) = items.iter().find(|b| pressing(&b.item).is_some() && (b.p - 0.5).abs() < 0.12) {
+            if let Some(b) = items
+                .iter()
+                .find(|b| pressing(&b.item).is_some() && (b.p - 0.5).abs() < 0.12)
+            {
                 return Some((b.item.clone(), below, true));
             }
         }
@@ -3484,7 +4519,10 @@ fn press_target(game: &mut Game<'_>, pos: [i32; 3]) -> Option<(String, i32, bool
     let dim = game.dim.id().to_string();
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     let found = game.native_item_entities(&dim, [x, y - 2.0, z], [x + 1.0, y, z + 1.0]);
-    found.iter().find(|e| pressing(&e.stack.item).is_some()).map(|e| (e.stack.item.to_string(), 2, false))
+    found
+        .iter()
+        .find(|e| pressing(&e.stack.item).is_some())
+        .map(|e| (e.stack.item.to_string(), 2, false))
 }
 
 fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
@@ -3492,7 +4530,13 @@ fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     // shows the item particles from the counter "ph" and the item "pi" (client_fx)
     let target = press_target(game, pos);
     match &target {
-        Some((_, _, true)) => sfx(game, "create:mechanical_press_activation_belt", pos, 0.6, 1.0),
+        Some((_, _, true)) => sfx(
+            game,
+            "create:mechanical_press_activation_belt",
+            pos,
+            0.6,
+            1.0,
+        ),
         _ => sfx(game, "create:mechanical_press_activation", pos, 0.5, 1.0),
     }
     if let Some((item, depth, _)) = target {
@@ -3510,7 +4554,9 @@ fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     let found = game.native_item_entities(&dim, [x, y - 2.0, z], [x + 1.0, y, z + 1.0]);
     for e in found {
-        let Some(result) = pressing(&e.stack.item) else { continue };
+        let Some(result) = pressing(&e.stack.item) else {
+            continue;
+        };
         let mut rest = e.stack.clone();
         rest.count = e.stack.count.saturating_sub(1);
         if game.native_set_item_entity(&dim, e.id, rest) {
@@ -3593,7 +4639,11 @@ fn copy_offset(k: u32, is_block: bool) -> [f32; 3] {
         }
     } else {
         let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-        [sign * 0.035 * (k as f32), 0.03 * (k as f32), -sign * 0.025 * (k as f32)]
+        [
+            sign * 0.035 * (k as f32),
+            0.03 * (k as f32),
+            -sign * 0.025 * (k as f32),
+        ]
     }
 }
 
@@ -3641,7 +4691,7 @@ fn belt_slope_y(up: bool, part: &str, p: f32) -> f32 {
 }
 
 // An item stack riding a belt piece: where it is along the piece (0 at the back end, 1 at the front end).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct BeltItem {
     item: String,
     count: u32,
@@ -3650,6 +4700,8 @@ struct BeltItem {
     // a fan processing under way on it: its kind (0 none) and the time left
     pt: u8,
     pm: i32,
+    // the stack's data (components, damage) as hex NBT, empty for a plain stack: what a List Filter's \"respect data\" compares
+    data: String,
 }
 
 // The piece keeps its items as one text: item|count|where|moving;item|count|where|moving...
@@ -3657,20 +4709,47 @@ fn belt_items(n: &Compound) -> Vec<BeltItem> {
     let text = get_text(n, "bi");
     let mut out = Vec::new();
     for part in text.split(';') {
-        let mut f = part.splitn(6, '|');
-        let (Some(item), Some(count), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
-        let (Ok(count), Ok(p)) = (count.parse::<u32>(), p.parse::<f32>()) else { continue };
+        let mut f = part.splitn(7, '|');
+        let (Some(item), Some(count), Some(p)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let (Ok(count), Ok(p)) = (count.parse::<u32>(), p.parse::<f32>()) else {
+            continue;
+        };
         let moving = f.next() == Some("1");
         let pt = f.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
         let pm = f.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let data = f.next().unwrap_or("").to_string();
+        let (item, data) = match item.split_once('@') {
+            Some((id, hex)) if data.is_empty() => (id, hex.to_string()),
+            Some((id, _)) => (id, data),
+            None => (item, data),
+        };
         if !item.is_empty() && count > 0 {
-            out.push(BeltItem { item: item.to_string(), count, p, moving, pt, pm });
+            out.push(BeltItem {
+                item: item.to_string(),
+                count,
+                p,
+                moving,
+                pt,
+                pm,
+                data,
+            });
         }
     }
     out
 }
 
 fn belt_store(n: &mut Compound, items: &[BeltItem]) {
+    // an NBT string holds 65535 bytes: when the data of the items is too much the biggest goes first
+    if items.iter().map(|b| b.data.len()).sum::<usize>() > 40000 {
+        let mut v = items.to_vec();
+        while v.iter().map(|b| b.data.len()).sum::<usize>() > 40000 {
+            let i = (0..v.len()).max_by_key(|i| v[*i].data.len()).unwrap_or(0);
+            v[i].data.clear();
+        }
+        return belt_store(n, &v);
+    }
     let mut text = String::new();
     for (i, b) in items.iter().enumerate() {
         if i > 0 {
@@ -3683,14 +4762,21 @@ fn belt_store(n: &mut Compound, items: &[BeltItem]) {
         text.push_str(&b.p.to_string());
         text.push('|');
         text.push_str(if b.moving { "1" } else { "0" });
-        if b.pt != 0 {
+        if b.pt != 0 || !b.data.is_empty() {
             text.push('|');
             text.push_str(&b.pt.to_string());
             text.push('|');
             text.push_str(&b.pm.to_string());
         }
+        if !b.data.is_empty() {
+            text.push('|');
+            text.push_str(&b.data);
+        }
     }
-    n.insert(JavaString::from("bi"), Tag::String(JavaString::from(text.as_str())));
+    n.insert(
+        JavaString::from("bi"),
+        Tag::String(JavaString::from(text.as_str())),
+    );
 }
 
 static BELT_VIEW: Mutex<Vec<([i32; 3], String, f64, Vec<BeltItem>)>> = Mutex::new(Vec::new());
@@ -3699,7 +4785,9 @@ static BELT_VIEW: Mutex<Vec<([i32; 3], String, f64, Vec<BeltItem>)>> = Mutex::ne
 // can be drawn moving on from where that picture put them, smoothly, whatever the network does.
 fn belt_view(pos: [i32; 3], nbt: &Compound, now: f64) -> (Vec<BeltItem>, f64) {
     let text = get_text(nbt, "bi");
-    let Ok(mut g) = BELT_VIEW.lock() else { return (belt_items(nbt), now) };
+    let Ok(mut g) = BELT_VIEW.lock() else {
+        return (belt_items(nbt), now);
+    };
     if let Some(i) = g.iter().position(|e| e.0 == pos) {
         if g[i].1 == text {
             return (g[i].3.clone(), g[i].2);
@@ -3740,10 +4828,22 @@ fn belt_free_spot(items: &[BeltItem]) -> Option<f32> {
 // Hands an item that reached the end of the piece to what lies ahead: the next piece, a free depot, or the air.
 // `over` is how far past the end of the piece the item has already moved this tick: the next piece takes it that far in,
 // so the item keeps its speed over the joint.
-fn belt_hand_over(game: &mut Game<'_>, pos: [i32; 3], me: &Node, sign: f32, item: &BeltItem, over: f32, belt_speed: f32) -> bool {
+fn belt_hand_over(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    me: &Node,
+    sign: f32,
+    item: &BeltItem,
+    over: f32,
+    belt_speed: f32,
+) -> bool {
     let along = me.along();
     let dirn = if sign > 0.0 { 1 } else { -1 };
-    let next = [pos[0] + along[0] * dirn, pos[1] + along[1] * dirn, pos[2] + along[2] * dirn];
+    let next = [
+        pos[0] + along[0] * dirn,
+        pos[1] + along[1] * dirn,
+        pos[2] + along[2] * dirn,
+    ];
     if let Some(n) = node_at(game, next) {
         if n.kind == Kind::Belt && n.front == me.front && (n.slope == 3) == (me.slope == 3) {
             let entry = if sign > 0.0 { 0.0 } else { 1.0 };
@@ -3755,7 +4855,11 @@ fn belt_hand_over(game: &mut Game<'_>, pos: [i32; 3], me: &Node, sign: f32, item
                     if v.len() >= BELT_MAX || v.iter().any(|b| (b.p - entry).abs() < BELT_GAP) {
                         return false;
                     }
-                    v.push(BeltItem { p: start, moving: true, ..carried });
+                    v.push(BeltItem {
+                        p: start,
+                        moving: true,
+                        ..carried
+                    });
                     belt_store(&mut e.nbt, &v);
                     true
                 })
@@ -3776,7 +4880,7 @@ fn belt_hand_over(game: &mut Game<'_>, pos: [i32; 3], me: &Node, sign: f32, item
     }
     match depot_at(game, next) {
         Some(None) => {
-            depot_set(game, next, Some((item.item.clone(), item.count)));
+            depot_set(game, next, Some((belt_cid(item), item.count)));
             return true;
         }
         Some(Some(_)) => return false,
@@ -3809,13 +4913,17 @@ fn belt_hand_over(game: &mut Game<'_>, pos: [i32; 3], me: &Node, sign: f32, item
     let r = f64::from(belt_speed.abs() / 256.0).min(1.5);
     let v = 0.02 + r * 0.9;
     let lift = 0.04 + r * 0.16;
-    let push = [f64::from(along[0]) * s * v, lift + f64::from(along[1]) * s * v, f64::from(along[2]) * s * v];
+    let push = [
+        f64::from(along[0]) * s * v,
+        lift + f64::from(along[1]) * s * v,
+        f64::from(along[2]) * s * v,
+    ];
     if item.count == 1 && game.native_block(next) == DRAIN {
         if bucket_fluid(&item.item).is_some() && drain_accept(game, next, &item.item) {
             return true;
         }
     }
-    game.spawn_item(stack_of(&item.item, item.count), edge, push, 20);
+    game.spawn_item(belt_stack(item, item.count), edge, push, 20);
     true
 }
 
@@ -3855,7 +4963,13 @@ fn press_above_running(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     false
 }
 
-fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
+fn belt_tick(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    speed: f32,
+) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
     }
@@ -3878,7 +4992,10 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             (lo, hi)
         } else {
             // a little wider than the piece, so an item on its edge is not missed (and does not fall off it)
-            ([here[0] - 0.3, here[1] + 0.5, here[2] - 0.3], [here[0] + 1.3, here[1] + 1.9, here[2] + 1.3])
+            (
+                [here[0] - 0.3, here[1] + 0.5, here[2] - 0.3],
+                [here[0] + 1.3, here[1] + 1.9, here[2] + 1.3],
+            )
         };
         let found = game.native_item_entities(&dim, lo, hi);
         for e in found {
@@ -3890,8 +5007,13 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             }
             // an item over the next cell belongs to what is there: another belt takes it for itself, and only an
             // item hanging over an edge with no belt under it is taken here
-            let cell = [e.position[0].floor() as i32, pos[1], e.position[2].floor() as i32];
-            if (cell[0] != pos[0] || cell[2] != pos[2]) && game.native_block(cell) == "create:belt" {
+            let cell = [
+                e.position[0].floor() as i32,
+                pos[1],
+                e.position[2].floor() as i32,
+            ];
+            if (cell[0] != pos[0] || cell[2] != pos[2]) && game.native_block(cell) == "create:belt"
+            {
                 continue;
             }
             let along = (e.position[line] - here[line]) as f32;
@@ -3907,12 +5029,26 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             } else {
                 1.0 - along
             };
-            let Some(spot) = belt_free_spot(&items) else { break };
-            let spot = if items.iter().all(|b| (b.p - p).abs() >= BELT_GAP) { p.clamp(0.0, 1.0) } else { spot };
+            let Some(spot) = belt_free_spot(&items) else {
+                break;
+            };
+            let spot = if items.iter().all(|b| (b.p - p).abs() >= BELT_GAP) {
+                p.clamp(0.0, 1.0)
+            } else {
+                spot
+            };
             let mut gone = e.stack.clone();
             gone.count = 0;
             if game.native_set_item_entity(&dim, e.id, gone) {
-                items.push(BeltItem { item: e.stack.item.to_string(), count: e.stack.count, p: spot, moving: false, pt: 0, pm: 0 });
+                items.push(BeltItem {
+                    item: e.stack.item.to_string(),
+                    count: e.stack.count,
+                    data: belt_data(&e.stack),
+                    p: spot,
+                    moving: false,
+                    pt: 0,
+                    pm: 0,
+                });
                 changed = true;
             }
         }
@@ -3920,18 +5056,29 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     if speed.abs() >= 1.0 && !items.is_empty() {
         let sign = (if speed > 0.0 { 1.0f32 } else { -1.0 }) * belt_flip_of(me);
         let step = speed.abs() / 480.0 * sign;
-        items.sort_by(|a, b| (b.p * sign).partial_cmp(&(a.p * sign)).unwrap_or(std::cmp::Ordering::Equal));
+        items.sort_by(|a, b| {
+            (b.p * sign)
+                .partial_cmp(&(a.p * sign))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut ahead: Option<f32> = None;
         let mut kept: Vec<BeltItem> = Vec::new();
         // Under a running press a pressable stack waits in the middle of the piece until it is pressed.
-        let hold = items.iter().any(|b| pressing(&b.item).is_some()) && press_above_running(game, pos);
+        let hold =
+            items.iter().any(|b| pressing(&b.item).is_some()) && press_above_running(game, pos);
         // A crushable stack waits in the middle of a piece that runs between two working wheels until they take it.
         let crush_hold = me.slope == 0
-            && items.iter().any(|b| recipe_for(game, "create:crushing", &b.item).is_some())
+            && items
+                .iter()
+                .any(|b| recipe_for(game, "create:crushing", &b.item).is_some())
             && crusher_gap_of_belt(game, pos).is_some();
         // While the wheels are busy a crushable stack waits at the end of the piece before the one in the gap, on
         // the belt, and not inside the wheels.
-        let pre_crush = if me.slope == 0 && items.iter().any(|b| recipe_for(game, "create:crushing", &b.item).is_some()) {
+        let pre_crush = if me.slope == 0
+            && items
+                .iter()
+                .any(|b| recipe_for(game, "create:crushing", &b.item).is_some())
+        {
             let a = me.along();
             let d = if sign > 0.0 { 1 } else { -1 };
             let ahead_pos = [pos[0] + a[0] * d, pos[1] + a[1] * d, pos[2] + a[2] * d];
@@ -3958,7 +5105,9 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
                     np = limit.min(b.p);
                 }
             }
-            if (hold && pressing(&b.item).is_some()) || (crush_hold && recipe_for(game, "create:crushing", &b.item).is_some()) {
+            if (hold && pressing(&b.item).is_some())
+                || (crush_hold && recipe_for(game, "create:crushing", &b.item).is_some())
+            {
                 if sign > 0.0 && b.p <= 0.5 {
                     np = np.min(0.5);
                 } else if sign < 0.0 && b.p >= 0.5 {
@@ -3982,7 +5131,8 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             if brass && np != b.p {
                 let mid = |p: f32| (if me.front[line] > 0 { p } else { 1.0 - p }) < 0.5;
                 if mid(b.p) != mid(np) {
-                    match tunnel_route(game, tunnel_at, pos, &b, (np > b.p) == (me.front[line] > 0)) {
+                    match tunnel_route(game, tunnel_at, pos, &b, (np > b.p) == (me.front[line] > 0))
+                    {
                         Route::Gone => {
                             changed = true;
                             continue;
@@ -4052,7 +5202,22 @@ fn belt_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
 }
 
 const DYES: [&str; 16] = [
-    "black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray", "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow",
+    "black",
+    "blue",
+    "brown",
+    "cyan",
+    "gray",
+    "green",
+    "light_blue",
+    "light_gray",
+    "lime",
+    "magenta",
+    "orange",
+    "pink",
+    "purple",
+    "red",
+    "white",
+    "yellow",
 ];
 
 // The colour of a dye item, as a belt takes it.
@@ -4063,7 +5228,9 @@ fn dye_color(item: &str) -> Option<&'static str> {
 
 // Every piece of the belt through `at`.
 fn belt_chain(game: &mut Game<'_>, at: [i32; 3]) -> Vec<[i32; 3]> {
-    let Some(me) = node_at(game, at) else { return Vec::new() };
+    let Some(me) = node_at(game, at) else {
+        return Vec::new();
+    };
     if me.kind != Kind::Belt {
         return Vec::new();
     }
@@ -4072,9 +5239,15 @@ fn belt_chain(game: &mut Game<'_>, at: [i32; 3]) -> Vec<[i32; 3]> {
     for sgn in [-1, 1] {
         let mut p = at;
         for _ in 0..40 {
-            p = [p[0] + along[0] * sgn, p[1] + along[1] * sgn, p[2] + along[2] * sgn];
+            p = [
+                p[0] + along[0] * sgn,
+                p[1] + along[1] * sgn,
+                p[2] + along[2] * sgn,
+            ];
             match node_at(game, p) {
-                Some(n) if n.kind == Kind::Belt && n.front == me.front && n.slope == me.slope => pieces.push(p),
+                Some(n) if n.kind == Kind::Belt && n.front == me.front && n.slope == me.slope => {
+                    pieces.push(p)
+                }
                 _ => break,
             }
         }
@@ -4084,13 +5257,16 @@ fn belt_chain(game: &mut Game<'_>, at: [i32; 3]) -> Vec<[i32; 3]> {
 
 // A dye on a belt colours the whole belt.
 fn belt_dye(game: &mut Game<'_>, pos: [i32; 3], color: &'static str) -> bool {
-    let same = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "bc") == color).unwrap_or(true);
+    let same = game
+        .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "bc") == color)
+        .unwrap_or(true);
     if same {
         return false;
     }
     for p in belt_chain(game, pos) {
         let _ = game.native_with_mod_block_entity(p, move |e| {
-            e.nbt.insert(JavaString::from("bc"), Tag::String(JavaString::from(color)));
+            e.nbt
+                .insert(JavaString::from("bc"), Tag::String(JavaString::from(color)));
         });
         game.native_block_entity_sync(p);
     }
@@ -4101,7 +5277,10 @@ fn belt_dye(game: &mut Game<'_>, pos: [i32; 3], color: &'static str) -> bool {
 // A casing on a belt piece covers it; a wrench takes the cover off again.
 // The cover of a belt piece lives in its block state, so it shows as soon as the block does.
 fn belt_cover_of(game: &mut Game<'_>, pos: [i32; 3]) -> String {
-    let c = game.native_block_property(pos, "cover").map(|v| v.to_string()).unwrap_or_default();
+    let c = game
+        .native_block_property(pos, "cover")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if c == "none" {
         String::new()
     } else {
@@ -4121,8 +5300,17 @@ fn belt_cover_click(game: &mut Game<'_>, pos: [i32; 3], held: &str) -> bool {
     }
     game.native_set_block_property(pos, "cover", kind);
     if !had.is_empty() {
-        let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
-        game.spawn_item(stack_of(&format!("create:{}_casing", had), 1), at, [0.0, 0.1, 0.0], 10);
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 1.0,
+            f64::from(pos[2]) + 0.5,
+        ];
+        game.spawn_item(
+            stack_of(&format!("create:{}_casing", had), 1),
+            at,
+            [0.0, 0.1, 0.0],
+            10,
+        );
     }
     sfx(game, "minecraft:block.stone.place", pos, 0.8, 1.0);
     true
@@ -4134,22 +5322,42 @@ fn belt_uncover(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
         return false;
     }
     game.native_set_block_property(pos, "cover", "none");
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
-    game.spawn_item(stack_of(&format!("create:{}_casing", had), 1), at, [0.0, 0.1, 0.0], 10);
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 1.0,
+        f64::from(pos[2]) + 0.5,
+    ];
+    game.spawn_item(
+        stack_of(&format!("create:{}_casing", had), 1),
+        at,
+        [0.0, 0.1, 0.0],
+        10,
+    );
     sfx(game, "minecraft:block.stone.break", pos, 0.8, 1.2);
     true
 }
 
 // A broken or taken-apart piece drops what it carried.
 fn belt_spill(game: &mut Game<'_>, p: [i32; 3]) {
-    let Some(items) = belt_items_at(game, p) else { return };
-    let at = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.9, f64::from(p[2]) + 0.5];
+    let Some(items) = belt_items_at(game, p) else {
+        return;
+    };
+    let at = [
+        f64::from(p[0]) + 0.5,
+        f64::from(p[1]) + 0.9,
+        f64::from(p[2]) + 0.5,
+    ];
     for b in items {
-        game.spawn_item(stack_of(&b.item, b.count), at, [0.0, 0.1, 0.0], 10);
+        game.spawn_item(belt_stack(&b, b.count), at, [0.0, 0.1, 0.0], 10);
     }
     let cover = belt_cover_of(game, p);
     if !cover.is_empty() {
-        game.spawn_item(stack_of(&format!("create:{}_casing", cover), 1), at, [0.0, 0.1, 0.0], 10);
+        game.spawn_item(
+            stack_of(&format!("create:{}_casing", cover), 1),
+            at,
+            [0.0, 0.1, 0.0],
+            10,
+        );
     }
     let _ = game.native_with_mod_block_entity(p, |e| {
         e.nbt.remove(&JavaString::from("bi"));
@@ -4174,9 +5382,15 @@ fn belt_dismantle(game: &mut Game<'_>, at: [i32; 3], skip: Option<[i32; 3]>) {
     for sgn in [-1, 1] {
         let mut p = at;
         for _ in 0..40 {
-            p = [p[0] + along[0] * sgn, p[1] + along[1] * sgn, p[2] + along[2] * sgn];
+            p = [
+                p[0] + along[0] * sgn,
+                p[1] + along[1] * sgn,
+                p[2] + along[2] * sgn,
+            ];
             match node_at(game, p) {
-                Some(n) if n.kind == Kind::Belt && n.front == me.front && n.slope == me.slope => pieces.push(p),
+                Some(n) if n.kind == Kind::Belt && n.front == me.front && n.slope == me.slope => {
+                    pieces.push(p)
+                }
                 _ => break,
             }
         }
@@ -4189,7 +5403,10 @@ fn belt_dismantle(game: &mut Game<'_>, at: [i32; 3], skip: Option<[i32; 3]>) {
             continue;
         }
         belt_spill(game, p);
-        let part = game.native_block_property(p, "part").map(|v| v.to_string()).unwrap_or_default();
+        let part = game
+            .native_block_property(p, "part")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         if part != "middle" {
             if let Some(base) = shaft {
                 game.native_set_block(&dim, p, base, 3);
@@ -4199,8 +5416,17 @@ fn belt_dismantle(game: &mut Game<'_>, at: [i32; 3], skip: Option<[i32; 3]>) {
             game.native_set_block(&dim, p, BlockStateId(0), 3);
         }
     }
-    let drop = [f64::from(at[0]) + 0.5, f64::from(at[1]) + 1.0, f64::from(at[2]) + 0.5];
-    game.spawn_item(stack_of("create:belt_connector", 1), drop, [0.0, 0.1, 0.0], 10);
+    let drop = [
+        f64::from(at[0]) + 0.5,
+        f64::from(at[1]) + 1.0,
+        f64::from(at[2]) + 0.5,
+    ];
+    game.spawn_item(
+        stack_of("create:belt_connector", 1),
+        drop,
+        [0.0, 0.1, 0.0],
+        10,
+    );
 }
 
 // A belt piece checks its neighbours now and then: a start needs a piece ahead, an end one behind, a middle
@@ -4209,7 +5435,10 @@ fn belt_validate(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return;
     }
-    let part = game.native_block_property(pos, "part").map(|v| v.to_string()).unwrap_or_default();
+    let part = game
+        .native_block_property(pos, "part")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let line = axis_of(me.front);
     let need_ahead = part != "end";
     let need_behind = part != "start";
@@ -4219,7 +5448,11 @@ fn belt_validate(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
             continue;
         }
         let along = me.along();
-        let p = [pos[0] + along[0] * sgn, pos[1] + along[1] * sgn, pos[2] + along[2] * sgn];
+        let p = [
+            pos[0] + along[0] * sgn,
+            pos[1] + along[1] * sgn,
+            pos[2] + along[2] * sgn,
+        ];
         let ok = matches!(node_at(game, p), Some(n) if n.kind == Kind::Belt && n.front == me.front && n.slope == me.slope);
         if !ok {
             broken = true;
@@ -4239,15 +5472,23 @@ fn belt_validate(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
 fn connector_axis(game: &Game<'_>, p: [i32; 3]) -> Option<(usize, bool)> {
     let name = game.native_block(p);
     if name == "create:shaft" {
-        let a = game.native_block_property(p, "axis").and_then(|v| parse_axis(&v))?;
+        let a = game
+            .native_block_property(p, "axis")
+            .and_then(|v| parse_axis(&v))?;
         if a == 1 {
             return None;
         }
         return Some((a, false));
     }
     if name == "create:belt" {
-        let part = game.native_block_property(p, "part").map(|v| v.to_string()).unwrap_or_default();
-        let slope = game.native_block_property(p, "slope").map(|v| v.to_string()).unwrap_or_default();
+        let part = game
+            .native_block_property(p, "part")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let slope = game
+            .native_block_property(p, "slope")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         if part == "middle" || slope != "horizontal" {
             return None;
         }
@@ -4265,7 +5506,11 @@ fn belt_piece(game: &mut Game<'_>, base: BlockStateId, p: [i32; 3], facing: &str
 // The outline and the collision of a belt come from the hidden property "shp" (the data file lists the boxes of each
 // value, taken from Create's BeltShapes): it follows facing, part and slope, and is kept right by belt_shape_fix.
 fn belt_shp(facing: &str, part: &str, slope: &str) -> String {
-    let axis = if facing == "east" || facing == "west" { "x" } else { "z" };
+    let axis = if facing == "east" || facing == "west" {
+        "x"
+    } else {
+        "z"
+    };
     let kind = match slope {
         "vertical" => 'v',
         "horizontal" => 'f',
@@ -4277,23 +5522,44 @@ fn belt_shp(facing: &str, part: &str, slope: &str) -> String {
     if full && matches!(kind, 'v' | 'f' | 's') {
         return format!("{}_full_{}", kind, axis);
     }
-    let which = if full { "full" } else if part == "start" { "start" } else { "end" };
+    let which = if full {
+        "full"
+    } else if part == "start" {
+        "start"
+    } else {
+        "end"
+    };
     format!("{}_{}_{}", kind, which, facing)
 }
 
 fn belt_shape_fix(game: &mut Game<'_>, pos: [i32; 3]) {
-    let get = |g: &Game<'_>, k: &str| g.native_block_property(pos, k).map(|v| v.to_string()).unwrap_or_default();
+    let get = |g: &Game<'_>, k: &str| {
+        g.native_block_property(pos, k)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
     let have = get(game, "shp");
     if have.is_empty() {
         return;
     }
-    let want = belt_shp(&get(game, "facing"), &get(game, "part"), &get(game, "slope"));
+    let want = belt_shp(
+        &get(game, "facing"),
+        &get(game, "part"),
+        &get(game, "slope"),
+    );
     if have != want {
         game.native_set_block_property(pos, "shp", &want);
     }
 }
 
-fn belt_piece_s(game: &mut Game<'_>, base: BlockStateId, p: [i32; 3], facing: &str, part: &str, slope: &str) {
+fn belt_piece_s(
+    game: &mut Game<'_>,
+    base: BlockStateId,
+    p: [i32; 3],
+    facing: &str,
+    part: &str,
+    slope: &str,
+) {
     let dim = game.dim.id().to_string();
     game.native_set_block(&dim, p, base, 3);
     game.native_set_block_property(p, "facing", facing);
@@ -4309,7 +5575,9 @@ fn belt_piece_s(game: &mut Game<'_>, base: BlockStateId, p: [i32; 3], facing: &s
 fn belt_slanted(game: &mut Game<'_>, a: [i32; 3], b: [i32; 3], axis: usize, delta: [i32; 3]) {
     let h = if axis == 0 { 2 } else { 0 };
     let steps = delta[1].abs();
-    let Some(base) = game.pack.assets.registry.default_state("create:belt") else { return };
+    let Some(base) = game.pack.assets.registry.default_state("create:belt") else {
+        return;
+    };
     let vertical = delta[h] == 0;
     let mut front = [0; 3];
     let origin;
@@ -4317,7 +5585,10 @@ fn belt_slanted(game: &mut Game<'_>, a: [i32; 3], b: [i32; 3], axis: usize, delt
     let slope;
     if vertical {
         origin = if a[1] < b[1] { a } else { b };
-        let side = click_face(game, b).map(|f| f[h]).filter(|v| *v != 0).unwrap_or(1);
+        let side = click_face(game, b)
+            .map(|f| f[h])
+            .filter(|v| *v != 0)
+            .unwrap_or(1);
         front[h] = side;
         step = [0, 1, 0];
         slope = "vertical";
@@ -4328,7 +5599,11 @@ fn belt_slanted(game: &mut Game<'_>, a: [i32; 3], b: [i32; 3], axis: usize, delt
         slope = if delta[1] > 0 { "upward" } else { "downward" };
     }
     for i in 1..steps {
-        let p = [origin[0] + step[0] * i, origin[1] + step[1] * i, origin[2] + step[2] * i];
+        let p = [
+            origin[0] + step[0] * i,
+            origin[1] + step[1] * i,
+            origin[2] + step[2] * i,
+        ];
         if !is_air(&game.native_block(p)) {
             say(game, "Belt connector: something is in the way");
             return;
@@ -4336,7 +5611,11 @@ fn belt_slanted(game: &mut Game<'_>, a: [i32; 3], b: [i32; 3], axis: usize, delt
     }
     let facing = dir_name(front);
     for i in 0..=steps {
-        let p = [origin[0] + step[0] * i, origin[1] + step[1] * i, origin[2] + step[2] * i];
+        let p = [
+            origin[0] + step[0] * i,
+            origin[1] + step[1] * i,
+            origin[2] + step[2] * i,
+        ];
         let part = if i == 0 {
             "start"
         } else if i == steps {
@@ -4349,7 +5628,14 @@ fn belt_slanted(game: &mut Game<'_>, a: [i32; 3], b: [i32; 3], axis: usize, delt
     if !game.creative {
         game.consume_held();
     }
-    say(game, if vertical { "Belt connector: vertical belt made" } else { "Belt connector: sloped belt made" });
+    say(
+        game,
+        if vertical {
+            "Belt connector: vertical belt made"
+        } else {
+            "Belt connector: sloped belt made"
+        },
+    );
 }
 
 // A click with the connector on the start or end piece of a flat belt makes the belt one piece longer: the
@@ -4358,13 +5644,27 @@ fn belt_extend(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     if game.native_block(pos) != "create:belt" {
         return false;
     }
-    let part = game.native_block_property(pos, "part").map(|v| v.to_string()).unwrap_or_default();
-    let slope = game.native_block_property(pos, "slope").map(|v| v.to_string()).unwrap_or_default();
+    let part = game
+        .native_block_property(pos, "part")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let slope = game
+        .native_block_property(pos, "slope")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if (part != "start" && part != "end") || slope != "horizontal" {
-        say(game, "Belt connector: click the end of a flat belt to make it longer");
+        say(
+            game,
+            "Belt connector: click the end of a flat belt to make it longer",
+        );
         return true;
     }
-    let Some(front) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return true };
+    let Some(front) = game
+        .native_block_property(pos, "facing")
+        .and_then(|v| parse_dir(&v))
+    else {
+        return true;
+    };
     let ext = if part == "end" { front } else { neg(front) };
     let np = [pos[0] + ext[0], pos[1], pos[2] + ext[2]];
     if !is_air(&game.native_block(np)) {
@@ -4387,7 +5687,9 @@ fn belt_extend(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
         say(game, "Belt connector: the belt cannot be longer");
         return true;
     }
-    let Some(base) = game.pack.assets.registry.default_state("create:belt") else { return true };
+    let Some(base) = game.pack.assets.registry.default_state("create:belt") else {
+        return true;
+    };
     let facing = dir_name(front);
     game.native_set_block_property(pos, "part", "middle");
     belt_piece(game, base, np, facing, &part);
@@ -4400,7 +5702,10 @@ fn belt_extend(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
 
 // A shaft pushed into the middle of a belt turns that piece into a pulley, so power can come in anywhere.
 fn belt_add_pulley(game: &mut Game<'_>, pos: [i32; 3]) {
-    let part = game.native_block_property(pos, "part").map(|v| v.to_string()).unwrap_or_default();
+    let part = game
+        .native_block_property(pos, "part")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     if part != "middle" {
         say(game, "A shaft goes into the middle of a belt");
         return;
@@ -4417,7 +5722,10 @@ fn belt_connector(game: &mut Game<'_>, pos: [i32; 3]) {
         return;
     }
     let Some((axis, end_here)) = connector_axis(game, pos) else {
-        say(game, "Belt connector: click a horizontal shaft or the end of a belt");
+        say(
+            game,
+            "Belt connector: click a horizontal shaft or the end of a belt",
+        );
         return;
     };
     let first = match PENDING.lock() {
@@ -4446,22 +5754,42 @@ fn belt_connector(game: &mut Game<'_>, pos: [i32; 3]) {
     let h = if axis == 0 { 2 } else { 0 };
     let delta = [pos[0] - a[0], pos[1] - a[1], pos[2] - a[2]];
     let len = delta[h].abs();
-    if axis_a == axis && !end_a && !end_here && delta[axis] == 0 && delta[1] != 0 && delta[1].abs() <= 19 && (len == 0 || len == delta[1].abs()) {
+    if axis_a == axis
+        && !end_a
+        && !end_here
+        && delta[axis] == 0
+        && delta[1] != 0
+        && delta[1].abs() <= 19
+        && (len == 0 || len == delta[1].abs())
+    {
         belt_slanted(game, a, pos, axis, delta);
         return;
     }
     if axis_a != axis || delta[1] != 0 || delta[axis] != 0 || len < 1 || len > 19 {
-        say(game, "Belt connector: the shafts must share an axis and line up across it, up to 20 apart");
+        say(
+            game,
+            "Belt connector: the shafts must share an axis and line up across it, up to 20 apart",
+        );
         return;
     }
     let mut d = [0; 3];
     d[h] = delta[h].signum();
-    let Some(base) = game.pack.assets.registry.default_state("create:belt") else { return };
+    let Some(base) = game.pack.assets.registry.default_state("create:belt") else {
+        return;
+    };
     if end_a || end_here {
         // extending a belt: from its end piece to a new shaft further along the same line
         let (piece, shaft, dir) = if end_a { (a, pos, d) } else { (pos, a, neg(d)) };
-        let Some(front) = game.native_block_property(piece, "facing").and_then(|v| parse_dir(&v)) else { return };
-        let part = game.native_block_property(piece, "part").map(|v| v.to_string()).unwrap_or_default();
+        let Some(front) = game
+            .native_block_property(piece, "facing")
+            .and_then(|v| parse_dir(&v))
+        else {
+            return;
+        };
+        let part = game
+            .native_block_property(piece, "part")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         let ahead = if part == "end" { front } else { neg(front) };
         // `dir` points from the piece to the shaft
         let to_shaft = if end_a { d } else { neg(d) };
@@ -4471,7 +5799,11 @@ fn belt_connector(game: &mut Game<'_>, pos: [i32; 3]) {
             return;
         }
         for i in 1..len {
-            let p = [piece[0] + to_shaft[0] * i, piece[1], piece[2] + to_shaft[2] * i];
+            let p = [
+                piece[0] + to_shaft[0] * i,
+                piece[1],
+                piece[2] + to_shaft[2] * i,
+            ];
             if !is_air(&game.native_block(p)) {
                 say(game, "Belt connector: something is in the way");
                 return;
@@ -4480,10 +5812,20 @@ fn belt_connector(game: &mut Game<'_>, pos: [i32; 3]) {
         let facing = dir_name(front);
         game.native_set_block_property(piece, "part", "middle");
         for i in 1..len {
-            let p = [piece[0] + to_shaft[0] * i, piece[1], piece[2] + to_shaft[2] * i];
+            let p = [
+                piece[0] + to_shaft[0] * i,
+                piece[1],
+                piece[2] + to_shaft[2] * i,
+            ];
             belt_piece(game, base, p, facing, "middle");
         }
-        belt_piece(game, base, shaft, facing, if part == "end" { "end" } else { "start" });
+        belt_piece(
+            game,
+            base,
+            shaft,
+            facing,
+            if part == "end" { "end" } else { "start" },
+        );
         if !game.creative {
             game.consume_held();
         }
@@ -4521,7 +5863,9 @@ fn belt_connector(game: &mut Game<'_>, pos: [i32; 3]) {
 // shows on it meanwhile. The block drops what its loot table gives, as without a tool.
 
 fn drill_id(pos: [i32; 3]) -> i32 {
-    let h = pos[0].wrapping_mul(73856093) ^ pos[1].wrapping_mul(19349663) ^ pos[2].wrapping_mul(83492791);
+    let h = pos[0].wrapping_mul(73856093)
+        ^ pos[1].wrapping_mul(19349663)
+        ^ pos[2].wrapping_mul(83492791);
     0x4000_0000 | (h & 0x3fff_ffff)
 }
 
@@ -4543,7 +5887,11 @@ fn drill_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
         drill_idle(game, pos, nbt);
         return;
     }
-    let target = [pos[0] + me.front[0], pos[1] + me.front[1], pos[2] + me.front[2]];
+    let target = [
+        pos[0] + me.front[0],
+        pos[1] + me.front[1],
+        pos[2] + me.front[2],
+    ];
     let state = game.world.block(target[0], target[1], target[2]);
     let facts = game.res.facts().get(state).clone();
     let name = facts.name.to_string();
@@ -4556,7 +5904,11 @@ fn drill_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
         drill_idle(game, pos, nbt);
         return;
     }
-    let was = [get_int(nbt, "bx", i32::MIN), get_int(nbt, "by", i32::MIN), get_int(nbt, "bz", i32::MIN)];
+    let was = [
+        get_int(nbt, "bx", i32::MIN),
+        get_int(nbt, "by", i32::MIN),
+        get_int(nbt, "bz", i32::MIN),
+    ];
     if was != target {
         say(game, &("Drill: working on ".to_string() + &name));
         put_int(nbt, "bx", target[0]);
@@ -4637,7 +5989,14 @@ const ROPE: &str = "create:hose_rope_part";
 const MAGNET: &str = "create:hose_magnet_part";
 
 // down, up, north, south, west, east: the opposite of index i is i ^ 1.
-const DIRS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+const DIRS: [[i32; 3]; 6] = [
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+    [-1, 0, 0],
+    [1, 0, 0],
+];
 
 fn add3(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -4708,26 +6067,47 @@ fn fluid_title(fluid: &str) -> &'static str {
 }
 
 fn is_fluid_block(name: &str) -> bool {
-    matches!(name, PIPE | TANK | SPOUT | DRAIN | GLASS)
+    matches!(
+        name,
+        PIPE | ENC_PIPE | TANK | SPOUT | DRAIN | GLASS | CREATIVE_TANK | PFI_BLOCK
+    )
 }
 
 // Whether the block at `p` has a fluid port on its face towards `d` (d points from p to the asker).
 fn fluid_port(game: &Game<'_>, p: [i32; 3], d: [i32; 3]) -> bool {
     let name = game.native_block(p).to_string();
     match name.as_str() {
-        PIPE | TANK => true,
+        PIPE | ENC_PIPE | TANK | CREATIVE_TANK => true,
+        SMART_PIPE => smart_axis(game, p) == Some(axis_of(d)),
         // the basin has a fluid port on every side and holds fluid (see pool_of)
         BASIN_BLOCK => true,
         // cauldrons have a fluid port on every side (NeoForge gives them the fluid handler)
-        "minecraft:cauldron" | "minecraft:water_cauldron" | "minecraft:lava_cauldron" | "minecraft:powder_snow_cauldron" => true,
+        "minecraft:cauldron"
+        | "minecraft:water_cauldron"
+        | "minecraft:lava_cauldron"
+        | "minecraft:powder_snow_cauldron" => true,
         SPOUT => d != [0, -1, 0],
         DRAIN => d != [0, 1, 0],
-        GLASS => game.native_block_property(p, "axis").and_then(|v| parse_axis(&v.to_string())) == Some(axis_of(d)),
-        HOSE => match game.native_block_property(p, "facing").and_then(|v| parse_dir(&v.to_string())) {
+        PFI_BLOCK => game
+            .native_block_property(p, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+            .map_or(false, |f| d != f),
+        GLASS => {
+            game.native_block_property(p, "axis")
+                .and_then(|v| parse_axis(&v.to_string()))
+                == Some(axis_of(d))
+        }
+        HOSE => match game
+            .native_block_property(p, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+        {
             Some(f) => d == neg(cw(f)),
             None => false,
         },
-        PUMP | VALVE => match game.native_block_property(p, "facing").and_then(|v| parse_dir(&v.to_string())) {
+        PUMP | VALVE => match game
+            .native_block_property(p, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+        {
             Some(f) => axis_of(f) == axis_of(d),
             None => false,
         },
@@ -4736,7 +6116,9 @@ fn fluid_port(game: &Game<'_>, p: [i32; 3], d: [i32; 3]) -> bool {
 }
 
 fn pipe_open(game: &Game<'_>, p: [i32; 3], d: [i32; 3]) -> bool {
-    game.native_block_property(p, dir_name(d)).map(|v| v == "true").unwrap_or(false)
+    game.native_block_property(p, dir_name(d))
+        .map(|v| v == "true")
+        .unwrap_or(false)
 }
 
 // What Create puts on the side of a pipe that opens towards `d` (getRenderedRimAttachment of the transport
@@ -4747,24 +6129,45 @@ fn pipe_attachment(game: &Game<'_>, pos: [i32; 3], d: [i32; 3]) -> u8 {
     let q = add3(pos, d);
     let nb = game.native_block(q).to_string();
     let back = neg(d);
-    let pump_front = if nb == PUMP { game.native_block_property(q, "facing").and_then(|v| parse_dir(&v.to_string())) } else { None };
+    let pump_front = if nb == PUMP {
+        game.native_block_property(q, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+    } else {
+        None
+    };
     if pump_front == Some(back) {
         return 2;
     }
-    let cauldron = matches!(nb.as_str(), "minecraft:cauldron" | "minecraft:water_cauldron" | "minecraft:lava_cauldron" | "minecraft:powder_snow_cauldron");
-    if (cauldron || matches!(nb.as_str(), TANK | SPOUT | DRAIN | BASIN_BLOCK)) && fluid_port(game, q, back) {
+    let cauldron = matches!(
+        nb.as_str(),
+        "minecraft:cauldron"
+            | "minecraft:water_cauldron"
+            | "minecraft:lava_cauldron"
+            | "minecraft:powder_snow_cauldron"
+    );
+    if (cauldron
+        || matches!(
+            nb.as_str(),
+            TANK | CREATIVE_TANK | PFI_BLOCK | SPOUT | DRAIN | BASIN_BLOCK
+        ))
+        && fluid_port(game, q, back)
+    {
         return 4;
     }
-    if nb == PIPE && pipe_open(game, q, back) {
+    if (nb == PIPE || nb == ENC_PIPE) && pipe_open(game, q, back) {
         let mut axes = [false; 3];
         for e in DIRS.iter() {
             if pipe_open(game, pos, *e) {
                 axes[axis_of(*e)] = true;
             }
         }
-        return if axes.iter().filter(|a| **a).count() <= 1 { 1 } else { 2 };
+        return if axes.iter().filter(|a| **a).count() <= 1 {
+            1
+        } else {
+            2
+        };
     }
-    if (nb == PUMP || nb == VALVE) && fluid_port(game, q, back) {
+    if (nb == PUMP || nb == VALVE || nb == SMART_PIPE) && fluid_port(game, q, back) {
         return 2;
     }
     3
@@ -4793,7 +6196,10 @@ fn pipe_sync(game: &mut Game<'_>, pos: [i32; 3]) {
     for (i, d) in DIRS.iter().enumerate() {
         let name = dir_name(*d);
         let want = if open[i] { "true" } else { "false" };
-        let same = game.native_block_property(pos, name).map(|v| v == want).unwrap_or(true);
+        let same = game
+            .native_block_property(pos, name)
+            .map(|v| v == want)
+            .unwrap_or(true);
         if !same {
             game.native_set_block_property(pos, name, want);
         }
@@ -4875,7 +6281,9 @@ fn tank_extend(game: &mut Game<'_>, pos: [i32; 3]) {
     if !game.creative && have < missing.len() as i32 {
         return;
     }
-    let Some(st) = game.pack.assets.registry.default_state(TANK) else { return };
+    let Some(st) = game.pack.assets.registry.default_state(TANK) else {
+        return;
+    };
     let dim = game.dim.id().to_string();
     for cell in missing {
         if game.native_set_block(&dim, cell, st, 3) && !game.creative {
@@ -4900,13 +6308,36 @@ fn tank_sync(game: &mut Game<'_>, pos: [i32; 3]) {
     let rect = cells.len() as i32 == w * d && w <= 3 && d <= 3;
     let mut shape = "window".to_string();
     if rect && w > 1 && d > 1 {
-        let xs = if pos[0] == minx { "w" } else if pos[0] == maxx { "e" } else { "" };
-        let zs = if pos[2] == minz { "n" } else if pos[2] == maxz { "s" } else { "" };
-        shape = if xs.is_empty() || zs.is_empty() { "plain".to_string() } else { "window_".to_string() + zs + xs };
+        let xs = if pos[0] == minx {
+            "w"
+        } else if pos[0] == maxx {
+            "e"
+        } else {
+            ""
+        };
+        let zs = if pos[2] == minz {
+            "n"
+        } else if pos[2] == maxz {
+            "s"
+        } else {
+            ""
+        };
+        shape = if xs.is_empty() || zs.is_empty() {
+            "plain".to_string()
+        } else {
+            "window_".to_string() + zs + xs
+        };
     }
-    let wants = [("bottom", if below { "false" } else { "true" }), ("top", if above { "false" } else { "true" }), ("shape", shape.as_str())];
+    let wants = [
+        ("bottom", if below { "false" } else { "true" }),
+        ("top", if above { "false" } else { "true" }),
+        ("shape", shape.as_str()),
+    ];
     for (prop, v) in wants {
-        let same = game.native_block_property(pos, prop).map(|x| x == v).unwrap_or(true);
+        let same = game
+            .native_block_property(pos, prop)
+            .map(|x| x == v)
+            .unwrap_or(true);
         if !same {
             game.native_set_block_property(pos, prop, v);
         }
@@ -4925,7 +6356,12 @@ struct Ends {
 // Walks the pipes from `from` in direction `dir` and collects the ends: tanks and spouts, and world
 // cells where an open pipe end (or an open pump end) touches the world.
 fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
-    let mut ends = Ends { tanks: Vec::new(), worlds: Vec::new(), hoses: Vec::new(), flows: Vec::new() };
+    let mut ends = Ends {
+        tanks: Vec::new(),
+        worlds: Vec::new(),
+        hoses: Vec::new(),
+        flows: Vec::new(),
+    };
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
     seen.insert(from);
     let mut stack: Vec<([i32; 3], [i32; 3])> = vec![(from, dir)];
@@ -4939,7 +6375,7 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
         }
         let name = game.native_block(q).to_string();
         match name.as_str() {
-            PIPE => {
+            PIPE | ENC_PIPE => {
                 if !pipe_open(game, q, neg(d)) {
                     continue;
                 }
@@ -4949,7 +6385,12 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                     }
                 }
             }
-            TANK => ends.tanks.push(q),
+            TANK | CREATIVE_TANK | PFI_BLOCK => ends.tanks.push(q),
+            SMART_PIPE => {
+                if smart_axis(game, q) == Some(axis_of(d)) {
+                    stack.push((q, d));
+                }
+            }
             BASIN_BLOCK => {}
             DRAIN => {
                 if d != [0, -1, 0] {
@@ -4957,17 +6398,23 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                 }
             }
             GLASS => {
-                let a = game.native_block_property(q, "axis").and_then(|v| parse_axis(&v.to_string()));
+                let a = game
+                    .native_block_property(q, "axis")
+                    .and_then(|v| parse_axis(&v.to_string()));
                 if a == Some(axis_of(d)) {
                     ends.flows.push((q, d));
                     stack.push((q, d));
                 }
             }
             HOSE => {
-                let f = game.native_block_property(q, "facing").and_then(|v| parse_dir(&v.to_string()));
+                let f = game
+                    .native_block_property(q, "facing")
+                    .and_then(|v| parse_dir(&v.to_string()));
                 if let Some(f) = f {
                     if d == cw(f) {
-                        let l = game.native_with_mod_block_entity(q, |e| get_f32(&e.nbt, "hl")).unwrap_or(0.0);
+                        let l = game
+                            .native_with_mod_block_entity(q, |e| get_f32(&e.nbt, "hl"))
+                            .unwrap_or(0.0);
                         ends.hoses.push([q[0], q[1] - 1 - (l.floor() as i32), q[2]]);
                     }
                 }
@@ -4978,7 +6425,9 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                 }
             }
             PUMP => {
-                let f = game.native_block_property(q, "facing").and_then(|v| parse_dir(&v.to_string()));
+                let f = game
+                    .native_block_property(q, "facing")
+                    .and_then(|v| parse_dir(&v.to_string()));
                 if let Some(f) = f {
                     if axis_of(f) == axis_of(d) {
                         stack.push((q, d));
@@ -4986,8 +6435,13 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                 }
             }
             VALVE => {
-                let f = game.native_block_property(q, "facing").and_then(|v| parse_dir(&v.to_string()));
-                let on = game.native_block_property(q, "enabled").map(|v| v == "true").unwrap_or(false);
+                let f = game
+                    .native_block_property(q, "facing")
+                    .and_then(|v| parse_dir(&v.to_string()));
+                let on = game
+                    .native_block_property(q, "enabled")
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
                 if let Some(f) = f {
                     if on && axis_of(f) == axis_of(d) {
                         stack.push((q, d));
@@ -5013,6 +6467,10 @@ fn pool_of(game: &mut Game<'_>, at: [i32; 3]) -> Pool {
     let is_tank = game.native_block(at) == TANK;
     let each = if is_tank {
         TANK_CAP
+    } else if game.native_block(at) == PFI_BLOCK {
+        PFI_CAP
+    } else if game.native_block(at) == CREATIVE_TANK {
+        CREATIVE_CAP
     } else if game.native_block(at) == BASIN_BLOCK {
         BASIN_CAP
     } else {
@@ -5031,7 +6489,13 @@ fn pool_of(game: &mut Game<'_>, at: [i32; 3]) -> Pool {
                 if seen.contains(&q) {
                     continue;
                 }
-                if game.native_block(q) == TANK && (if d[1] == 0 { tank_layer(game, p).contains(&q) } else { tank_footprint(game, p) == tank_footprint(game, q) }) {
+                if game.native_block(q) == TANK
+                    && (if d[1] == 0 {
+                        tank_layer(game, p).contains(&q)
+                    } else {
+                        tank_footprint(game, p) == tank_footprint(game, q)
+                    })
+                {
                     seen.insert(q);
                     cells.push(q);
                 }
@@ -5042,7 +6506,9 @@ fn pool_of(game: &mut Game<'_>, at: [i32; 3]) -> Pool {
     let mut fluid = String::new();
     let mut amount = 0;
     for c in cells.iter() {
-        if let Some((f, a)) = game.native_with_mod_block_entity(*c, |e| (get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0))) {
+        if let Some((f, a)) = game.native_with_mod_block_entity(*c, |e| {
+            (get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0))
+        }) {
             if a > 0 {
                 amount += a;
                 if fluid.is_empty() {
@@ -5051,7 +6517,12 @@ fn pool_of(game: &mut Game<'_>, at: [i32; 3]) -> Pool {
             }
         }
     }
-    Pool { cells, fluid, amount, each }
+    Pool {
+        cells,
+        fluid,
+        amount,
+        each,
+    }
 }
 
 fn put_cell(game: &mut Game<'_>, c: [i32; 3], fl: &str, each: i32, ask: i32) -> i32 {
@@ -5215,7 +6686,12 @@ fn world_empty(game: &mut Game<'_>, p: [i32; 3]) {
     let here = game.native_block(p).to_string();
     let dim = game.dim.id().to_string();
     if here == "minecraft:water_cauldron" || here == "minecraft:lava_cauldron" {
-        if let Some(st) = game.pack.assets.registry.default_state("minecraft:cauldron") {
+        if let Some(st) = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:cauldron")
+        {
             game.native_set_block(&dim, p, st, 3);
             return;
         }
@@ -5225,8 +6701,14 @@ fn world_empty(game: &mut Game<'_>, p: [i32; 3]) {
 
 fn place_fluid(game: &mut Game<'_>, p: [i32; 3], fluid: &str) -> bool {
     if game.native_block(p) == "minecraft:cauldron" {
-        let cname = if fluid == "lava" { "minecraft:lava_cauldron" } else { "minecraft:water_cauldron" };
-        let Some(st) = game.pack.assets.registry.default_state(cname) else { return false };
+        let cname = if fluid == "lava" {
+            "minecraft:lava_cauldron"
+        } else {
+            "minecraft:water_cauldron"
+        };
+        let Some(st) = game.pack.assets.registry.default_state(cname) else {
+            return false;
+        };
         let dim = game.dim.id().to_string();
         let ok = game.native_set_block(&dim, p, st, 3);
         if ok && fluid != "lava" {
@@ -5239,7 +6721,9 @@ fn place_fluid(game: &mut Game<'_>, p: [i32; 3], fluid: &str) -> bool {
         "lava" => "minecraft:lava",
         _ => return false,
     };
-    let Some(st) = game.pack.assets.registry.default_state(name) else { return false };
+    let Some(st) = game.pack.assets.registry.default_state(name) else {
+        return false;
+    };
     let dim = game.dim.id().to_string();
     game.native_set_block(&dim, p, st, 3)
 }
@@ -5250,7 +6734,11 @@ fn place_fluid(game: &mut Game<'_>, p: [i32; 3], fluid: &str) -> bool {
 // back, hands it on to the ends at its front. The pump keeps a small buffer in its block entity.
 // A block sound (source 4 is the block volume slider). A bucket sound for the fluid: lava has its own.
 fn sfx(game: &mut Game<'_>, sound: &str, pos: [i32; 3], volume: f32, pitch: f32) {
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     let _ = game.native_play_local_sound(sound, at, volume, pitch, 0);
 }
 
@@ -5259,7 +6747,11 @@ fn block_sfx(game: &mut Game<'_>, sound: &str, pos: [i32; 3], volume: f32, pitch
     if sound.is_empty() {
         return;
     }
-    let name = if sound.contains(':') { sound.to_string() } else { String::from("minecraft:") + sound };
+    let name = if sound.contains(':') {
+        sound.to_string()
+    } else {
+        String::from("minecraft:") + sound
+    };
     sfx(game, &name, pos, volume, pitch);
 }
 
@@ -5343,7 +6835,9 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             if out_cells.contains(c) {
                 continue;
             }
-            let Some(wf) = world_source(game, *c) else { continue };
+            let Some(wf) = world_source(game, *c) else {
+                continue;
+            };
             if amt > 0 && fluid != wf {
                 continue;
             }
@@ -5361,7 +6855,9 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     if PUMP_CAP - amt >= BUCKET && (game.ticks as i64 / 2).rem_euclid(pace) == 0 {
         let dim = game.dim.id().to_string();
         for c in ins.hoses.iter() {
-            let Some((src, wf, infinite)) = hose_source(game, *c) else { continue };
+            let Some((src, wf, infinite)) = hose_source(game, *c) else {
+                continue;
+            };
             if amt > 0 && fluid != wf {
                 continue;
             }
@@ -5378,7 +6874,12 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     // hand on to tanks and spouts at the front
     // the fluid is shared out evenly between the tanks and spouts at the front, not poured into the first
     let mut give = rate.min(amt);
-    let targets: Vec<[i32; 3]> = outs.tanks.iter().filter(|c| !in_cells.contains(*c)).copied().collect();
+    let targets: Vec<[i32; 3]> = outs
+        .tanks
+        .iter()
+        .filter(|c| !in_cells.contains(*c))
+        .copied()
+        .collect();
     let mut targets_left = targets.len() as i32;
     for c in targets.iter() {
         if give <= 0 {
@@ -5490,10 +6991,20 @@ fn hose_blocks(game: &mut Game<'_>, pos: [i32; 3], l: f32, moving: bool) {
         let here = game.native_block(cell).to_string();
         // while the hose moves the block entity draws the last rope piece and the magnet smoothly
         let rope_to = if moving { count - 1 } else { count };
-        let want = if k <= rope_to { Some(ROPE) } else if k == count + 1 && !moving { Some(MAGNET) } else { None };
+        let want = if k <= rope_to {
+            Some(ROPE)
+        } else if k == count + 1 && !moving {
+            Some(MAGNET)
+        } else {
+            None
+        };
         match want {
             Some(w) => {
-                if is_air(&here) || here == "minecraft:water" || here == "minecraft:lava" || ((here == ROPE || here == MAGNET) && here != w) {
+                if is_air(&here)
+                    || here == "minecraft:water"
+                    || here == "minecraft:lava"
+                    || ((here == ROPE || here == MAGNET) && here != w)
+                {
                     let wet = here == "minecraft:water";
                     if let Some(st) = game.pack.assets.registry.default_state(w) {
                         if game.native_set_block(&dim, cell, st, 3) && wet {
@@ -5506,7 +7017,11 @@ fn hose_blocks(game: &mut Game<'_>, pos: [i32; 3], l: f32, moving: bool) {
                 if here == ROPE || here == MAGNET {
                     // the cell gets its water or lava back when the fluid lies beside it
                     let mut back = "";
-                    if game.native_block_property(cell, "waterlogged").map(|v| v == "true").unwrap_or(false) {
+                    if game
+                        .native_block_property(cell, "waterlogged")
+                        .map(|v| v == "true")
+                        .unwrap_or(false)
+                    {
                         back = "water";
                     }
                     for d in DIRS.iter() {
@@ -5560,11 +7075,17 @@ fn hose_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
 fn hose_source(game: &Game<'_>, end: [i32; 3]) -> Option<([i32; 3], &'static str, bool)> {
     // the tip may sit in a cell already drained: then look just below it
     let mut end = end;
-    if !matches!(game.native_block(end).to_string().as_str(), "minecraft:water" | "minecraft:lava") {
+    if !matches!(
+        game.native_block(end).to_string().as_str(),
+        "minecraft:water" | "minecraft:lava"
+    ) {
         let mut found = [end[0], end[1] - 1, end[2]];
         for d in [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
             let c = add3(end, d);
-            if matches!(game.native_block(c).to_string().as_str(), "minecraft:water" | "minecraft:lava") {
+            if matches!(
+                game.native_block(c).to_string().as_str(),
+                "minecraft:water" | "minecraft:lava"
+            ) {
                 found = c;
                 break;
             }
@@ -5585,7 +7106,11 @@ fn hose_source(game: &Game<'_>, end: [i32; 3]) -> Option<([i32; 3], &'static str
     while i < queue.len() && queue.len() < 400 {
         let p = queue[i];
         i += 1;
-        if game.native_block_property(p, "level").map(|v| v == "0").unwrap_or(false) {
+        if game
+            .native_block_property(p, "level")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+        {
             best = match best {
                 Some(b) if b[1] > p[1] => Some(b),
                 _ => Some(p),
@@ -5624,7 +7149,11 @@ fn hose_place(game: &mut Game<'_>, end: [i32; 3], fluid: &str) -> bool {
         let p = queue[i];
         i += 1;
         let here = game.native_block(p).to_string();
-        let flowing = here == wn && game.native_block_property(p, "level").map(|v| v != "0").unwrap_or(false);
+        let flowing = here == wn
+            && game
+                .native_block_property(p, "level")
+                .map(|v| v != "0")
+                .unwrap_or(false);
         if is_air(&here) || flowing {
             best = match best {
                 Some(b) if b[1] <= p[1] => Some(b),
@@ -5633,7 +7162,11 @@ fn hose_place(game: &mut Game<'_>, end: [i32; 3], fluid: &str) -> bool {
         }
         for d in DIRS.iter() {
             let q = add3(p, *d);
-            if seen.contains(&q) || q[1] > start[1] + 1 || (q[0] - start[0]).abs() > 12 || (q[2] - start[2]).abs() > 12 {
+            if seen.contains(&q)
+                || q[1] > start[1] + 1
+                || (q[0] - start[0]).abs() > 12
+                || (q[2] - start[2]).abs() > 12
+            {
                 continue;
             }
             let nb = game.native_block(q).to_string();
@@ -5664,7 +7197,10 @@ fn stamp_flow(game: &mut Game<'_>, flows: &[([i32; 3], [i32; 3])], fluid: &str) 
                 let oi = get_int(&e.nbt, "fd", -1);
                 put_int(&mut e.nbt, "ft", now);
                 if old != fl || oi != idx {
-                    e.nbt.insert(JavaString::from("ff"), Tag::String(JavaString::from(fl.as_str())));
+                    e.nbt.insert(
+                        JavaString::from("ff"),
+                        Tag::String(JavaString::from(fl.as_str())),
+                    );
                     put_int(&mut e.nbt, "fd", idx);
                     true
                 } else {
@@ -5696,7 +7232,9 @@ const DRAIN_TIME: i32 = 30;
 
 // Loads a full bucket into the drain: it is held for a while, tipped and emptied, then given back.
 fn drain_load(nbt: &mut Compound, item: &str, now: i32) -> bool {
-    let Some(fl) = bucket_fluid(item) else { return false };
+    let Some(fl) = bucket_fluid(item) else {
+        return false;
+    };
     if !get_text(nbt, "hi").is_empty() {
         return false;
     }
@@ -5713,7 +7251,9 @@ fn drain_load(nbt: &mut Compound, item: &str, now: i32) -> bool {
 fn drain_accept(game: &mut Game<'_>, pos: [i32; 3], item: &str) -> bool {
     let it = item.to_string();
     let now = game.ticks as i32;
-    let ok = game.native_with_mod_block_entity(pos, move |e| drain_load(&mut e.nbt, &it, now)).unwrap_or(false);
+    let ok = game
+        .native_with_mod_block_entity(pos, move |e| drain_load(&mut e.nbt, &it, now))
+        .unwrap_or(false);
     if ok {
         game.native_block_entity_sync(pos);
         let fl = bucket_fluid(item).unwrap_or("water");
@@ -5733,7 +7273,11 @@ fn drain_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
             }
             nbt.remove(&JavaString::from("hi"));
             nbt.remove(&JavaString::from("ht"));
-            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
+            let at = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 1.0,
+                f64::from(pos[2]) + 0.5,
+            ];
             game.spawn_item(stack_of("minecraft:bucket", 1), at, [0.0, 0.15, 0.0], 10);
             game.native_block_entity_sync(pos);
         }
@@ -5768,13 +7312,20 @@ fn valve_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return;
     }
-    let mut open = if nbt.get(&JavaString::from("vo")).is_some() { get_f32(nbt, "vo") } else { 1.0 };
+    let mut open = if nbt.get(&JavaString::from("vo")).is_some() {
+        get_f32(nbt, "vo")
+    } else {
+        1.0
+    };
     if speed.abs() >= 1.0 {
         open = (open + speed * 0.004).clamp(0.0, 1.0);
     }
     put_f32(nbt, "vo", open);
     let want = if open >= 0.5 { "true" } else { "false" };
-    let same = game.native_block_property(pos, "enabled").map(|v| v == want).unwrap_or(true);
+    let same = game
+        .native_block_property(pos, "enabled")
+        .map(|v| v == want)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "enabled", want);
     }
@@ -5797,7 +7348,11 @@ fn spout_target(game: &mut Game<'_>, below: [i32; 3], want: &str) -> u8 {
     if game.native_block(below) == "create:belt" {
         let w = want.to_string();
         let has = game
-            .native_with_mod_block_entity(below, move |e| belt_items(&e.nbt).iter().any(|b| b.item == w && (b.count == 1 || w != "minecraft:bucket")))
+            .native_with_mod_block_entity(below, move |e| {
+                belt_items(&e.nbt)
+                    .iter()
+                    .any(|b| b.item == w && (b.count == 1 || w != "minecraft:bucket"))
+            })
             .unwrap_or(false);
         if has {
             return 2;
@@ -5858,7 +7413,12 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     if job.is_none() && fluid == "lava" && amt >= 500 {
         let k = spout_target(game, below, "create:powdered_obsidian");
         if k != 0 {
-            job = Some(("create:powdered_obsidian", "create:unprocessed_obsidian_sheet_s1", 500, k));
+            job = Some((
+                "create:powdered_obsidian",
+                "create:unprocessed_obsidian_sheet_s1",
+                500,
+                k,
+            ));
         }
     }
     let Some((from, to, cost, kind)) = job else {
@@ -5897,7 +7457,11 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
                 depot_set(game, below, Some((item.clone(), count - 1)));
                 // the filled one stays on the depot beside the rest; only with no room left does it drop
                 if !depot_push_all(game, below, to, 1) {
-                    let at = [f64::from(below[0]) + 0.5, f64::from(below[1]) + 1.0, f64::from(below[2]) + 0.5];
+                    let at = [
+                        f64::from(below[0]) + 0.5,
+                        f64::from(below[1]) + 1.0,
+                        f64::from(below[2]) + 0.5,
+                    ];
                     game.spawn_item(stack_of(to, 1), at, [0.0, 0.0, 0.0], 10);
                 }
             }
@@ -5910,12 +7474,22 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         done = game
             .native_with_mod_block_entity(below, move |e| {
                 let mut v = belt_items(&e.nbt);
-                let idx = v.iter().position(|b| b.item == src && (b.count == 1 || src != "minecraft:bucket"));
+                let idx = v
+                    .iter()
+                    .position(|b| b.item == src && (b.count == 1 || src != "minecraft:bucket"));
                 match idx {
                     Some(i) => {
                         if v[i].count > 1 {
                             v[i].count -= 1;
-                            let extra = BeltItem { item: name, count: 1, p: (v[i].p + 0.05).min(1.0), moving: v[i].moving, pt: 0, pm: 0 };
+                            let extra = BeltItem {
+                                item: name,
+                                count: 1,
+                                p: (v[i].p + 0.05).min(1.0),
+                                moving: v[i].moving,
+                                pt: 0,
+                                pm: 0,
+                                data: String::new(),
+                            };
                             v.push(extra);
                         } else {
                             v[i].item = name;
@@ -5946,17 +7520,29 @@ fn fluid_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         return;
     }
     let name = game.native_block(pos).to_string();
-    if name == PIPE {
+    if name == PFI_BLOCK {
+        pfi_tick(game, pos, entity);
+        return;
+    }
+    if name == PIPE || name == ENC_PIPE {
         pipe_sync(game, pos);
         // the pieces drawn at the ends depend on the neighbours: when one changes, send a fresh picture
-        let sig: String = DIRS.iter().map(|d| char::from(b'0' + pipe_attachment(game, pos, *d))).collect();
+        let sig: String = DIRS
+            .iter()
+            .map(|d| char::from(b'0' + pipe_attachment(game, pos, *d)))
+            .collect();
         if get_text(&entity.nbt, "as") != sig {
-            entity.nbt.insert(JavaString::from("as"), Tag::String(JavaString::from(sig.as_str())));
+            entity.nbt.insert(
+                JavaString::from("as"),
+                Tag::String(JavaString::from(sig.as_str())),
+            );
             game.native_block_entity_sync(pos);
         }
         return;
     }
-    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(5) != 0 {
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(5)
+        != 0
+    {
         return;
     }
     if name == TANK {
@@ -5966,7 +7552,14 @@ fn fluid_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
         tank_sync(game, pos);
     } else if name == SPOUT || name == DRAIN {
-        let snap = |n: &Compound| (get_text(n, "fl"), get_int(n, "fa", 0), get_int(n, "sw", 0), get_text(n, "hi"));
+        let snap = |n: &Compound| {
+            (
+                get_text(n, "fl"),
+                get_int(n, "fa", 0),
+                get_int(n, "sw", 0),
+                get_text(n, "hi"),
+            )
+        };
         let before = snap(&entity.nbt);
         if name == SPOUT {
             spout_tick(game, pos, &mut entity.nbt);
@@ -5979,6 +7572,10 @@ fn fluid_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
     } else if name == GLASS {
         flow_expire(game, pos, &mut entity.nbt);
+    } else if name == CREATIVE_TANK {
+        if creative_tick(game, pos, &mut entity.nbt) {
+            game.native_block_entity_sync(pos);
+        }
     }
 }
 
@@ -5991,7 +7588,9 @@ fn give_item(game: &mut Game<'_>, pos: [i32; 3], item: &str) {
 
 // A bucket on a tank or spout: a full one pours in, an empty one takes a bucket out.
 fn bucket_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
-    let Some(item) = game.held().map(|h| h.item.to_string()) else { return false };
+    let Some(item) = game.held().map(|h| h.item.to_string()) else {
+        return false;
+    };
     if game.native_block(pos) == DRAIN && bucket_fluid(&item).is_some() {
         if drain_accept(game, pos, &item) {
             if !game.creative {
@@ -6019,11 +7618,23 @@ fn bucket_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
         // the fluid may be stored with or without its namespace
         let name = pool.fluid.trim_start_matches("minecraft:").to_string();
         let Some(full) = fluid_bucket(&name) else {
-            say(game, &("Create: nothing to take out of here (fluid '".to_string() + &pool.fluid + "', " + &pool.amount.to_string() + " mB)"));
+            say(
+                game,
+                &("Create: nothing to take out of here (fluid '".to_string()
+                    + &pool.fluid
+                    + "', "
+                    + &pool.amount.to_string()
+                    + " mB)"),
+            );
             return true;
         };
         if pool.amount < BUCKET {
-            say(game, &("Create: only ".to_string() + &pool.amount.to_string() + " mB in here, a bucket needs 1000"));
+            say(
+                game,
+                &("Create: only ".to_string()
+                    + &pool.amount.to_string()
+                    + " mB in here, a bucket needs 1000"),
+            );
             return true;
         }
         pool_take(game, &pool, BUCKET);
@@ -6037,8 +7648,12 @@ fn bucket_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
 }
 
 fn pump_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
-    let speed = game.native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
-    let amt = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "fa", 0)).unwrap_or(0);
+    let speed = game
+        .native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "speed"))
+        .unwrap_or(0.0);
+    let amt = game
+        .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "fa", 0))
+        .unwrap_or(0);
     let flow = pump_flow(me.front, speed);
     let outs = walk(game, pos, flow);
     let ins = walk(game, pos, neg(flow));
@@ -6078,7 +7693,11 @@ fn fluid_info(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
         DRAIN => "Item Drain",
         _ => "Spout",
     };
-    let what = if pool.amount > 0 { fluid_title(&pool.fluid) } else { "empty" };
+    let what = if pool.amount > 0 {
+        fluid_title(&pool.fluid)
+    } else {
+        "empty"
+    };
     if name == SPOUT {
         let mut touching = 0;
         let mut open = 0;
@@ -6092,7 +7711,14 @@ fn fluid_info(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
             }
         }
         let t = sect();
-        let line = t.clone() + "7Spout: " + &t + "f" + &touching.to_string() + " pipes touch it, " + &open.to_string() + " open towards it";
+        let line = t.clone()
+            + "7Spout: "
+            + &t
+            + "f"
+            + &touching.to_string()
+            + " pipes touch it, "
+            + &open.to_string()
+            + " open towards it";
         game.native_chat(&line);
         let below = spout_floor(game, pos);
         let under = match depot_at(game, below) {
@@ -6100,13 +7726,35 @@ fn fluid_info(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
             Some(None) => "empty depot".to_string(),
             None => game.native_block(below).to_string(),
         };
-        let line = t.clone() + "7Under it: " + &t + "f" + &under + &t + "7 | filling: " + &t + "f" + &(game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "sw", 0)).unwrap_or(0)).to_string();
+        let line = t.clone()
+            + "7Under it: "
+            + &t
+            + "f"
+            + &under
+            + &t
+            + "7 | filling: "
+            + &t
+            + "f"
+            + &(game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "sw", 0))
+                .unwrap_or(0))
+            .to_string();
         game.native_chat(&line);
     }
     if name == DRAIN {
-        let held = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "hi")).unwrap_or_default();
+        let held = game
+            .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "hi"))
+            .unwrap_or_default();
         let t = sect();
-        let line = t.clone() + "7Bucket being emptied: " + &t + "f" + (if held.is_empty() { "none" } else { held.as_str() });
+        let line = t.clone()
+            + "7Bucket being emptied: "
+            + &t
+            + "f"
+            + (if held.is_empty() {
+                "none"
+            } else {
+                held.as_str()
+            });
         game.native_chat(&line);
     }
     let s = sect();
@@ -6196,7 +7844,9 @@ fn json_ingredient(v: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 fn ingredient_has(game: &Game<'_>, v: &serde_json::Value, item: &str) -> bool {
-    let Some(j) = json_ingredient(v) else { return false };
+    let Some(j) = json_ingredient(v) else {
+        return false;
+    };
     match game.native_recipe_ingredient(&j) {
         Some(ing) => ing.0.contains(item),
         None => false,
@@ -6207,11 +7857,16 @@ fn ingredient_has(game: &Game<'_>, v: &serde_json::Value, item: &str) -> bool {
 fn custom_rec(game: &Game<'_>, kind: &str, item: &str) -> Option<Rec> {
     for r in game.native_recipes_of_type(kind) {
         let j: &serde_json::Value = &r.json;
-        let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else { continue };
+        let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else {
+            continue;
+        };
         if ings.len() != 1 || !ingredient_has(game, &ings[0], item) {
             continue;
         }
-        let time = j.get("processing_time").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+        let time = j
+            .get("processing_time")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(100) as i32;
         let mut outs: Vec<(String, u32, f32)> = Vec::new();
         if let Some(rs) = j.get("results").and_then(|v| v.as_array()) {
             for o in rs {
@@ -6226,15 +7881,18 @@ fn custom_rec(game: &Game<'_>, kind: &str, item: &str) -> Option<Rec> {
             }
         }
         if !outs.is_empty() {
-            return Some(Rec { time: time.max(1), outs });
+            return Some(Rec {
+                time: time.max(1),
+                outs,
+            });
         }
     }
     None
 }
 
 const WOODS: [&str; 12] = [
-    "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "crimson", "warped",
-    "bamboo",
+    "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak",
+    "crimson", "warped", "bamboo",
 ];
 
 // Sawing: a log becomes its stripped log, a stripped log becomes six planks.
@@ -6257,14 +7915,23 @@ fn builtin_cut(item: &str) -> Option<Rec> {
         return None;
     }
     if stripped {
-        Some(Rec { time: 50, outs: vec![(String::from("minecraft:") + species + "_planks", 6, 1.0)] })
+        Some(Rec {
+            time: 50,
+            outs: vec![(String::from("minecraft:") + species + "_planks", 6, 1.0)],
+        })
     } else {
-        Some(Rec { time: 50, outs: vec![(String::from("minecraft:stripped_") + base, 1, 1.0)] })
+        Some(Rec {
+            time: 50,
+            outs: vec![(String::from("minecraft:stripped_") + base, 1, 1.0)],
+        })
     }
 }
 
 fn rec_of(time: i32, outs: &[(&str, u32, f32)]) -> Rec {
-    Rec { time, outs: outs.iter().map(|o| (o.0.to_string(), o.1, o.2)).collect() }
+    Rec {
+        time,
+        outs: outs.iter().map(|o| (o.0.to_string(), o.1, o.2)).collect(),
+    }
 }
 
 fn builtin(kind: &str, item: &str) -> Option<Rec> {
@@ -6284,7 +7951,9 @@ fn builtin(kind: &str, item: &str) -> Option<Rec> {
             "create:zinc_ore" | "create:deepslate_zinc_ore" | "create:raw_zinc" => {
                 Some(rec_of(200, &[("create:crushed_raw_zinc", 1, 1.0)]))
             }
-            "minecraft:dandelion" | "minecraft:sunflower" => Some(rec_of(100, &[("minecraft:yellow_dye", 2, 1.0)])),
+            "minecraft:dandelion" | "minecraft:sunflower" => {
+                Some(rec_of(100, &[("minecraft:yellow_dye", 2, 1.0)]))
+            }
             "minecraft:poppy" | "minecraft:red_tulip" | "minecraft:rose_bush" => {
                 Some(rec_of(100, &[("minecraft:red_dye", 2, 1.0)]))
             }
@@ -6294,28 +7963,54 @@ fn builtin(kind: &str, item: &str) -> Option<Rec> {
                 Some(rec_of(100, &[("minecraft:light_gray_dye", 2, 1.0)]))
             }
             "minecraft:orange_tulip" => Some(rec_of(100, &[("minecraft:orange_dye", 2, 1.0)])),
-            "minecraft:pink_tulip" | "minecraft:peony" => Some(rec_of(100, &[("minecraft:pink_dye", 2, 1.0)])),
+            "minecraft:pink_tulip" | "minecraft:peony" => {
+                Some(rec_of(100, &[("minecraft:pink_dye", 2, 1.0)]))
+            }
             "minecraft:cornflower" => Some(rec_of(100, &[("minecraft:blue_dye", 2, 1.0)])),
             "minecraft:lily_of_the_valley" => Some(rec_of(100, &[("minecraft:white_dye", 2, 1.0)])),
             "minecraft:sugar_cane" => Some(rec_of(100, &[("minecraft:sugar", 2, 1.0)])),
-            "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => Some(rec_of(150, &[("minecraft:coal", 1, 1.0)])),
+            "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => {
+                Some(rec_of(150, &[("minecraft:coal", 1, 1.0)]))
+            }
             "minecraft:cobblestone" => Some(rec_of(150, &[("minecraft:gravel", 1, 1.0)])),
             "minecraft:gravel" => Some(rec_of(150, &[("minecraft:sand", 1, 1.0)])),
             _ => None,
         },
         "create:crushing" => match item {
             "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" | "minecraft:raw_iron" => {
-                Some(rec_of(400, &[("create:crushed_raw_iron", 1, 1.0), ("create:crushed_raw_iron", 1, 0.3)]))
+                Some(rec_of(
+                    400,
+                    &[
+                        ("create:crushed_raw_iron", 1, 1.0),
+                        ("create:crushed_raw_iron", 1, 0.3),
+                    ],
+                ))
             }
             "minecraft:copper_ore" | "minecraft:deepslate_copper_ore" | "minecraft:raw_copper" => {
-                Some(rec_of(400, &[("create:crushed_raw_copper", 1, 1.0), ("create:crushed_raw_copper", 1, 0.3)]))
+                Some(rec_of(
+                    400,
+                    &[
+                        ("create:crushed_raw_copper", 1, 1.0),
+                        ("create:crushed_raw_copper", 1, 0.3),
+                    ],
+                ))
             }
             "minecraft:gold_ore" | "minecraft:deepslate_gold_ore" | "minecraft:raw_gold" => {
-                Some(rec_of(400, &[("create:crushed_raw_gold", 1, 1.0), ("create:crushed_raw_gold", 1, 0.3)]))
+                Some(rec_of(
+                    400,
+                    &[
+                        ("create:crushed_raw_gold", 1, 1.0),
+                        ("create:crushed_raw_gold", 1, 0.3),
+                    ],
+                ))
             }
-            "create:zinc_ore" | "create:deepslate_zinc_ore" | "create:raw_zinc" => {
-                Some(rec_of(400, &[("create:crushed_raw_zinc", 1, 1.0), ("create:crushed_raw_zinc", 1, 0.3)]))
-            }
+            "create:zinc_ore" | "create:deepslate_zinc_ore" | "create:raw_zinc" => Some(rec_of(
+                400,
+                &[
+                    ("create:crushed_raw_zinc", 1, 1.0),
+                    ("create:crushed_raw_zinc", 1, 0.3),
+                ],
+            )),
             "minecraft:cobblestone" => Some(rec_of(250, &[("minecraft:gravel", 1, 1.0)])),
             _ => None,
         },
@@ -6325,6 +8020,7 @@ fn builtin(kind: &str, item: &str) -> Option<Rec> {
 }
 
 fn recipe_for(game: &Game<'_>, kind: &str, item: &str) -> Option<Rec> {
+    let item = base_id(item);
     custom_rec(game, kind, item).or_else(|| builtin(kind, item))
 }
 
@@ -6362,8 +8058,12 @@ fn pair_list(n: &Compound, key: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let mut f = part.splitn(2, '|');
-        let (Some(item), Some(count)) = (f.next(), f.next()) else { continue };
-        let Ok(count) = count.parse::<u32>() else { continue };
+        let (Some(item), Some(count)) = (f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(count) = count.parse::<u32>() else {
+            continue;
+        };
         if !item.is_empty() && count > 0 {
             out.push((item.to_string(), count));
         }
@@ -6385,7 +8085,10 @@ fn pair_store(n: &mut Compound, key: &str, list: &[(String, u32)]) {
         text.push('|');
         text.push_str(&e.1.to_string());
     }
-    n.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+    n.insert(
+        JavaString::from(key),
+        Tag::String(JavaString::from(text.as_str())),
+    );
 }
 
 // Puts stacks into a list of at most `slots` stacks of 64; false (and no change) when they do not fit.
@@ -6605,7 +8308,11 @@ fn is_log(name: &str) -> bool {
 }
 
 fn crack_clear(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
-    let was = [get_int(nbt, "bx", i32::MIN), get_int(nbt, "by", i32::MIN), get_int(nbt, "bz", i32::MIN)];
+    let was = [
+        get_int(nbt, "bx", i32::MIN),
+        get_int(nbt, "by", i32::MIN),
+        get_int(nbt, "bz", i32::MIN),
+    ];
     if get_int(nbt, "bp", 0) != 0 && was[0] != i32::MIN {
         game.destroy_block_progress(drill_id(pos), was, -1);
     }
@@ -6621,7 +8328,11 @@ fn saw_tree(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target: [i32
         crack_clear(game, pos, nbt);
         return;
     }
-    let was = [get_int(nbt, "bx", i32::MIN), get_int(nbt, "by", i32::MIN), get_int(nbt, "bz", i32::MIN)];
+    let was = [
+        get_int(nbt, "bx", i32::MIN),
+        get_int(nbt, "by", i32::MIN),
+        get_int(nbt, "bz", i32::MIN),
+    ];
     if was != target {
         put_int(nbt, "bx", target[0]);
         put_int(nbt, "by", target[1]);
@@ -6683,9 +8394,15 @@ fn spray(game: &mut Game<'_>, at: [f64; 3], item: Option<&str>, count: u32) {
     }
     let options = match item {
         Some(i) => game.item_particle(&stack_of(i, 1)),
-        None => horizon_client::particles::ParticleOptions::simple(horizon_client::particles::ParticleType::Smoke),
+        None => horizon_client::particles::ParticleOptions::simple(
+            horizon_client::particles::ParticleType::Smoke,
+        ),
     };
-    let cell = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+    let cell = [
+        at[0].floor() as i32,
+        at[1].floor() as i32,
+        at[2].floor() as i32,
+    ];
     for k in 0..count as i32 {
         let a = f64::from(pseudo(game, cell, k * 7 + 1)) - 0.5;
         let b = f64::from(pseudo(game, cell, k * 7 + 2)) - 0.5;
@@ -6709,7 +8426,14 @@ fn hash01(a: i32, b: i32) -> f32 {
 
 // Small flying bits of an item, drawn again each frame as tiny items thrown up from `base` that arc and fall:
 // the effect of a machine working. It is drawn with the machine, so it shows wherever the machine does.
-fn crumbs(game: &Game<'_>, draw: &mut BlockEntityDraw, item: &str, base: [f32; 3], count: i32, seed: i32) {
+fn crumbs(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    item: &str,
+    base: [f32; 3],
+    count: i32,
+    seed: i32,
+) {
     let stack = stack_of(item, 1);
     let now = draw.game_time as f64 + f64::from(draw.partial);
     for i in 0..count {
@@ -6720,7 +8444,11 @@ fn crumbs(game: &Game<'_>, draw: &mut BlockEntityDraw, item: &str, base: [f32; 3
         let vz = (hash01(seed, i * 5 + 4) - 0.5) * 1.2;
         let vy = 1.0 + hash01(seed, i * 5 + 5);
         draw.push();
-        draw.translate([base[0] + vx * t, base[1] + vy * t - 4.5 * t * t, base[2] + vz * t]);
+        draw.translate([
+            base[0] + vx * t,
+            base[1] + vy * t - 4.5 * t * t,
+            base[2] + vz * t,
+        ]);
         draw.scale([0.22, 0.22, 0.22]);
         game.native_draw_item(draw, &stack, DisplayContext::Ground, None, seed ^ i);
         draw.pop();
@@ -6804,17 +8532,31 @@ fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound)
         let bp = get_int(nbt, "bp", 0);
         let running = get_f32(nbt, "speed").abs() >= 1.0;
         let want = if bp > 0 && running {
-            Some(([get_int(nbt, "bx", pos[0]), get_int(nbt, "by", pos[1]), get_int(nbt, "bz", pos[2])], bp))
+            Some((
+                [
+                    get_int(nbt, "bx", pos[0]),
+                    get_int(nbt, "by", pos[1]),
+                    get_int(nbt, "bz", pos[2]),
+                ],
+                bp,
+            ))
         } else {
             None
         };
         win_crack(game, drill_id(pos), want);
     } else if name == "create:mechanical_bearing" || name == "create:windmill_bearing" {
-        let crk = if get_int(nbt, "run", 0) == 1 { get_text(nbt, "crk") } else { String::new() };
+        let crk = if get_int(nbt, "run", 0) == 1 {
+            get_text(nbt, "crk")
+        } else {
+            String::new()
+        };
         let list: Vec<([i32; 3], i32)> = crk
             .split(';')
             .filter_map(|part| {
-                let n: Vec<i32> = part.split(',').filter_map(|v| v.parse::<i32>().ok()).collect();
+                let n: Vec<i32> = part
+                    .split(',')
+                    .filter_map(|v| v.parse::<i32>().ok())
+                    .collect();
                 if n.len() == 4 {
                     Some(([n[0], n[1], n[2]], n[3]))
                 } else {
@@ -6840,7 +8582,10 @@ static SPOUT_ANIM: Mutex<Option<HashMap<[i32; 3], (f32, i32, f32)>>> = Mutex::ne
 
 #[allow(dead_code)]
 fn spout_fill_time(pos: [i32; 3]) -> Option<i64> {
-    SPOUT_FA.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&pos).map(|e| e.1)))
+    SPOUT_FA
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&pos).map(|e| e.1)))
 }
 
 fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
@@ -6856,7 +8601,10 @@ fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     let mut filled_now = false;
     let mut since_fill = i64::MAX;
     if let Ok(mut g) = SPOUT_FA.lock() {
-        let e = g.get_or_insert_with(HashMap::new).entry(pos).or_insert((fa, -1000));
+        let e = g
+            .get_or_insert_with(HashMap::new)
+            .entry(pos)
+            .or_insert((fa, -1000));
         if fa + 500 <= e.0 {
             e.1 = now;
             filled_now = true;
@@ -6872,11 +8620,18 @@ fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
             for k in 0..20 {
                 let r = |salt: i32| (f64::from(pseudo(game, pos, k * 5 + salt)) - 0.5) * 0.25;
                 let vel = [r(1), r(2).abs(), r(3)];
-                game.particles.add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
+                game.particles
+                    .add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
             }
         }
         if (0..=12).contains(&since_fill) {
-            game.particles.add_with(&options, [x + 0.5, y, z + 0.5], [0.0, -0.1, 0.0], true, true);
+            game.particles.add_with(
+                &options,
+                [x + 0.5, y, z + 0.5],
+                [0.0, -0.1, 0.0],
+                true,
+                true,
+            );
         }
     }
     let (start, splashed) = {
@@ -6896,13 +8651,20 @@ fn spout_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     let options = ParticleOptions::simple(kind);
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     if now - start <= 12 {
-        game.particles.add_with(&options, [x + 0.5, y, z + 0.5], [0.0, -0.1, 0.0], true, true);
+        game.particles.add_with(
+            &options,
+            [x + 0.5, y, z + 0.5],
+            [0.0, -0.1, 0.0],
+            true,
+            true,
+        );
     }
     if get_int(nbt, "sd", 0) == 1 && !splashed {
         for k in 0..20 {
             let r = |salt: i32| (f64::from(pseudo(game, pos, k * 5 + salt)) - 0.5) * 0.25;
             let vel = [r(1), r(2).abs(), r(3)];
-            game.particles.add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
+            game.particles
+                .add_with(&options, [x + 0.5, y - 1.1875, z + 0.5], vel, true, true);
         }
         if let Ok(mut g) = SPOUT_FX.lock() {
             if let Some(e) = g.get_or_insert_with(HashMap::new).get_mut(&pos) {
@@ -6935,7 +8697,8 @@ fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
     let phase = (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(3);
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     // the sound goes with the particles, a little less often (about every 12 ticks per machine)
-    let beat = (game.ticks as i64 + i64::from(pos[0]) * 5 + i64::from(pos[2]) * 3).rem_euclid(12) == 0;
+    let beat =
+        (game.ticks as i64 + i64::from(pos[0]) * 5 + i64::from(pos[2]) * 3).rem_euclid(12) == 0;
     let pick = (hash01(game.ticks as i32, pos[0] ^ pos[2]) * 3.0) as i32 + 1;
     let pitch = 0.85 + 0.3 * hash01(pos[1], game.ticks as i32);
     if name == "create:mechanical_press" {
@@ -6960,7 +8723,12 @@ fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
             let item = get_text(nbt, "pi");
             let depth = get_int(nbt, "pd", 1);
             if !item.is_empty() {
-                spray(game, [x + 0.5, y - f64::from(depth) + 0.95, z + 0.5], Some(&item), 8);
+                spray(
+                    game,
+                    [x + 0.5, y - f64::from(depth) + 0.95, z + 0.5],
+                    Some(&item),
+                    8,
+                );
             }
         }
         return;
@@ -6973,21 +8741,47 @@ fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
                 puff(game, horizon_client::particles::ParticleType::Splash, at);
             }
             if beat {
-                sfx(game, "create:mixing", [pos[0], pos[1] - 2, pos[2]], 0.35, pitch);
+                sfx(
+                    game,
+                    "create:mixing",
+                    [pos[0], pos[1] - 2, pos[2]],
+                    0.35,
+                    pitch,
+                );
             }
             // spillParticle: bits of each ingredient swirl up out of the basin, turned the way the mixer turns
             let turn = if speed > 0.0 { 25.0f64 } else { -25.0 };
             let names = get_text(nbt, "mq");
-            for (k, item) in names.split(';').filter(|n| !n.is_empty()).take(6).enumerate() {
+            for (k, item) in names
+                .split(';')
+                .filter(|n| !n.is_empty())
+                .take(6)
+                .enumerate()
+            {
                 let k = k as i32;
                 let angle = (f64::from(pseudo(game, pos, k * 11 + 1)) * 360.0).to_radians();
                 let off = [0.25 * angle.sin(), 0.25 * angle.cos()];
                 let t = turn.to_radians();
-                let moved = [off[0] * t.cos() + off[1] * t.sin(), -off[0] * t.sin() + off[1] * t.cos()];
-                let jit = |salt: i32| (f64::from(pseudo(game, pos, k * 11 + salt)) - 0.5) * 2.0 * 0.0078125;
-                let vel = [moved[0] - off[0] + jit(2), 0.25 + jit(3), moved[1] - off[1] + jit(4)];
+                let moved = [
+                    off[0] * t.cos() + off[1] * t.sin(),
+                    -off[0] * t.sin() + off[1] * t.cos(),
+                ];
+                let jit = |salt: i32| {
+                    (f64::from(pseudo(game, pos, k * 11 + salt)) - 0.5) * 2.0 * 0.0078125
+                };
+                let vel = [
+                    moved[0] - off[0] + jit(2),
+                    0.25 + jit(3),
+                    moved[1] - off[1] + jit(4),
+                ];
                 let opts = game.item_particle(&stack_of(item, 1));
-                game.particles.add_with(&opts, [x + 0.5 + off[0], y - 1.25, z + 0.5 + off[1]], vel, true, true);
+                game.particles.add_with(
+                    &opts,
+                    [x + 0.5 + off[0], y - 1.25, z + 0.5 + off[1]],
+                    vel,
+                    true,
+                    true,
+                );
             }
         }
     } else if name == "create:millstone" {
@@ -7010,23 +8804,58 @@ fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
         }
         let bp = get_int(nbt, "bp", 0);
         if bp > 0 {
-            let target = [get_int(nbt, "bx", pos[0]), get_int(nbt, "by", pos[1]), get_int(nbt, "bz", pos[2])];
+            let target = [
+                get_int(nbt, "bx", pos[0]),
+                get_int(nbt, "by", pos[1]),
+                get_int(nbt, "bz", pos[2]),
+            ];
             if phase == 0 {
                 let log = game.native_block(target);
-                spray(game, [f64::from(target[0]) + 0.5, f64::from(target[1]) + 0.5, f64::from(target[2]) + 0.5], Some(&log), 4);
+                spray(
+                    game,
+                    [
+                        f64::from(target[0]) + 0.5,
+                        f64::from(target[1]) + 0.5,
+                        f64::from(target[2]) + 0.5,
+                    ],
+                    Some(&log),
+                    4,
+                );
             }
         }
     } else if name == "create:mechanical_drill" {
         if get_int(nbt, "bp", 0) > 0 && phase == 0 {
-            let target = [get_int(nbt, "bx", pos[0]), get_int(nbt, "by", pos[1]), get_int(nbt, "bz", pos[2])];
+            let target = [
+                get_int(nbt, "bx", pos[0]),
+                get_int(nbt, "by", pos[1]),
+                get_int(nbt, "bz", pos[2]),
+            ];
             let hit = game.native_block(target);
-            spray(game, [f64::from(target[0]) + 0.5, f64::from(target[1]) + 0.5, f64::from(target[2]) + 0.5], Some(&hit), 4);
+            spray(
+                game,
+                [
+                    f64::from(target[0]) + 0.5,
+                    f64::from(target[1]) + 0.5,
+                    f64::from(target[2]) + 0.5,
+                ],
+                Some(&hit),
+                4,
+            );
         }
     } else if phase == 0 {
         if let Some((item, _, _)) = triple_list(nbt, "cq").first() {
             if let Some(me) = node_at(game, pos) {
                 if let Some(g) = crusher_gap_view(game, pos, me.axis) {
-                    spray(game, [f64::from(g[0]) + 0.5, f64::from(g[1]) + 1.0, f64::from(g[2]) + 0.5], Some(item), 3);
+                    spray(
+                        game,
+                        [
+                            f64::from(g[0]) + 0.5,
+                            f64::from(g[1]) + 1.0,
+                            f64::from(g[2]) + 0.5,
+                        ],
+                        Some(item),
+                        3,
+                    );
                     if beat {
                         sfx(game, &format!("create:crushing_{pick}"), g, 0.4, pitch);
                     }
@@ -7039,9 +8868,19 @@ fn client_fx(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound) {
 // Puts a stack on a belt piece (a free spot) or a free depot; false when there is neither.
 fn put_on(game: &mut Game<'_>, target: [i32; 3], item: &str, count: u32) -> bool {
     if let Some(items) = belt_items_at(game, target) {
-        let Some(spot) = belt_free_spot(&items) else { return false };
+        let Some(spot) = belt_free_spot(&items) else {
+            return false;
+        };
         let mut next = items;
-        next.push(BeltItem { item: item.to_string(), count, p: spot, moving: false, pt: 0, pm: 0 });
+        next.push(BeltItem {
+            item: item.to_string(),
+            count,
+            p: spot,
+            moving: false,
+            pt: 0,
+            pm: 0,
+            data: String::new(),
+        });
         let _ = game.native_with_mod_block_entity(target, move |e| belt_store(&mut e.nbt, &next));
         game.native_block_entity_sync(target);
         return true;
@@ -7057,9 +8896,19 @@ fn put_on(game: &mut Game<'_>, target: [i32; 3], item: &str, count: u32) -> bool
 fn saw_eject(game: &mut Game<'_>, pos: [i32; 3], m: [i32; 3], item: &str, count: u32) -> bool {
     let target = add3(pos, m);
     if let Some(items) = belt_items_at(game, target) {
-        let Some(spot) = belt_free_spot(&items) else { return false };
+        let Some(spot) = belt_free_spot(&items) else {
+            return false;
+        };
         let mut next = items;
-        next.push(BeltItem { item: item.to_string(), count, p: spot, moving: false, pt: 0, pm: 0 });
+        next.push(BeltItem {
+            item: item.to_string(),
+            count,
+            p: spot,
+            moving: false,
+            pt: 0,
+            pm: 0,
+            data: String::new(),
+        });
         let _ = game.native_with_mod_block_entity(target, move |e| belt_store(&mut e.nbt, &next));
         game.native_block_entity_sync(target);
         return true;
@@ -7077,7 +8926,12 @@ fn saw_eject(game: &mut Game<'_>, pos: [i32; 3], m: [i32; 3], item: &str, count:
         f64::from(pos[1]) + 1.0,
         f64::from(pos[2]) + 0.5 + f64::from(m[2]) * 0.7,
     ];
-    game.spawn_item(stack_of(item, count), at, [f64::from(m[0]) * 0.12, 0.1, f64::from(m[2]) * 0.12], 10);
+    game.spawn_item(
+        stack_of(item, count),
+        at,
+        [f64::from(m[0]) * 0.12, 0.1, f64::from(m[2]) * 0.12],
+        10,
+    );
     true
 }
 
@@ -7148,7 +9002,11 @@ fn saw_top(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, sp
             timer -= ((speed.abs() / 16.0) as i32).clamp(1, 512);
             if phase % 2 == 0 {
                 let total = get_int(nbt, "sm", 1).max(1);
-                put_int(nbt, "sp", (100 * (total - timer.max(0)) / total).clamp(0, 100));
+                put_int(
+                    nbt,
+                    "sp",
+                    (100 * (total - timer.max(0)) / total).clamp(0, 100),
+                );
                 changed = true;
             }
             if timer <= 0 {
@@ -7184,7 +9042,11 @@ fn saw_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, s
         crack_clear(game, pos, nbt);
         return false;
     }
-    let target = [pos[0] + me.front[0], pos[1] + me.front[1], pos[2] + me.front[2]];
+    let target = [
+        pos[0] + me.front[0],
+        pos[1] + me.front[1],
+        pos[2] + me.front[2],
+    ];
     let before = get_int(nbt, "bp", 0);
     saw_tree(game, pos, nbt, target, speed);
     get_int(nbt, "bp", 0) != before
@@ -7200,8 +9062,12 @@ fn triple_list(n: &Compound, key: &str) -> Vec<(String, u32, f32)> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let mut f = part.splitn(3, '|');
-        let (Some(item), Some(count), Some(left)) = (f.next(), f.next(), f.next()) else { continue };
-        let (Ok(count), Ok(left)) = (count.parse::<u32>(), left.parse::<f32>()) else { continue };
+        let (Some(item), Some(count), Some(left)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let (Ok(count), Ok(left)) = (count.parse::<u32>(), left.parse::<f32>()) else {
+            continue;
+        };
         if !item.is_empty() && count > 0 {
             out.push((item.to_string(), count, left));
         }
@@ -7225,7 +9091,10 @@ fn triple_store(n: &mut Compound, key: &str, list: &[(String, u32, f32)]) {
         text.push('|');
         text.push_str(&e.2.to_string());
     }
-    n.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+    n.insert(
+        JavaString::from(key),
+        Tag::String(JavaString::from(text.as_str())),
+    );
 }
 
 // The wheel two blocks away across a gap (horizontal only): the gap block, the gap axis and the speed of the
@@ -7244,7 +9113,9 @@ fn crusher_gap(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Option<([i32; 3
         if nb.axis != me.axis {
             continue;
         }
-        let Some(r) = read_neighbour(game, p) else { continue };
+        let Some(r) = read_neighbour(game, p) else {
+            continue;
+        };
         let mut g = pos;
         g[a] += 1;
         return Some((g, a, r.speed));
@@ -7255,7 +9126,9 @@ fn crusher_gap(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Option<([i32; 3
 // What a click on a crushing wheel says about its pair.
 fn crusher_info(game: &mut Game<'_>, pos: [i32; 3]) {
     let Some(me) = node_at(game, pos) else { return };
-    let mine = game.native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+    let mine = game
+        .native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "speed"))
+        .unwrap_or(0.0);
     let mut seen: Option<f32> = None;
     for a in [0usize, 2usize] {
         if a == me.axis {
@@ -7300,10 +9173,14 @@ fn crusher_gap_of_belt(game: &mut Game<'_>, pos: [i32; 3]) -> Option<[i32; 3]> {
             lo[a] -= 1;
             let mut hi = base;
             hi[a] += 1;
-            if game.native_block(lo) != "create:crushing_wheel" || game.native_block(hi) != "create:crushing_wheel" {
+            if game.native_block(lo) != "create:crushing_wheel"
+                || game.native_block(hi) != "create:crushing_wheel"
+            {
                 continue;
             }
-            let (Some(l), Some(h)) = (read_neighbour(game, lo), read_neighbour(game, hi)) else { continue };
+            let (Some(l), Some(h)) = (read_neighbour(game, lo), read_neighbour(game, hi)) else {
+                continue;
+            };
             if l.speed.abs() >= 1.0 && h.speed.abs() >= 1.0 && l.speed * h.speed < 0.0 {
                 return Some(base);
             }
@@ -7319,8 +9196,12 @@ fn crusher_busy(game: &mut Game<'_>, g: [i32; 3]) -> bool {
         lo[a] -= 1;
         let mut hi = g;
         hi[a] += 1;
-        if game.native_block(lo) == "create:crushing_wheel" && game.native_block(hi) == "create:crushing_wheel" {
-            return game.native_with_mod_block_entity(lo, |e| !triple_list(&e.nbt, "cq").is_empty()).unwrap_or(false);
+        if game.native_block(lo) == "create:crushing_wheel"
+            && game.native_block(hi) == "create:crushing_wheel"
+        {
+            return game
+                .native_with_mod_block_entity(lo, |e| !triple_list(&e.nbt, "cq").is_empty())
+                .unwrap_or(false);
         }
     }
     false
@@ -7333,10 +9214,14 @@ fn crusher_accept(game: &mut Game<'_>, next: [i32; 3], item: &BeltItem) -> bool 
         lo[a] -= 1;
         let mut hi = next;
         hi[a] += 1;
-        if game.native_block(lo) != "create:crushing_wheel" || game.native_block(hi) != "create:crushing_wheel" {
+        if game.native_block(lo) != "create:crushing_wheel"
+            || game.native_block(hi) != "create:crushing_wheel"
+        {
             continue;
         }
-        let Some(rec) = recipe_for(game, "create:crushing", &item.item) else { return false };
+        let Some(rec) = recipe_for(game, "create:crushing", &item.item) else {
+            return false;
+        };
         let name = item.item.clone();
         let count = item.count;
         let time = rec.time as f32;
@@ -7353,7 +9238,13 @@ fn crusher_accept(game: &mut Game<'_>, next: [i32; 3], item: &BeltItem) -> bool 
     false
 }
 
-fn crush_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
+fn crush_tick(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    speed: f32,
+) -> bool {
     if !server_side(game) {
         return false;
     }
@@ -7380,7 +9271,9 @@ fn crush_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
                 if !queue.is_empty() {
                     break;
                 }
-                let Some(items) = belt_items_at(game, bp) else { continue };
+                let Some(items) = belt_items_at(game, bp) else {
+                    continue;
+                };
                 let mut hit: Option<usize> = None;
                 for (i, b) in items.iter().enumerate() {
                     if recipe_for(game, "create:crushing", &b.item).is_some() {
@@ -7391,8 +9284,11 @@ fn crush_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
                 if let Some(i) = hit {
                     let mut rest = items.clone();
                     let taken = rest.remove(i);
-                    let time = recipe_for(game, "create:crushing", &taken.item).map(|r| r.time).unwrap_or(100);
-                    let _ = game.native_with_mod_block_entity(bp, move |e| belt_store(&mut e.nbt, &rest));
+                    let time = recipe_for(game, "create:crushing", &taken.item)
+                        .map(|r| r.time)
+                        .unwrap_or(100);
+                    let _ = game
+                        .native_with_mod_block_entity(bp, move |e| belt_store(&mut e.nbt, &rest));
                     game.native_block_entity_sync(bp);
                     queue.push((taken.item.clone(), taken.count, time as f32));
                     changed = true;
@@ -7406,13 +9302,24 @@ fn crush_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
                     break;
                 }
                 let name = e.stack.item.to_string();
-                let Some(rec) = recipe_for(game, "create:crushing", &name) else { continue };
+                let Some(rec) = recipe_for(game, "create:crushing", &name) else {
+                    continue;
+                };
                 let mut gone = e.stack.clone();
                 gone.count = 0;
                 if game.native_set_item_entity(&dim, e.id, gone) {
                     queue.push((name.clone(), e.stack.count, rec.time as f32));
                     changed = true;
-                    spray(game, [f64::from(g[0]) + 0.5, f64::from(g[1]) + 0.8, f64::from(g[2]) + 0.5], Some(&name), 6);
+                    spray(
+                        game,
+                        [
+                            f64::from(g[0]) + 0.5,
+                            f64::from(g[1]) + 0.8,
+                            f64::from(g[2]) + 0.5,
+                        ],
+                        Some(&name),
+                        6,
+                    );
                 }
             }
         }
@@ -7426,7 +9333,11 @@ fn crush_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node,
             }
             if let Some(rec) = recipe_for(game, "create:crushing", &item) {
                 let outs = roll_outputs(game, g, &rec, count);
-                let at = [f64::from(g[0]) + 0.5, f64::from(g[1]) + 0.2, f64::from(g[2]) + 0.5];
+                let at = [
+                    f64::from(g[0]) + 0.5,
+                    f64::from(g[1]) + 0.2,
+                    f64::from(g[2]) + 0.5,
+                ];
                 sfx(game, "create:crushing_2", g, 0.5, 1.0);
                 for o in outs {
                     spray(game, at, Some(&o.0), 6);
@@ -7477,11 +9388,20 @@ fn crafter_at(game: &Game<'_>, p: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
     Some((front, point_vec(front, &pointing)))
 }
 
-fn crafter_result(game: &Game<'_>, cells: &[Option<String>], w: usize, h: usize) -> Option<ItemStack> {
+fn crafter_result(
+    game: &Game<'_>,
+    cells: &[Option<String>],
+    w: usize,
+    h: usize,
+) -> Option<ItemStack> {
     for r in game.native_recipes_of_type("create:mechanical_crafting") {
         let j: &serde_json::Value = &r.json;
-        let Some(rows) = j.get("pattern").and_then(|v| v.as_array()) else { continue };
-        let Some(key) = j.get("key").and_then(|v| v.as_object()) else { continue };
+        let Some(rows) = j.get("pattern").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(key) = j.get("key").and_then(|v| v.as_object()) else {
+            continue;
+        };
         if rows.len() != h {
             continue;
         }
@@ -7546,7 +9466,9 @@ fn crafter_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f
     let due = ((game.ticks as i64) + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(5) == 0;
     if let Some((item, count)) = pair_list(nbt, "co").first().cloned() {
         if due {
-            let Some((_, d)) = crafter_at(game, pos) else { return false };
+            let Some((_, d)) = crafter_at(game, pos) else {
+                return false;
+            };
             if put_on(game, add3(pos, d), &item, count) {
                 pair_store(nbt, "co", &[]);
                 return true;
@@ -7561,7 +9483,9 @@ fn crafter_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f
     if !due {
         return false;
     }
-    let Some((front, dirv)) = crafter_at(game, pos) else { return false };
+    let Some((front, dirv)) = crafter_at(game, pos) else {
+        return false;
+    };
     // only the last crafter of a group works the group
     if let Some((f2, _)) = crafter_at(game, add3(pos, dirv)) {
         if f2 == front {
@@ -7597,11 +9521,17 @@ fn crafter_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f
         let item = if *m == pos {
             pair_list(nbt, "ci").first().map(|v| v.0.clone())
         } else {
-            if read_neighbour(game, *m).map(|r| r.speed.abs() < 1.0).unwrap_or(true) {
+            if read_neighbour(game, *m)
+                .map(|r| r.speed.abs() < 1.0)
+                .unwrap_or(true)
+            {
                 put_int(nbt, "ct", 0);
                 return false;
             }
-            game.native_with_mod_block_entity(*m, |e| pair_list(&e.nbt, "ci").first().map(|v| v.0.clone())).flatten()
+            game.native_with_mod_block_entity(*m, |e| {
+                pair_list(&e.nbt, "ci").first().map(|v| v.0.clone())
+            })
+            .flatten()
         };
         let Some(item) = item else {
             put_int(nbt, "ct", 0);
@@ -7680,25 +9610,37 @@ fn crafter_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f
     }
     pair_store(nbt, "co", &[(result.item.to_string(), result.count)]);
     sfx(game, "create:crafter_craft", pos, 0.6, 1.0);
-    if put_on(game, add3(pos, dirv), &result.item.to_string(), result.count) {
+    if put_on(
+        game,
+        add3(pos, dirv),
+        &result.item.to_string(),
+        result.count,
+    ) {
         pair_store(nbt, "co", &[]);
     }
     true
 }
 
-
 // ---- connected crafters (ConnectedInputHandler) ----
 // A wrench on a crafter's edge joins it to the crafter beside it (same facing); joined crafters share their
 // inputs: what goes into any one of them fills the first empty crafter of the group, one item each.
 
-const CRAFTER_DIRS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+const CRAFTER_DIRS: [[i32; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+];
 
 fn crafter_dir_index(d: [i32; 3]) -> usize {
     CRAFTER_DIRS.iter().position(|c| *c == d).unwrap_or(0)
 }
 
 fn crafter_bits(game: &mut Game<'_>, p: [i32; 3]) -> i32 {
-    game.native_with_mod_block_entity(p, |e| get_int(&e.nbt, "cj", 0)).unwrap_or(0)
+    game.native_with_mod_block_entity(p, |e| get_int(&e.nbt, "cj", 0))
+        .unwrap_or(0)
 }
 
 // The crafters joined to the one at `p` (both sides must agree).
@@ -7742,7 +9684,9 @@ fn crafter_group(game: &mut Game<'_>, p: [i32; 3]) -> Vec<[i32; 3]> {
 // ConnectedInputHandler.shouldConnect: the edge towards `dir` of a face that is not the front, with a crafter of
 // the same facing beside it (never along the facing).
 fn crafter_can_join(game: &Game<'_>, p: [i32; 3], face: [i32; 3], dir: [i32; 3]) -> bool {
-    let Some((front, _)) = crafter_at(game, p) else { return false };
+    let Some((front, _)) = crafter_at(game, p) else {
+        return false;
+    };
     if axis_of(dir) == axis_of(front) || face == front {
         return false;
     }
@@ -7771,15 +9715,20 @@ fn aim_face_hit(game: &Game<'_>, p: [i32; 3]) -> Option<([i32; 3], [f64; 3])> {
     if t_in == f64::MIN {
         return None;
     }
-    let hit = [o[0] + d[0] * t_in - lo[0], o[1] + d[1] * t_in - lo[1], o[2] + d[2] * t_in - lo[2]];
+    let hit = [
+        o[0] + d[0] * t_in - lo[0],
+        o[1] + d[1] * t_in - lo[1],
+        o[2] + d[2] * t_in - lo[2],
+    ];
     Some((face, hit))
 }
-
 
 // The connected look of the crafter at `p`: the property `cn` holds the joined sides as seen on the model
 // (bit 0: +x, 1: -x, 2: up, 3: down; the model faces north).
 fn crafter_look_fix(game: &mut Game<'_>, p: [i32; 3]) {
-    let Some((front, _)) = crafter_at(game, p) else { return };
+    let Some((front, _)) = crafter_at(game, p) else {
+        return;
+    };
     // where the model's +x goes in the world for this facing
     let mx = match front {
         [1, 0, 0] => [0, 0, 1],
@@ -7800,7 +9749,10 @@ fn crafter_look_fix(game: &mut Game<'_>, p: [i32; 3]) {
             mask |= 8;
         }
     }
-    let now = game.native_block_property(p, "cn").map(|v| v.to_string()).unwrap_or_default();
+    let now = game
+        .native_block_property(p, "cn")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let want = mask.to_string();
     if now != want {
         game.native_set_block_property(p, "cn", &want);
@@ -7809,7 +9761,9 @@ fn crafter_look_fix(game: &mut Game<'_>, p: [i32; 3]) {
 
 // A wrench near the edge of a face joins or separates the crafters. False when the click is not on such an edge.
 fn crafter_edge_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
-    let Some((face, hit)) = aim_face_hit(game, pos) else { return false };
+    let Some((face, hit)) = aim_face_hit(game, pos) else {
+        return false;
+    };
     let mut best: Option<([i32; 3], f64)> = None;
     for d in CRAFTER_DIRS.iter() {
         if axis_of(*d) == axis_of(face) {
@@ -7842,7 +9796,14 @@ fn crafter_edge_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     crafter_look_fix(game, pos);
     crafter_look_fix(game, other);
     sfx(game, "create:wrench_rotate", pos, 0.6, 1.0);
-    say(game, if was { "Mechanical Crafters: inputs separated" } else { "Mechanical Crafters: inputs connected" });
+    say(
+        game,
+        if was {
+            "Mechanical Crafters: inputs separated"
+        } else {
+            "Mechanical Crafters: inputs connected"
+        },
+    );
     true
 }
 
@@ -7866,6 +9827,7 @@ fn crafter_give_one(game: &mut Game<'_>, p: [i32; 3], item: &str) -> bool {
 
 // Items into the crafter's group: one for each free crafter, in order. How many went in.
 fn crafter_group_give(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32) -> u32 {
+    let item = base_id(item);
     let mut given = 0;
     for m in crafter_group(game, p) {
         if given >= count {
@@ -7883,7 +9845,9 @@ fn crafter_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>) 
         if crafter_edge_click(game, pos) {
             return true;
         }
-        let now = game.native_block_property(pos, "pointing").unwrap_or_default();
+        let now = game
+            .native_block_property(pos, "pointing")
+            .unwrap_or_default();
         let at = POINTS.iter().position(|p| *p == now.as_str()).unwrap_or(0);
         let next = POINTS[(at + 1) % 4];
         game.native_set_block_property(pos, "pointing", next);
@@ -7936,10 +9900,16 @@ fn spill_lists(game: &mut Game<'_>, pos: [i32; 3], keys: &[&str]) {
     let mut all: Vec<(String, u32)> = Vec::new();
     for k in keys {
         let key = String::from(*k);
-        let got = game.native_with_mod_block_entity(pos, move |e| pair_list(&e.nbt, &key)).unwrap_or_default();
+        let got = game
+            .native_with_mod_block_entity(pos, move |e| pair_list(&e.nbt, &key))
+            .unwrap_or_default();
         all.extend(got);
     }
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     for e in all {
         game.spawn_item(stack_of(&e.0, e.1), at, [0.0, 0.1, 0.0], 10);
     }
@@ -7958,23 +9928,39 @@ fn sneaking(game: &Game<'_>) -> bool {
 fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
     // a piston with its arm out, or a pole that is part of that arm, cannot be turned
     if name == "create:mechanical_piston" || name == "create:sticky_mechanical_piston" {
-        let ext = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "pext", 0)).unwrap_or(0);
+        let ext = game
+            .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "pext", 0))
+            .unwrap_or(0);
         if ext > 0 {
-            say(game, "Create: the piston has to be pulled back before it can be turned");
+            say(
+                game,
+                "Create: the piston has to be pulled back before it can be turned",
+            );
             return false;
         }
     }
     if name == PISTON_POLE {
-        if let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) {
+        if let Some(f) = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v))
+        {
             for k in 1..=(PISTON_MAX_POLES + 1) {
                 let c = pcell(pos, f, -k);
                 if pole_aligned(game, c, axis_of(f)) {
                     continue;
                 }
-                let is_piston = matches!(kind_of(&game.native_block(c).to_string()), Some(Kind::Piston));
-                let same = game.native_block_property(c, "facing").and_then(|v| parse_dir(&v)) == Some(f);
+                let is_piston = matches!(
+                    kind_of(&game.native_block(c).to_string()),
+                    Some(Kind::Piston)
+                );
+                let same = game
+                    .native_block_property(c, "facing")
+                    .and_then(|v| parse_dir(&v))
+                    == Some(f);
                 if is_piston && same {
-                    let ext = game.native_with_mod_block_entity(c, |e| get_int(&e.nbt, "pext", 0)).unwrap_or(0);
+                    let ext = game
+                        .native_with_mod_block_entity(c, |e| get_int(&e.nbt, "pext", 0))
+                        .unwrap_or(0);
                     if ext > 0 {
                         say(game, "Create: this pole is part of an extended piston");
                         return false;
@@ -7985,10 +9971,17 @@ fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
         }
     }
     if name == "create:belt" {
-        let part = game.native_block_property(pos, "part").map(|v| v.to_string()).unwrap_or_default();
+        let part = game
+            .native_block_property(pos, "part")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         if part == "pulley" {
             game.native_set_block_property(pos, "part", "middle");
-            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
+            let at = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 1.0,
+                f64::from(pos[2]) + 0.5,
+            ];
             game.spawn_item(stack_of("create:shaft", 1), at, [0.0, 0.1, 0.0], 10);
             return true;
         }
@@ -7997,12 +9990,21 @@ fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
     if name == DEPOT_BLOCK {
         return false;
     }
-    let facing = game.native_block_property(pos, "facing").map(|v| v.to_string());
-    let first = game.native_block_property(pos, "axis_along_first").map(|v| v.to_string());
+    let facing = game
+        .native_block_property(pos, "facing")
+        .map(|v| v.to_string());
+    let first = game
+        .native_block_property(pos, "axis_along_first")
+        .map(|v| v.to_string());
     if let (Some(f), Some(fi)) = (facing.as_ref(), first.as_ref()) {
-        let at = FACINGS.iter().position(|x| *x == f.as_str()).unwrap_or(0) + if fi.as_str() == "true" { 6 } else { 0 };
+        let at = FACINGS.iter().position(|x| *x == f.as_str()).unwrap_or(0)
+            + if fi.as_str() == "true" { 6 } else { 0 };
         let n = (at + 1) % 12;
-        let a = game.native_set_block_property(pos, "axis_along_first", if n >= 6 { "true" } else { "false" });
+        let a = game.native_set_block_property(
+            pos,
+            "axis_along_first",
+            if n >= 6 { "true" } else { "false" },
+        );
         let b = game.native_set_block_property(pos, "facing", FACINGS[n % 6]);
         return a || b;
     }
@@ -8016,7 +10018,10 @@ fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
         }
         return false;
     }
-    if let Some(a) = game.native_block_property(pos, "axis").map(|v| v.to_string()) {
+    if let Some(a) = game
+        .native_block_property(pos, "axis")
+        .map(|v| v.to_string())
+    {
         let next = match a.as_str() {
             "x" => "y",
             "y" => "z",
@@ -8110,7 +10115,8 @@ fn put_text(n: &mut Compound, k: &str, v: &str) {
 }
 
 fn is_sail(name: &str) -> bool {
-    (name.starts_with("create:") && (name.ends_with("_sail") || name == "create:sail_frame")) || name.ends_with("_wool")
+    (name.starts_with("create:") && (name.ends_with("_sail") || name == "create:sail_frame"))
+        || name.ends_with("_wool")
 }
 
 // Blocks that keep data of their own (kept for tests of what a builder usually carries).
@@ -8120,9 +10126,38 @@ fn has_entity(name: &str) -> bool {
         return true;
     }
     const WORDS: &[&str] = &[
-        "chest", "barrel", "furnace", "smoker", "hopper", "dropper", "dispenser", "sign", "banner", "bed", "shulker",
-        "spawner", "beacon", "brewing", "enchanting", "lectern", "jukebox", "campfire", "skull", "head", "bell",
-        "command", "structure", "conduit", "sculk", "pot", "crafter", "bearing", "drill", "press", "motor", "crank",
+        "chest",
+        "barrel",
+        "furnace",
+        "smoker",
+        "hopper",
+        "dropper",
+        "dispenser",
+        "sign",
+        "banner",
+        "bed",
+        "shulker",
+        "spawner",
+        "beacon",
+        "brewing",
+        "enchanting",
+        "lectern",
+        "jukebox",
+        "campfire",
+        "skull",
+        "head",
+        "bell",
+        "command",
+        "structure",
+        "conduit",
+        "sculk",
+        "pot",
+        "crafter",
+        "bearing",
+        "drill",
+        "press",
+        "motor",
+        "crank",
         "belt",
     ];
     WORDS.iter().any(|w| name.contains(*w))
@@ -8137,13 +10172,33 @@ fn structure_block(name: &str) -> bool {
     if name.starts_with("create:") {
         return !name.ends_with("_part");
     }
-    let Some(rest) = name.strip_prefix("minecraft:") else { return false };
+    let Some(rest) = name.strip_prefix("minecraft:") else {
+        return false;
+    };
     if rest.contains("_ore") {
         return false;
     }
     const WORDS: &[&str] = &[
-        "planks", "wool", "concrete", "terracotta", "stripped_", "_slab", "_stairs", "_fence", "_wall", "bricks", "glass",
-        "copper", "iron_block", "gold_block", "carpet", "scaffolding", "bamboo_block", "_trapdoor", "iron_bars", "ladder",
+        "planks",
+        "wool",
+        "concrete",
+        "terracotta",
+        "stripped_",
+        "_slab",
+        "_stairs",
+        "_fence",
+        "_wall",
+        "bricks",
+        "glass",
+        "copper",
+        "iron_block",
+        "gold_block",
+        "carpet",
+        "scaffolding",
+        "bamboo_block",
+        "_trapdoor",
+        "iron_bars",
+        "ladder",
     ];
     WORDS.iter().any(|w| rest.contains(*w))
 }
@@ -8165,10 +10220,18 @@ fn movable_name(game: &mut Game<'_>, p: [i32; 3]) -> Option<String> {
 // Anything but air, liquids and the bearings themselves can be glued and carried; a block that keeps
 // data of its own (a chest, a furnace, a machine) takes its data along.
 fn carriable(name: &str) -> bool {
-    if is_air(name) || matches!(kind_of(name), Some(Kind::Bearing | Kind::Windmill | Kind::Support)) {
+    if is_air(name)
+        || matches!(
+            kind_of(name),
+            Some(Kind::Bearing | Kind::Windmill | Kind::Support)
+        )
+    {
         return false;
     }
-    !matches!(name, "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column")
+    !matches!(
+        name,
+        "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+    )
 }
 
 // A quarter turn about the positive direction of `axis` (right-handed).
@@ -8251,8 +10314,13 @@ fn moved_decode(text: &str) -> Vec<Moved> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let mut f = part.splitn(3, '|');
-        let (Some(at), Some(name), Some(props)) = (f.next(), f.next(), f.next()) else { continue };
-        let nums: Vec<i32> = at.split(',').filter_map(|s| s.parse::<i32>().ok()).collect();
+        let (Some(at), Some(name), Some(props)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let nums: Vec<i32> = at
+            .split(',')
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
         if nums.len() != 3 || name.is_empty() {
             continue;
         }
@@ -8262,11 +10330,14 @@ fn moved_decode(text: &str) -> Vec<Moved> {
                 list.push((k.to_string(), v.to_string()));
             }
         }
-        out.push(Moved { at: [nums[0], nums[1], nums[2]], name: name.to_string(), props: list });
+        out.push(Moved {
+            at: [nums[0], nums[1], nums[2]],
+            name: name.to_string(),
+            props: list,
+        });
     }
     out
 }
-
 
 // ---- super glue ----
 // A glue box is two corners (min and max block of the box). All blocks in one box are stuck to each
@@ -8297,8 +10368,16 @@ impl GlueBox {
     }
     fn moved(&self, by: [i32; 3]) -> GlueBox {
         GlueBox {
-            min: [self.min[0] + by[0], self.min[1] + by[1], self.min[2] + by[2]],
-            max: [self.max[0] + by[0], self.max[1] + by[1], self.max[2] + by[2]],
+            min: [
+                self.min[0] + by[0],
+                self.min[1] + by[1],
+                self.min[2] + by[2],
+            ],
+            max: [
+                self.max[0] + by[0],
+                self.max[1] + by[1],
+                self.max[2] + by[2],
+            ],
         }
     }
 }
@@ -8334,7 +10413,13 @@ fn glue_decode(text: &str) -> Vec<(String, GlueBox)> {
         if dim.is_empty() || nums.len() != 6 {
             continue;
         }
-        out.push((dim.to_string(), GlueBox { min: [nums[0], nums[1], nums[2]], max: [nums[3], nums[4], nums[5]] }));
+        out.push((
+            dim.to_string(),
+            GlueBox {
+                min: [nums[0], nums[1], nums[2]],
+                max: [nums[3], nums[4], nums[5]],
+            },
+        ));
     }
     out
 }
@@ -8357,13 +10442,28 @@ fn glue_flash(b: GlueBox) {
 
 fn glue_dust(game: &mut Game<'_>, rgb: [f32; 3], scale: f32, at: [f64; 3]) {
     use horizon_client::particles::ParticleOptions;
-    game.particles.add_with(&ParticleOptions::dust(rgb, scale), at, [0.0, 0.0, 0.0], true, true);
+    game.particles.add_with(
+        &ParticleOptions::dust(rgb, scale),
+        at,
+        [0.0, 0.0, 0.0],
+        true,
+        true,
+    );
 }
 
 // A line of dust points close together (so it reads as one thin line, as the outlines of Create do). `phase`
 // thins the points so that each one is shown again every 4 ticks, which keeps the line steady without flooding.
-fn glue_line(game: &mut Game<'_>, from: [f64; 3], to: [f64; 3], rgb: [f32; 3], scale: f32, phase: i32, budget: &mut i32) {
-    let len = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
+fn glue_line(
+    game: &mut Game<'_>,
+    from: [f64; 3],
+    to: [f64; 3],
+    rgb: [f32; 3],
+    scale: f32,
+    phase: i32,
+    budget: &mut i32,
+) {
+    let len =
+        ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
     // a point every sixteenth of a block, so the dust reads as one solid line like Create's outline
     let gap = 0.125;
     let n = (len / gap).ceil().max(1.0) as i32;
@@ -8373,17 +10473,36 @@ fn glue_line(game: &mut Game<'_>, from: [f64; 3], to: [f64; 3], rgb: [f32; 3], s
             return;
         }
         let t = f64::from(i) / f64::from(n);
-        let at = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t];
+        let at = [
+            from[0] + (to[0] - from[0]) * t,
+            from[1] + (to[1] - from[1]) * t,
+            from[2] + (to[2] - from[2]) * t,
+        ];
         glue_dust(game, rgb, scale, at);
         *budget -= 1;
     }
 }
 
 // The 12 edges of a box (min and max block, both inside it) as lines, a hair outside the blocks.
-fn glue_outline(game: &mut Game<'_>, b: &GlueBox, rgb: [f32; 3], scale: f32, phase: i32, budget: &mut i32) {
+fn glue_outline(
+    game: &mut Game<'_>,
+    b: &GlueBox,
+    rgb: [f32; 3],
+    scale: f32,
+    phase: i32,
+    budget: &mut i32,
+) {
     let e = 0.01;
-    let lo = [f64::from(b.min[0]) - e, f64::from(b.min[1]) - e, f64::from(b.min[2]) - e];
-    let hi = [f64::from(b.max[0] + 1) + e, f64::from(b.max[1] + 1) + e, f64::from(b.max[2] + 1) + e];
+    let lo = [
+        f64::from(b.min[0]) - e,
+        f64::from(b.min[1]) - e,
+        f64::from(b.min[2]) - e,
+    ];
+    let hi = [
+        f64::from(b.max[0] + 1) + e,
+        f64::from(b.max[1] + 1) + e,
+        f64::from(b.max[2] + 1) + e,
+    ];
     for a in 0..3 {
         let (u, v) = ((a + 1) % 3, (a + 2) % 3);
         for cu in [lo[u], hi[u]] {
@@ -8450,7 +10569,9 @@ fn glue_links(game: &mut Game<'_>, b: &GlueBox, phase: i32, budget: &mut i32) {
 // near the player, the first corner that was marked (brighter), and for a moment after a box is made the links
 // between its blocks (the middle of each face where two blocks of the box touch, shafts and cogwheels included).
 fn glue_fx(game: &mut Game<'_>) {
-    let Some(pl) = game.native_player() else { return };
+    let Some(pl) = game.native_player() else {
+        return;
+    };
     let p = [pl.x, pl.y, pl.z];
     let tick = game.ticks as i32;
     let holding = game.held().map(|h| &*h.item == GLUE_ITEM).unwrap_or(false);
@@ -8475,8 +10596,15 @@ fn glue_fx(game: &mut Game<'_>) {
             ];
             c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
         };
-        let mut boxes: Vec<GlueBox> = glue_boxes_here(game).into_iter().filter(|b| near(b)).collect();
-        boxes.sort_by(|a, b| dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut boxes: Vec<GlueBox> = glue_boxes_here(game)
+            .into_iter()
+            .filter(|b| near(b))
+            .collect();
+        boxes.sort_by(|a, b| {
+            dist(a)
+                .partial_cmp(&dist(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         boxes.truncate(4);
         for b in boxes.iter() {
             glue_outline(game, b, GLUE_PASSIVE, 0.3, tick, &mut budget);
@@ -8486,7 +10614,14 @@ fn glue_fx(game: &mut Game<'_>) {
         if let Some((d, a)) = pending {
             if d == dim {
                 let mut own = 100;
-                glue_outline(game, &GlueBox::new(a, a), GLUE_HIGHLIGHT, 0.55, tick, &mut own);
+                glue_outline(
+                    game,
+                    &GlueBox::new(a, a),
+                    GLUE_HIGHLIGHT,
+                    0.55,
+                    tick,
+                    &mut own,
+                );
             }
         }
     }
@@ -8518,7 +10653,10 @@ fn glue_fx(game: &mut Game<'_>) {
 const BELT_FAIL: [f32; 3] = [0.620, 0.169, 0.169];
 
 fn belt_preview_fx(game: &mut Game<'_>) {
-    let holding = game.held().map(|h| &*h.item == "create:belt_connector").unwrap_or(false);
+    let holding = game
+        .held()
+        .map(|h| &*h.item == "create:belt_connector")
+        .unwrap_or(false);
     if !holding {
         return;
     }
@@ -8531,7 +10669,11 @@ fn belt_preview_fx(game: &mut Game<'_>) {
     let mut aimed: Option<[i32; 3]> = None;
     let mut t = 0.0f64;
     while t < 6.0 {
-        let q = [(o[0] + d[0] * t).floor() as i32, (o[1] + d[1] * t).floor() as i32, (o[2] + d[2] * t).floor() as i32];
+        let q = [
+            (o[0] + d[0] * t).floor() as i32,
+            (o[1] + d[1] * t).floor() as i32,
+            (o[2] + d[2] * t).floor() as i32,
+        ];
         if !is_air(&game.native_block(q)) {
             aimed = Some(q);
             break;
@@ -8540,12 +10682,28 @@ fn belt_preview_fx(game: &mut Game<'_>) {
     }
     let mut budget = 160;
     if let Some(a) = first {
-        glue_outline(game, &GlueBox::new(a, a), GLUE_HIGHLIGHT, 0.55, tick, &mut budget);
+        glue_outline(
+            game,
+            &GlueBox::new(a, a),
+            GLUE_HIGHLIGHT,
+            0.55,
+            tick,
+            &mut budget,
+        );
     }
     let Some(pos) = aimed else { return };
-    let Some((axis, _)) = connector_axis(game, pos) else { return };
+    let Some((axis, _)) = connector_axis(game, pos) else {
+        return;
+    };
     let Some(a) = first else {
-        glue_outline(game, &GlueBox::new(pos, pos), GLUE_PASSIVE, 0.45, tick, &mut budget);
+        glue_outline(
+            game,
+            &GlueBox::new(pos, pos),
+            GLUE_PASSIVE,
+            0.45,
+            tick,
+            &mut budget,
+        );
         return;
     };
     if a == pos {
@@ -8558,7 +10716,10 @@ fn belt_preview_fx(game: &mut Game<'_>) {
         Some((axis_a, _)) => {
             axis_a == axis
                 && delta[axis] == 0
-                && ((delta[1] == 0 && len >= 1 && len <= 19) || (delta[1] != 0 && delta[1].abs() <= 19 && (len == 0 || len == delta[1].abs())))
+                && ((delta[1] == 0 && len >= 1 && len <= 19)
+                    || (delta[1] != 0
+                        && delta[1].abs() <= 19
+                        && (len == 0 || len == delta[1].abs())))
         }
         None => false,
     };
@@ -8578,13 +10739,32 @@ fn belt_preview_fx(game: &mut Game<'_>) {
     let rgb = if ok { GLUE_HIGHLIGHT } else { BELT_FAIL };
     glue_outline(game, &GlueBox::new(a, pos), rgb, 0.55, tick, &mut budget);
     // the line along the belt, from shaft to shaft
-    let c = [f64::from(a[0]) + 0.5, f64::from(a[1]) + 0.5, f64::from(a[2]) + 0.5];
-    let e = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
-    glue_line(game, c, e, if ok { GLUE_LINK } else { BELT_FAIL }, 0.45, tick, &mut budget);
+    let c = [
+        f64::from(a[0]) + 0.5,
+        f64::from(a[1]) + 0.5,
+        f64::from(a[2]) + 0.5,
+    ];
+    let e = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
+    glue_line(
+        game,
+        c,
+        e,
+        if ok { GLUE_LINK } else { BELT_FAIL },
+        0.45,
+        tick,
+        &mut budget,
+    );
 }
 
 fn with_glue<R>(game: &Game<'_>, f: impl FnOnce(&mut GlueStore) -> R) -> Option<R> {
-    let world = game.native_world_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+    let world = game
+        .native_world_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default();
     let mut guard = GLUE.lock().ok()?;
     // the window game may not know the world folder: it then reads the boxes the server side loaded
     let reload = match guard.as_ref() {
@@ -8596,7 +10776,11 @@ fn with_glue<R>(game: &Game<'_>, f: impl FnOnce(&mut GlueStore) -> R) -> Option<
             Some(path) => glue_decode(&std::fs::read_to_string(path).unwrap_or_default()),
             None => Vec::new(),
         };
-        *guard = Some(GlueStore { world, boxes, pending: None });
+        *guard = Some(GlueStore {
+            world,
+            boxes,
+            pending: None,
+        });
     }
     let store = guard.as_mut()?;
     Some(f(store))
@@ -8618,7 +10802,12 @@ fn glue_click(game: &mut Game<'_>, pos: [i32; 3]) {
             let b = GlueBox::new(a, pos);
             let side = |i: usize| b.max[i] - b.min[i] + 1;
             if side(0) > GLUE_MAX_SIDE || side(1) > GLUE_MAX_SIDE || side(2) > GLUE_MAX_SIDE {
-                say(game, &("Super Glue: a box is at most ".to_string() + &GLUE_MAX_SIDE.to_string() + " blocks long, start again"));
+                say(
+                    game,
+                    &("Super Glue: a box is at most ".to_string()
+                        + &GLUE_MAX_SIDE.to_string()
+                        + " blocks long, start again"),
+                );
                 return;
             }
             let _ = with_glue(game, |g| g.boxes.push((dim.clone(), b)));
@@ -8656,7 +10845,14 @@ fn glue_click(game: &mut Game<'_>, pos: [i32; 3]) {
 // The glue boxes of this dimension.
 fn glue_boxes_here(game: &Game<'_>) -> Vec<GlueBox> {
     let dim = game.dim.id().to_string();
-    with_glue(game, |g| g.boxes.iter().filter(|(d, _)| *d == dim).map(|(_, b)| *b).collect()).unwrap_or_default()
+    with_glue(game, |g| {
+        g.boxes
+            .iter()
+            .filter(|(d, _)| *d == dim)
+            .map(|(_, b)| *b)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 // Glue boxes whose blocks have been broken go with them: a box that holds fewer than two blocks glues nothing.
@@ -8679,7 +10875,9 @@ fn glue_prune(game: &mut Game<'_>, player: [f64; 3]) {
             f64::from(b.min[1] + b.max[1]) / 2.0,
             f64::from(b.min[2] + b.max[2]) / 2.0,
         ];
-        let d2 = (mid[0] - player[0]).powi(2) + (mid[1] - player[1]).powi(2) + (mid[2] - player[2]).powi(2);
+        let d2 = (mid[0] - player[0]).powi(2)
+            + (mid[1] - player[1]).powi(2)
+            + (mid[2] - player[2]).powi(2);
         if d2 > 20.0 * 20.0 {
             continue;
         }
@@ -8708,7 +10906,10 @@ fn glue_prune(game: &mut Game<'_>, player: [f64; 3]) {
             let n = map.entry(*k).or_insert(0);
             *n += 1;
             if *n >= 3 {
-                dead.push(GlueBox { min: [k[0], k[1], k[2]], max: [k[3], k[4], k[5]] });
+                dead.push(GlueBox {
+                    min: [k[0], k[1], k[2]],
+                    max: [k[3], k[4], k[5]],
+                });
             }
         }
         map.retain(|_, n| *n < 3);
@@ -8717,7 +10918,9 @@ fn glue_prune(game: &mut Game<'_>, player: [f64; 3]) {
         return;
     }
     let dim = game.dim.id().to_string();
-    let _ = with_glue(game, |g| g.boxes.retain(|(d, b)| !(*d == dim && dead.contains(b))));
+    let _ = with_glue(game, |g| {
+        g.boxes.retain(|(d, b)| !(*d == dim && dead.contains(b)))
+    });
     glue_save(game);
 }
 
@@ -8790,9 +10993,14 @@ fn glue_take(game: &mut Game<'_>, pos: [i32; 3], carried: &HashSet<[i32; 3]>) ->
     if taken.is_empty() {
         return Vec::new();
     }
-    let _ = with_glue(game, |g| g.boxes.retain(|(d, b)| !(*d == dim && taken.contains(b))));
+    let _ = with_glue(game, |g| {
+        g.boxes.retain(|(d, b)| !(*d == dim && taken.contains(b)))
+    });
     glue_save(game);
-    taken.iter().map(|b| b.moved([-pos[0], -pos[1], -pos[2]])).collect()
+    taken
+        .iter()
+        .map(|b| b.moved([-pos[0], -pos[1], -pos[2]]))
+        .collect()
 }
 
 fn glue_boxes_encode(list: &[GlueBox]) -> String {
@@ -8815,9 +11023,15 @@ fn glue_boxes_encode(list: &[GlueBox]) -> String {
 fn glue_boxes_decode(text: &str) -> Vec<GlueBox> {
     let mut out = Vec::new();
     for part in text.split(';') {
-        let nums: Vec<i32> = part.split(',').filter_map(|s| s.parse::<i32>().ok()).collect();
+        let nums: Vec<i32> = part
+            .split(',')
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
         if nums.len() == 6 {
-            out.push(GlueBox { min: [nums[0], nums[1], nums[2]], max: [nums[3], nums[4], nums[5]] });
+            out.push(GlueBox {
+                min: [nums[0], nums[1], nums[2]],
+                max: [nums[3], nums[4], nums[5]],
+            });
         }
     }
     out
@@ -8833,7 +11047,8 @@ fn glue_give_back(game: &mut Game<'_>, pos: [i32; 3], axis: usize, gl: &str, ang
     let dim = game.dim.id().to_string();
     let _ = with_glue(game, |g| {
         for b in &list {
-            g.boxes.push((dim.clone(), b.turned(axis, turns).moved(pos)));
+            g.boxes
+                .push((dim.clone(), b.turned(axis, turns).moved(pos)));
         }
     });
     glue_save(game);
@@ -8845,8 +11060,16 @@ fn glued(boxes: &[GlueBox], a: [i32; 3], b: [i32; 3]) -> bool {
 }
 
 // Finds the blocks to carry: the front block, what is glued to it, and sails and wool touching their kind.
-fn bearing_collect(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Result<(Vec<Moved>, i32), String> {
-    let anchor = [pos[0] + me.front[0], pos[1] + me.front[1], pos[2] + me.front[2]];
+fn bearing_collect(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    me: &Node,
+) -> Result<(Vec<Moved>, i32), String> {
+    let anchor = [
+        pos[0] + me.front[0],
+        pos[1] + me.front[1],
+        pos[2] + me.front[2],
+    ];
     let boxes = glue_boxes_here(game);
     let mut found: Vec<Moved> = Vec::new();
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
@@ -8857,9 +11080,13 @@ fn bearing_collect(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Result<(Vec
     while i < queue.len() {
         let p = queue[i];
         i += 1;
-        let Some(name) = movable_name(game, p) else { continue };
+        let Some(name) = movable_name(game, p) else {
+            continue;
+        };
         if found.len() >= BEARING_MAX_BLOCKS {
-            return Err("more than ".to_string() + &BEARING_MAX_BLOCKS.to_string() + " blocks are stuck together");
+            return Err("more than ".to_string()
+                + &BEARING_MAX_BLOCKS.to_string()
+                + " blocks are stuck together");
         }
         // the whole block state, as the addon keeps it: every property the block has
         let mut props: Vec<(String, String)> = Vec::new();
@@ -8873,7 +11100,11 @@ fn bearing_collect(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Result<(Vec
         if sail {
             sails += 1;
         }
-        found.push(Moved { at: [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]], name, props });
+        found.push(Moved {
+            at: [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]],
+            name,
+            props,
+        });
         for a in 0..3 {
             for d in [-1, 1] {
                 let mut q = p;
@@ -8902,7 +11133,9 @@ fn bearing_collect(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Result<(Vec
 }
 
 fn carried_set(pos: [i32; 3], list: &[Moved]) -> HashSet<[i32; 3]> {
-    list.iter().map(|m| [pos[0] + m.at[0], pos[1] + m.at[1], pos[2] + m.at[2]]).collect()
+    list.iter()
+        .map(|m| [pos[0] + m.at[0], pos[1] + m.at[1], pos[2] + m.at[2]])
+        .collect()
 }
 
 fn get_bes(n: &Compound) -> Compound {
@@ -8956,11 +11189,19 @@ fn bearing_clear(nbt: &mut Compound) {
     put_int(nbt, "stl", 0);
     put_int(nbt, "psb", 0);
     put_text(nbt, "crk", "");
+    put_int(nbt, "dis", 0);
     put_f32(nbt, "ang", 0.0);
 }
 
 // Sets the carried blocks down at the nearest right angle. A spot that is taken gets the item instead.
-fn bearing_place_back(game: &mut Game<'_>, pos: [i32; 3], axis: usize, cb: &str, ang: f32, bes: &Compound) -> usize {
+fn bearing_place_back(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    axis: usize,
+    cb: &str,
+    ang: f32,
+    bes: &Compound,
+) -> usize {
     let list = moved_decode(cb);
     let turns = (((ang / 90.0).round() as i32) * HANDED).rem_euclid(4);
     let dim = game.dim.id().to_string();
@@ -8976,18 +11217,26 @@ fn bearing_place_back(game: &mut Game<'_>, pos: [i32; 3], axis: usize, cb: &str,
                     game.native_set_block_property(p, &k, &v);
                 }
                 // the data it had, put back at its new place
-                if let Some(Tag::Compound(saved)) = bes.get(&JavaString::from(i.to_string().as_str())) {
+                if let Some(Tag::Compound(saved)) =
+                    bes.get(&JavaString::from(i.to_string().as_str()))
+                {
                     let mut c = saved.clone();
                     c.insert(JavaString::from("x"), Tag::Int(p[0]));
                     c.insert(JavaString::from("y"), Tag::Int(p[1]));
                     c.insert(JavaString::from("z"), Tag::Int(p[2]));
-                    if let Some((_, be)) = horizon_client::save::decode_block_entity(&Tag::Compound(c)) {
+                    if let Some((_, be)) =
+                        horizon_client::save::decode_block_entity(&Tag::Compound(c))
+                    {
                         game.world.block_entities.insert((p[0], p[1], p[2]), be);
                     }
                 }
             }
             _ => {
-                let at = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.5, f64::from(p[2]) + 0.5];
+                let at = [
+                    f64::from(p[0]) + 0.5,
+                    f64::from(p[1]) + 0.5,
+                    f64::from(p[2]) + 0.5,
+                ];
                 game.spawn_item(stack_of(&m.name, 1), at, [0.0, 0.1, 0.0], 10);
             }
         }
@@ -9010,7 +11259,9 @@ fn bearing_assembled(game: &mut Game<'_>, me: &Node, count: usize, sails: i32) {
 
 // Stops a running bearing from outside its own tick (a right-click, or the bearing being broken).
 fn bearing_release(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
-    let Some(me) = node_at(game, pos) else { return false };
+    let Some(me) = node_at(game, pos) else {
+        return false;
+    };
     let state = game.native_with_mod_block_entity(pos, |e| {
         (
             get_int(&e.nbt, "run", 0),
@@ -9021,11 +11272,14 @@ fn bearing_release(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
             get_bes(&e.nbt),
         )
     });
-    let Some((run, cb, ang, gl, sp, mut bes)) = state else { return false };
+    let Some((run, cb, ang, gl, sp, mut bes)) = state else {
+        return false;
+    };
     if run != 1 {
         return false;
     }
     psi_detach(game, pos, &mut bes);
+    pfi_detach(game, pos, &mut bes);
     supports_clear(game, &sp);
     platforms_clear(game, pos);
     let count = bearing_place_back(game, pos, me.axis, &cb, ang, &bes);
@@ -9035,7 +11289,11 @@ fn bearing_release(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     });
     game.native_block_entity_sync(pos);
     sfx(game, "create:contraption_disassemble", pos, 0.6, 1.0);
-    bearing_said(game, &me, &("put down ".to_string() + &count.to_string() + " blocks"));
+    bearing_said(
+        game,
+        &me,
+        &("put down ".to_string() + &count.to_string() + " blocks"),
+    );
     true
 }
 
@@ -9064,7 +11322,14 @@ fn bearing_toggle(game: &mut Game<'_>, pos: [i32; 3]) {
 
 // Each tick of a bearing: the angle adds up while it runs, and a mechanical bearing starts (when it
 // begins to turn) or stops (when it ends its turning) its contraption.
-fn bearing_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, old: f32, speed: f32) {
+fn bearing_tick(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    old: f32,
+    speed: f32,
+) {
     let run = get_int(nbt, "run", 0) == 1;
     // Create's context.stall: a drill or saw that is breaking a block, or a plate at a storage interface
     // that is still moving items, holds the contraption still; the shaft behind keeps its speed.
@@ -9084,7 +11349,7 @@ fn bearing_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
     }
     platform_strays(game);
     if run {
-        let transferring = psi_drive(game, pos, nbt, me);
+        let transferring = psi_drive(game, pos, nbt, me) | pfi_drive(game, pos, nbt, me);
         let breaking = actors_drive(game, pos, nbt, me, speed);
         let hold = transferring || breaking;
         if hold != stalled {
@@ -9118,6 +11383,7 @@ fn bearing_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
         let ang = get_f32(nbt, "ang");
         let mut bes = get_bes(nbt);
         psi_detach(game, pos, &mut bes);
+        pfi_detach(game, pos, &mut bes);
         supports_clear(game, &sp);
         platforms_clear(game, pos);
         let count = bearing_place_back(game, pos, me.axis, &cb, ang, &bes);
@@ -9125,10 +11391,13 @@ fn bearing_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
         bearing_clear(nbt);
         game.native_block_entity_sync(pos);
         sfx(game, "create:contraption_disassemble", pos, 0.6, 1.0);
-        bearing_said(game, me, &("put down ".to_string() + &count.to_string() + " blocks"));
+        bearing_said(
+            game,
+            me,
+            &("put down ".to_string() + &count.to_string() + " blocks"),
+        );
     }
 }
-
 
 // ---- standing on a contraption ----
 // The server keeps an invisible support block under each player who stands on a carried block of a
@@ -9166,7 +11435,10 @@ fn over_top(blocks: &[[i32; 3]], angle: f64, feet: [f64; 3], origin: [i32; 3]) -
 fn cells_decode(text: &str) -> Vec<[i32; 3]> {
     let mut out = Vec::new();
     for part in text.split(';') {
-        let n: Vec<i32> = part.split(',').filter_map(|s| s.parse::<i32>().ok()).collect();
+        let n: Vec<i32> = part
+            .split(',')
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
         if n.len() == 3 {
             out.push([n[0], n[1], n[2]]);
         }
@@ -9199,15 +11471,31 @@ fn supports_clear(game: &mut Game<'_>, sp: &str) {
 }
 
 // Server side, each tick of a running bearing: a support under every player standing on its blocks.
-fn bearing_supports(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, enabled: bool) {
+fn bearing_supports(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    enabled: bool,
+) {
     if me.axis != 1 {
         return;
     }
     let dim = game.dim.id().to_string();
     let mut feet: Vec<[f64; 3]> = Vec::new();
     for p in game.native_server_players() {
-        let d = [p.position[0] - f64::from(pos[0]), p.position[1] - f64::from(pos[1]), p.position[2] - f64::from(pos[2])];
-        if enabled && p.dimension == dim && p.game_mode != 3 && d[0].abs() < SUPPORT_REACH && d[1].abs() < SUPPORT_REACH && d[2].abs() < SUPPORT_REACH {
+        let d = [
+            p.position[0] - f64::from(pos[0]),
+            p.position[1] - f64::from(pos[1]),
+            p.position[2] - f64::from(pos[2]),
+        ];
+        if enabled
+            && p.dimension == dim
+            && p.game_mode != 3
+            && d[0].abs() < SUPPORT_REACH
+            && d[1].abs() < SUPPORT_REACH
+            && d[2].abs() < SUPPORT_REACH
+        {
             feet.push(p.position);
         }
     }
@@ -9217,7 +11505,10 @@ fn bearing_supports(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: 
     }
     let mut want: Vec<[i32; 3]> = Vec::new();
     if !feet.is_empty() {
-        let blocks: Vec<[i32; 3]> = moved_decode(&get_text(nbt, "cb")).iter().map(|m| m.at).collect();
+        let blocks: Vec<[i32; 3]> = moved_decode(&get_text(nbt, "cb"))
+            .iter()
+            .map(|m| m.at)
+            .collect();
         let ang = f64::from(get_f32(nbt, "ang"));
         for f in &feet {
             if let Some(top) = over_top(&blocks, ang, *f, pos) {
@@ -9250,7 +11541,6 @@ fn bearing_supports(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: 
     }
     put_text(nbt, "bsup", &cells_encode(&held));
 }
-
 
 // ---- solid platforms: invisible shulkers on the carried blocks near a player ----
 const PLATFORM_NAME: &str = "create_platform";
@@ -9290,7 +11580,10 @@ fn platforms_clear(game: &mut Game<'_>, pos: [i32; 3]) {
 // Shulkers of ours that nobody keeps (the game closed while they stood): they were saved with the world.
 fn platform_strays(game: &mut Game<'_>) {
     let tracked: HashSet<u32> = match PLATS.lock() {
-        Ok(g) => g.as_ref().map(|m| m.values().flat_map(|h| h.values().copied()).collect()).unwrap_or_default(),
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.values().flat_map(|h| h.values().copied()).collect())
+            .unwrap_or_default(),
         Err(_) => return,
     };
     for m in game.mobs.iter_mut() {
@@ -9310,8 +11603,17 @@ fn bearing_platforms(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me:
     let dim = game.dim.id().to_string();
     let mut feet: Vec<[f64; 3]> = Vec::new();
     for p in game.native_server_players() {
-        let d = [p.position[0] - f64::from(pos[0]), p.position[1] - f64::from(pos[1]), p.position[2] - f64::from(pos[2])];
-        if p.dimension == dim && p.game_mode != 3 && d[0].abs() < SUPPORT_REACH && d[1].abs() < SUPPORT_REACH && d[2].abs() < SUPPORT_REACH {
+        let d = [
+            p.position[0] - f64::from(pos[0]),
+            p.position[1] - f64::from(pos[1]),
+            p.position[2] - f64::from(pos[2]),
+        ];
+        if p.dimension == dim
+            && p.game_mode != 3
+            && d[0].abs() < SUPPORT_REACH
+            && d[1].abs() < SUPPORT_REACH
+            && d[2].abs() < SUPPORT_REACH
+        {
             feet.push(p.position);
         }
     }
@@ -9319,10 +11621,18 @@ fn bearing_platforms(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me:
     if !feet.is_empty() {
         let list = moved_decode(&get_text(nbt, "cb"));
         let ang = f64::from(get_f32(nbt, "ang"));
-        let c = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+        let c = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
         let mut scored: Vec<(f64, usize, [f64; 3])> = Vec::new();
         for (i, m) in list.iter().enumerate() {
-            let v = rot_about([f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])], me.axis, ang);
+            let v = rot_about(
+                [f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])],
+                me.axis,
+                ang,
+            );
             let center = [c[0] + v[0], c[1] + v[1], c[2] + v[2]];
             let mut best = f64::MAX;
             for f in &feet {
@@ -9338,14 +11648,21 @@ fn bearing_platforms(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me:
         want = scored.into_iter().map(|(_, i, p)| (i, p)).collect();
     }
     let mut have: HashMap<usize, u32> = match PLATS.lock() {
-        Ok(g) => g.as_ref().and_then(|m| m.get(&pos).cloned()).unwrap_or_default(),
+        Ok(g) => g
+            .as_ref()
+            .and_then(|m| m.get(&pos).cloned())
+            .unwrap_or_default(),
         Err(_) => HashMap::new(),
     };
     if want.is_empty() && have.is_empty() {
         return true;
     }
     let wanted: HashSet<usize> = want.iter().map(|w| w.0).collect();
-    let gone: Vec<usize> = have.keys().filter(|k| !wanted.contains(k)).copied().collect();
+    let gone: Vec<usize> = have
+        .keys()
+        .filter(|k| !wanted.contains(k))
+        .copied()
+        .collect();
     for k in gone {
         if let Some(id) = have.remove(&k) {
             game.native_remove_mob(&dim, id);
@@ -9389,7 +11706,6 @@ fn bearing_platforms(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me:
     }
     ok
 }
-
 
 // ---- the portable storage interface ----
 // As in Java (PortableStorageInterfaceBlockEntity and PortableStorageInterfaceMovement of the jar): an
@@ -9481,7 +11797,9 @@ fn psi_store(bes: &mut Compound, inv: &[(usize, String, Vec<Option<ItemStack>>)]
 
 // What the interface of the world changed since the slots were last made equal goes into the chests.
 fn psi_flush(game: &mut Game<'_>, link: &mut PsiLink, bes: &mut Compound) -> bool {
-    let Some(cur) = game.native_with_mod_block_entity(link.s, |e| e.items.clone()) else { return false };
+    let Some(cur) = game.native_with_mod_block_entity(link.s, |e| e.items.clone()) else {
+        return false;
+    };
     if cur == link.last {
         return false;
     }
@@ -9502,38 +11820,55 @@ fn psi_flush(game: &mut Game<'_>, link: &mut PsiLink, bes: &mut Compound) -> boo
 }
 
 // The chests show in the interface of the world; what was lying in its slots goes into the chests, or out on the ground.
-fn psi_connect(game: &mut Game<'_>, bpos: [i32; 3], s: [i32; 3], dist: i32, bes: &mut Compound, list: &[Moved]) -> Option<PsiLink> {
+fn psi_connect(
+    game: &mut Game<'_>,
+    bpos: [i32; 3],
+    s: [i32; 3],
+    dist: i32,
+    bes: &mut Compound,
+    list: &[Moved],
+) -> Option<PsiLink> {
     let mut inv = psi_inventories(bes, list);
-    let strays: Option<(Vec<Option<ItemStack>>, Vec<ItemStack>)> = game.native_with_mod_block_entity(s, |e| {
-        let n = e.items.len();
-        let mut left: Vec<ItemStack> = Vec::new();
-        let mut i = 0;
-        for one in inv.iter_mut() {
-            for slot in one.2.iter_mut() {
-                if i >= n {
-                    break;
-                }
-                if let Some(st) = e.items[i].take() {
-                    if slot.is_none() {
-                        *slot = Some(st);
-                    } else {
-                        left.push(st);
+    let strays: Option<(Vec<Option<ItemStack>>, Vec<ItemStack>)> = game
+        .native_with_mod_block_entity(s, |e| {
+            let n = e.items.len();
+            let mut left: Vec<ItemStack> = Vec::new();
+            let mut i = 0;
+            for one in inv.iter_mut() {
+                for slot in one.2.iter_mut() {
+                    if i >= n {
+                        break;
                     }
+                    if let Some(st) = e.items[i].take() {
+                        if slot.is_none() {
+                            *slot = Some(st);
+                        } else {
+                            left.push(st);
+                        }
+                    }
+                    e.items[i] = slot.clone();
+                    i += 1;
                 }
-                e.items[i] = slot.clone();
-                i += 1;
             }
-        }
-        put_int(&mut e.nbt, "con", 1);
-        put_int(&mut e.nbt, "dstq", dist);
-        (e.items.clone(), left)
-    });
+            put_int(&mut e.nbt, "con", 1);
+            put_int(&mut e.nbt, "dstq", dist);
+            (e.items.clone(), left)
+        });
     let (last, left) = strays?;
-    let at = [f64::from(s[0]) + 0.5, f64::from(s[1]) + 1.0, f64::from(s[2]) + 0.5];
+    let at = [
+        f64::from(s[0]) + 0.5,
+        f64::from(s[1]) + 1.0,
+        f64::from(s[2]) + 0.5,
+    ];
     for st in left {
         game.spawn_item(st, at, [0.0, 0.1, 0.0], 10);
     }
-    let link = PsiLink { s, inv, last, miss: 0 };
+    let link = PsiLink {
+        s,
+        inv,
+        last,
+        miss: 0,
+    };
     let all = vec![true; link.inv.len()];
     psi_store(bes, &link.inv, &all);
     game.native_block_entity_sync(s);
@@ -9559,7 +11894,8 @@ fn psi_detach(game: &mut Game<'_>, bpos: [i32; 3], bes: &mut Compound) {
     let mut mine: Vec<(([i32; 3], usize), PsiLink)> = Vec::new();
     if let Ok(mut g) = PSI_LINKS.lock() {
         if let Some(map) = g.as_mut() {
-            let keys: Vec<([i32; 3], usize)> = map.keys().filter(|k| k.0 == bpos).copied().collect();
+            let keys: Vec<([i32; 3], usize)> =
+                map.keys().filter(|k| k.0 == bpos).copied().collect();
             for k in keys {
                 if let Some(l) = map.remove(&k) {
                     mine.push((k, l));
@@ -9585,22 +11921,38 @@ fn psi_find(game: &mut Game<'_>, centre: [f64; 3], face: [f64; 3]) -> Option<([i
         }
     }
     d[axis] = if face[axis] < 0.0 { -1 } else { 1 };
-    let off = [face[0] - f64::from(d[0]), face[1] - f64::from(d[1]), face[2] - f64::from(d[2])];
+    let off = [
+        face[0] - f64::from(d[0]),
+        face[1] - f64::from(d[1]),
+        face[2] - f64::from(d[2]),
+    ];
     if (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt() > 0.5 {
         return None;
     }
-    let look = [centre[0] + face[0] * PSI_LOOK, centre[1] + face[1] * PSI_LOOK, centre[2] + face[2] * PSI_LOOK];
-    let p = [look[0].floor() as i32, look[1].floor() as i32, look[2].floor() as i32];
+    let look = [
+        centre[0] + face[0] * PSI_LOOK,
+        centre[1] + face[1] * PSI_LOOK,
+        centre[2] + face[2] * PSI_LOOK,
+    ];
+    let p = [
+        look[0].floor() as i32,
+        look[1].floor() as i32,
+        look[2].floor() as i32,
+    ];
     for i in 0..2 {
         let q = [p[0] + d[0] * i, p[1] + d[1] * i, p[2] + d[2] * i];
         if game.native_block(q) != PSI_BLOCK {
             continue;
         }
-        let back = game.native_block_property(q, "facing").and_then(|v| parse_dir(&v));
+        let back = game
+            .native_block_property(q, "facing")
+            .and_then(|v| parse_dir(&v));
         if back != Some(neg(d)) {
             continue;
         }
-        let powered = game.native_with_mod_block_entity(q, |e| get_int(&e.nbt, "pw", 0)).unwrap_or(1);
+        let powered = game
+            .native_with_mod_block_entity(q, |e| get_int(&e.nbt, "pw", 0))
+            .unwrap_or(1);
         if powered != 0 {
             continue;
         }
@@ -9622,7 +11974,10 @@ fn psi_find(game: &mut Game<'_>, centre: [f64; 3], face: [f64; 3]) -> Option<([i
 fn psi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) -> bool {
     let text = get_text(nbt, "cb");
     let have = match PSI_LINKS.lock() {
-        Ok(g) => g.as_ref().map(|m| m.keys().any(|k| k.0 == pos)).unwrap_or(false),
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.keys().any(|k| k.0 == pos))
+            .unwrap_or(false),
         Err(_) => false,
     };
     let was = !get_text(nbt, "psx").is_empty();
@@ -9633,7 +11988,11 @@ fn psi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) 
     let mut bumped = false;
     let list = moved_decode(&text);
     let ang = f64::from(get_f32(nbt, "ang"));
-    let c = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let c = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     let mut bes = get_bes(nbt);
     let mut changed = false;
     // the pairs of this bearing, taken out to work on them
@@ -9653,11 +12012,28 @@ fn psi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) 
         if m.name != PSI_BLOCK {
             continue;
         }
-        let Some(f) = m.props.iter().find(|(k, _)| k == "facing").and_then(|(_, v)| parse_dir(v)) else { continue };
-        let v = rot_about([f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])], me.axis, ang);
+        let Some(f) = m
+            .props
+            .iter()
+            .find(|(k, _)| k == "facing")
+            .and_then(|(_, v)| parse_dir(v))
+        else {
+            continue;
+        };
+        let v = rot_about(
+            [f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])],
+            me.axis,
+            ang,
+        );
         let centre = [c[0] + v[0], c[1] + v[1], c[2] + v[2]];
-        let face = rot_about([f64::from(f[0]), f64::from(f[1]), f64::from(f[2])], me.axis, ang);
-        let Some((q, dist)) = psi_find(game, centre, face) else { continue };
+        let face = rot_about(
+            [f64::from(f[0]), f64::from(f[1]), f64::from(f[2])],
+            me.axis,
+            ang,
+        );
+        let Some((q, dist)) = psi_find(game, centre, face) else {
+            continue;
+        };
         seen.push(idx);
         match mine.iter().position(|(i, _)| *i == idx) {
             Some(at) if mine[at].1.s == q => {
@@ -9689,7 +12065,9 @@ fn psi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) 
         if !seen.contains(&idx) {
             link.miss += 1;
         }
-        let powered = game.native_with_mod_block_entity(link.s, |e| get_int(&e.nbt, "pw", 0)).unwrap_or(1);
+        let powered = game
+            .native_with_mod_block_entity(link.s, |e| get_int(&e.nbt, "pw", 0))
+            .unwrap_or(1);
         if link.miss >= 2 || powered != 0 {
             psi_disconnect(game, &mut link, &mut bes);
             changed = true;
@@ -9712,7 +12090,9 @@ fn psi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) 
     let mut psx = psx_decode(&get_text(nbt, "psx"));
     let linked: Vec<usize> = keep.iter().map(|(i, _)| *i).collect();
     for (i, link) in &keep {
-        let dist = game.native_with_mod_block_entity(link.s, |e| get_int(&e.nbt, "dstq", 0)).unwrap_or(0);
+        let dist = game
+            .native_with_mod_block_entity(link.s, |e| get_int(&e.nbt, "dstq", 0))
+            .unwrap_or(0);
         match psx.iter_mut().find(|e| e.0 == *i) {
             Some(e) => {
                 e.1 = (e.1 + 1).min(4);
@@ -9764,7 +12144,10 @@ fn psx_encode(list: &[(usize, i32, i32)]) -> String {
 fn psx_decode(text: &str) -> Vec<(usize, i32, i32)> {
     let mut out = Vec::new();
     for part in text.split(';') {
-        let n: Vec<i32> = part.split(',').filter_map(|s| s.parse::<i32>().ok()).collect();
+        let n: Vec<i32> = part
+            .split(',')
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
         if n.len() == 3 && n[0] >= 0 {
             out.push((n[0] as usize, n[1], n[2]));
         }
@@ -9790,7 +12173,10 @@ fn psi_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     let mut changed = false;
     // saved while engaged: the chests kept their own copy, so what lies here is only a copy of it
     let linked = match PSI_LINKS.lock() {
-        Ok(g) => g.as_ref().map(|m| m.values().any(|l| l.s == pos)).unwrap_or(false),
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.values().any(|l| l.s == pos))
+            .unwrap_or(false),
         Err(_) => false,
     };
     if con == 1 && !linked {
@@ -9820,11 +12206,21 @@ fn psi_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 }
 
 // The plates of an interface of the world: a middle and a top, run out along the facing.
-fn psi_submit(game: &Game<'_>, state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let Some(value) = game.native_block_state_property(state, "facing") else { return };
+fn psi_submit(
+    game: &Game<'_>,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
     let f = value.to_string();
     let Some(front) = parse_dir(&f) else { return };
-    let out = psi_out(get_int(&entity.nbt, "exq", 0), get_int(&entity.nbt, "dstq", 0));
+    let out = psi_out(
+        get_int(&entity.nbt, "exq", 0),
+        get_int(&entity.nbt, "dstq", 0),
+    );
     let middle = if get_int(&entity.nbt, "pw", 0) == 1 {
         "create:portable_storage_interface_middle_powered_part"
     } else {
@@ -9838,18 +12234,32 @@ fn psi_submit(game: &Game<'_>, state: BlockStateId, entity: &ModBlockEntity, dra
 }
 
 // The middle runs out half as far as the top, as the two parts of a piston.
-fn psi_plates(game: &Game<'_>, draw: &mut BlockEntityDraw, facing: &str, front: [i32; 3], middle: &str, out: f32) {
+fn psi_plates(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    facing: &str,
+    front: [i32; 3],
+    middle: &str,
+    out: f32,
+) {
     let step = [front[0] as f32, front[1] as f32, front[2] as f32];
     draw.push();
-    draw.translate([step[0] * out * 0.5, step[1] * out * 0.5, step[2] * out * 0.5]);
+    draw.translate([
+        step[0] * out * 0.5,
+        step[1] * out * 0.5,
+        step[2] * out * 0.5,
+    ]);
     game.native_draw_block(draw, middle, &[("facing", facing)]);
     draw.pop();
     draw.push();
     draw.translate([step[0] * out, step[1] * out, step[2] * out]);
-    game.native_draw_block(draw, "create:portable_storage_interface_top_part", &[("facing", facing)]);
+    game.native_draw_block(
+        draw,
+        "create:portable_storage_interface_top_part",
+        &[("facing", facing)],
+    );
     draw.pop();
 }
-
 
 // ---- drills and saws on a contraption ----
 // As in Java (BlockBreakingMovementBehaviour, DrillMovementBehaviour and SawMovementBehaviour of the jar):
@@ -9907,14 +12317,31 @@ fn no_collision(name: &str) -> bool {
         || n.ends_with("mushroom")
         || matches!(
             n,
-            "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "cornflower" | "lily_of_the_valley"
-                | "oxeye_daisy" | "dead_bush" | "sugar_cane" | "lever" | "redstone_wire" | "tripwire" | "cobweb" | "fire"
+            "dandelion"
+                | "poppy"
+                | "blue_orchid"
+                | "allium"
+                | "azure_bluet"
+                | "cornflower"
+                | "lily_of_the_valley"
+                | "oxeye_daisy"
+                | "dead_bush"
+                | "sugar_cane"
+                | "lever"
+                | "redstone_wire"
+                | "tripwire"
+                | "cobweb"
+                | "fire"
         )
 }
 
 fn falling_block(name: &str) -> bool {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
-    n.ends_with("sand") || n == "gravel" || n.ends_with("concrete_powder") || n.ends_with("anvil") || n == "dragon_egg"
+    n.ends_with("sand")
+        || n == "gravel"
+        || n.ends_with("concrete_powder")
+        || n.ends_with("anvil")
+        || n == "dragon_egg"
 }
 
 // canBreak: not air, a liquid or unbreakable; a drill also needs a collision shape, a saw needs a log.
@@ -9922,7 +12349,13 @@ fn actor_can_break(game: &mut Game<'_>, p: [i32; 3], saw: bool) -> bool {
     let state = game.world.block(p[0], p[1], p[2]);
     let facts = game.res.facts().get(state).clone();
     let name = facts.name.to_string();
-    if is_air(&name) || facts.hardness < 0.0 || matches!(name.as_str(), "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column") {
+    if is_air(&name)
+        || facts.hardness < 0.0
+        || matches!(
+            name.as_str(),
+            "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+        )
+    {
         return false;
     }
     if saw {
@@ -9944,7 +12377,11 @@ fn bes_insert(bes: &mut Compound, list: &[Moved], stack: ItemStack) -> Option<It
             }
             match slot {
                 Some(have) => {
-                    if have.item == left.item && have.damage == left.damage && have.extra == left.extra && have.count < 64 {
+                    if have.item == left.item
+                        && have.damage == left.damage
+                        && have.extra == left.extra
+                        && have.count < 64
+                    {
                         let put = (64 - have.count).min(left.count);
                         have.count += put;
                         left.count -= put;
@@ -10021,7 +12458,10 @@ fn tree_blocks(game: &mut Game<'_>, start: [i32; 3]) -> Vec<[i32; 3]> {
             if !nm.ends_with("_leaves") {
                 continue;
             }
-            let dist = game.native_block_property(q, "distance").and_then(|v| v.to_string().parse::<i32>().ok()).unwrap_or(here + 1);
+            let dist = game
+                .native_block_property(q, "distance")
+                .and_then(|v| v.to_string().parse::<i32>().ok())
+                .unwrap_or(here + 1);
             if dist == here + 1 && dist <= 7 {
                 depth.insert(q, dist);
                 leaves.push(q);
@@ -10034,7 +12474,14 @@ fn tree_blocks(game: &mut Game<'_>, start: [i32; 3]) -> Vec<[i32; 3]> {
 }
 
 // Breaks one block for an actor: its drops go into the chests of the contraption, else into the world.
-fn actor_destroy(game: &mut Game<'_>, p: [i32; 3], bes: &mut Compound, list: &[Moved], into_chests: bool, fx: bool) {
+fn actor_destroy(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    bes: &mut Compound,
+    list: &[Moved],
+    into_chests: bool,
+    fx: bool,
+) {
     let state = game.world.block(p[0], p[1], p[2]);
     let drops = game.block_loot_at(p, state, None);
     let dim = game.dim.id().to_string();
@@ -10048,14 +12495,17 @@ fn actor_destroy(game: &mut Game<'_>, p: [i32; 3], bes: &mut Compound, list: &[M
             if &*d.item == "minecraft:air" {
                 continue;
             }
-            let rest = if into_chests { bes_insert(bes, list, d) } else { Some(d) };
+            let rest = if into_chests {
+                bes_insert(bes, list, d)
+            } else {
+                Some(d)
+            };
             if let Some(r) = rest {
                 game.pop_resource(p, r);
             }
         }
     }
 }
-
 
 // ---- the mechanical harvester: a contraption actor that cuts what is ripe in the cell it comes to ----
 
@@ -10065,14 +12515,24 @@ fn harvest_plain(name: &str) -> String {
 
 // CropBlock in Java.
 fn harvest_crop_block(n: &str) -> bool {
-    matches!(n, "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop")
+    matches!(
+        n,
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop"
+    )
 }
 
 // GrowingPlantBlock in Java.
 fn harvest_growing(n: &str) -> bool {
     matches!(
         n,
-        "kelp" | "kelp_plant" | "weeping_vines" | "weeping_vines_plant" | "twisting_vines" | "twisting_vines_plant" | "cave_vines" | "cave_vines_plant"
+        "kelp"
+            | "kelp_plant"
+            | "weeping_vines"
+            | "weeping_vines_plant"
+            | "twisting_vines"
+            | "twisting_vines_plant"
+            | "cave_vines"
+            | "cave_vines_plant"
     )
 }
 
@@ -10126,8 +12586,18 @@ fn harvest_open(name: &str, n: &str) -> bool {
 
 fn harvest_age(game: &mut Game<'_>, p: [i32; 3], name: &str) -> Option<(u32, u32)> {
     let st = game.world.block(p[0], p[1], p[2]);
-    let v = game.native_block_state_property(st, "age").map(|a| a.to_string())?.parse::<u32>().ok()?;
-    let max = game.pack.assets.registry.property_values(name, "age").len().saturating_sub(1) as u32;
+    let v = game
+        .native_block_state_property(st, "age")
+        .map(|a| a.to_string())?
+        .parse::<u32>()
+        .ok()?;
+    let max = game
+        .pack
+        .assets
+        .registry
+        .property_values(name, "age")
+        .len()
+        .saturating_sub(1) as u32;
     Some((v, max))
 }
 
@@ -10184,7 +12654,13 @@ fn harvest_seed(n: &str) -> String {
 
 // visitNewPosition: cut what is ripe (leaves with shears), replant what can be, keep what it drops in the
 // chests of the contraption or let it fall. True when something was cut.
-fn harvester_visit(game: &mut Game<'_>, cell: [i32; 3], bes: &mut Compound, list: &[Moved], into_chests: bool) -> bool {
+fn harvester_visit(
+    game: &mut Game<'_>,
+    cell: [i32; 3],
+    bes: &mut Compound,
+    list: &[Moved],
+    into_chests: bool,
+) -> bool {
     let state = game.world.block(cell[0], cell[1], cell[2]);
     let facts = game.res.facts().get(state).clone();
     let name = facts.name.to_string();
@@ -10197,9 +12673,18 @@ fn harvester_visit(game: &mut Game<'_>, cell: [i32; 3], bes: &mut Compound, list
     }
     let leaves = n.ends_with("_leaves");
     let shears = dep_stack("minecraft:shears", 1, 0);
-    let drops = if leaves { game.block_loot_at(cell, state, Some(&shears)) } else { game.block_loot_at(cell, state, None) };
+    let drops = if leaves {
+        game.block_loot_at(cell, state, Some(&shears))
+    } else {
+        game.block_loot_at(cell, state, None)
+    };
     // the cut state (cutCrop): crops and stems start over, berry bushes go back to 1, cane and vines go
-    let keep_block = harvest_crop_block(&n) || n == "sweet_berry_bush" || (!harvest_growing(&n) && n != "sugar_cane" && (harvest_open(&name, &n) || n == "cocoa") && harvest_age(game, cell, &name).is_some());
+    let keep_block = harvest_crop_block(&n)
+        || n == "sweet_berry_bush"
+        || (!harvest_growing(&n)
+            && n != "sugar_cane"
+            && (harvest_open(&name, &n) || n == "cocoa")
+            && harvest_age(game, cell, &name).is_some());
     if fan_rand() < 0.45 {
         game.destroy_particles(cell, state);
         sfx(game, &facts.sounds.break_sound, cell, 1.0, 0.8);
@@ -10208,7 +12693,10 @@ fn harvester_visit(game: &mut Game<'_>, cell: [i32; 3], bes: &mut Compound, list
         let age = if n == "sweet_berry_bush" { "1" } else { "0" };
         game.native_set_block_property(cell, "age", age);
     } else {
-        let wet = matches!(n.as_str(), "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass");
+        let wet = matches!(
+            n.as_str(),
+            "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass"
+        );
         if wet {
             dep_put_block(game, cell, "minecraft:water");
         } else {
@@ -10229,7 +12717,11 @@ fn harvester_visit(game: &mut Game<'_>, cell: [i32; 3], bes: &mut Compound, list
                 continue;
             }
         }
-        let rest = if into_chests { bes_insert(bes, list, d) } else { Some(d) };
+        let rest = if into_chests {
+            bes_insert(bes, list, d)
+        } else {
+            Some(d)
+        };
         if let Some(r) = rest {
             game.pop_resource(cell, r);
         }
@@ -10247,7 +12739,11 @@ struct ActorLook {
 }
 
 fn actor_look(m: &Moved, bearing: [i32; 3], axis: usize, ang: f64, prev: f64) -> Option<ActorLook> {
-    let f = m.props.iter().find(|(k, _)| k == "facing").and_then(|(_, v)| parse_dir(v))?;
+    let f = m
+        .props
+        .iter()
+        .find(|(k, _)| k == "facing")
+        .and_then(|(_, v)| parse_dir(v))?;
     let local = [f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])];
     let now = rot_about(local, axis, ang);
     let before = rot_about(local, axis, prev);
@@ -10258,26 +12754,49 @@ fn actor_look(m: &Moved, bearing: [i32; 3], axis: usize, ang: f64, prev: f64) ->
     }
     let rel = rot_about(motion, axis, -ang);
     let back = neg(f);
-    let dot = (rel[0] * f64::from(back[0]) + rel[1] * f64::from(back[1]) + rel[2] * f64::from(back[2])) / len;
+    let dot =
+        (rel[0] * f64::from(back[0]) + rel[1] * f64::from(back[1]) + rel[2] * f64::from(back[2]))
+            / len;
     if dot > 0.875 {
         return None;
     }
-    let face = rot_about([f64::from(f[0]), f64::from(f[1]), f64::from(f[2])], axis, ang);
+    let face = rot_about(
+        [f64::from(f[0]), f64::from(f[1]), f64::from(f[2])],
+        axis,
+        ang,
+    );
     let mut best = 0usize;
     for a in 1..3 {
         if face[a].abs() > face[best].abs() {
             best = a;
         }
     }
-    let c = [f64::from(bearing[0]) + 0.5, f64::from(bearing[1]) + 0.5, f64::from(bearing[2]) + 0.5];
-    let reach = if m.name == HARVESTER_BLOCK { HARVESTER_REACH } else { ACTOR_REACH };
+    let c = [
+        f64::from(bearing[0]) + 0.5,
+        f64::from(bearing[1]) + 0.5,
+        f64::from(bearing[2]) + 0.5,
+    ];
+    let reach = if m.name == HARVESTER_BLOCK {
+        HARVESTER_REACH
+    } else {
+        ACTOR_REACH
+    };
     let area = [
         c[0] + now[0] + face[0] * reach,
         c[1] + now[1] + face[1] * reach,
         c[2] + now[2] + face[2] * reach,
     ];
-    let cell = [area[0].floor() as i32, area[1].floor() as i32, area[2].floor() as i32];
-    Some(ActorLook { cell, len, motion, vertical: best == 1 })
+    let cell = [
+        area[0].floor() as i32,
+        area[1].floor() as i32,
+        area[2].floor() as i32,
+    ];
+    Some(ActorLook {
+        cell,
+        len,
+        motion,
+        vertical: best == 1,
+    })
 }
 
 // Java hurts what stands in a cell that is not a redstone conductor: a full opaque block is one, the rest is not.
@@ -10329,9 +12848,21 @@ fn actor_hurt(game: &mut Game<'_>, cell: [i32; 3], len: f64, motion: [f64; 3]) {
 // Each tick of a running bearing: the drills and saws it carries break what is in front of them.
 // Returns whether a drill or saw is mid-break, which holds the contraption (Create stalls it from the moment
 // the actor finds a breakable block until the block is gone).
-fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
+fn actors_drive(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    speed: f32,
+) -> bool {
     let text = get_text(nbt, "cb");
-    if !text.contains(DRILL_BLOCK) && !text.contains(SAW_BLOCK) && !text.contains(HARVESTER_BLOCK) {
+    // switched off with the contraption controls
+    let switched_off = get_int(nbt, "dis", 0) == 1;
+    if switched_off
+        || (!text.contains(DRILL_BLOCK)
+            && !text.contains(SAW_BLOCK)
+            && !text.contains(HARVESTER_BLOCK))
+    {
         if let Ok(mut g) = ACTORS.lock() {
             if let Some(m) = g.as_mut() {
                 m.retain(|k, _| k.0 != pos);
@@ -10348,7 +12879,10 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
     let sign = if me.front[me.axis] < 0 { -1.0 } else { 1.0 };
     let prev = ang - f64::from(speed) * 0.3 * sign;
     let into_chests = !match PSI_LINKS.lock() {
-        Ok(g) => g.as_ref().map(|m| m.keys().any(|k| k.0 == pos)).unwrap_or(false),
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.keys().any(|k| k.0 == pos))
+            .unwrap_or(false),
         Err(_) => false,
     };
     let mut bes = get_bes(nbt);
@@ -10366,8 +12900,15 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
     }
     for (idx, m) in list.iter().enumerate() {
         if m.name == HARVESTER_BLOCK {
-            let actor = mine.entry(idx).or_insert(Actor { cell: [i32::MIN; 3], breaking: None, progress: 0, wait: 0 });
-            let Some(look) = actor_look(m, pos, me.axis, ang, prev) else { continue };
+            let actor = mine.entry(idx).or_insert(Actor {
+                cell: [i32::MIN; 3],
+                breaking: None,
+                progress: 0,
+                wait: 0,
+            });
+            let Some(look) = actor_look(m, pos, me.axis, ang, prev) else {
+                continue;
+            };
             if look.cell != actor.cell {
                 actor.cell = look.cell;
                 if harvester_visit(game, look.cell, &mut bes, &list, into_chests) {
@@ -10380,9 +12921,16 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
         if !saw && m.name != DRILL_BLOCK {
             continue;
         }
-        let actor = mine.entry(idx).or_insert(Actor { cell: [i32::MIN; 3], breaking: None, progress: 0, wait: 0 });
+        let actor = mine.entry(idx).or_insert(Actor {
+            cell: [i32::MIN; 3],
+            breaking: None,
+            progress: 0,
+            wait: 0,
+        });
         let id = drill_id([pos[0], pos[1] + (idx as i32) * 7919, pos[2]]);
-        let Some(look) = actor_look(m, pos, me.axis, ang, prev) else { continue };
+        let Some(look) = actor_look(m, pos, me.axis, ang, prev) else {
+            continue;
+        };
         let len = look.len;
         if saw && look.vertical {
             // a saw that points up or down in the world does not cut
@@ -10415,7 +12963,9 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
                 actor.progress = 0;
             }
         }
-        let Some(target) = actor.breaking else { continue };
+        let Some(target) = actor.breaking else {
+            continue;
+        };
         // tickBreaker
         actor.wait -= 1;
         if actor.wait + 1 > 0 {
@@ -10437,11 +12987,23 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
             continue;
         }
         // a saw breaks as the saw block does (the same speed, the same pause between crack stages); a drill by its movement
-        let hardness = if saw { facts.hardness.max(0.05) } else { facts.hardness };
-        let break_speed = if saw { (speed.abs() / 100.0).clamp(1.0 / 128.0, 16.0) } else { actor_break_speed(len) };
+        let hardness = if saw {
+            facts.hardness.max(0.05)
+        } else {
+            facts.hardness
+        };
+        let break_speed = if saw {
+            (speed.abs() / 100.0).clamp(1.0 / 128.0, 16.0)
+        } else {
+            actor_break_speed(len)
+        };
         let step = ((break_speed / hardness) as i32).clamp(1, (10 - actor.progress).max(1));
         actor.progress += step;
-        let heard = [f64::from(target[0]) + 0.5, f64::from(target[1]) + 0.5, f64::from(target[2]) + 0.5];
+        let heard = [
+            f64::from(target[0]) + 0.5,
+            f64::from(target[1]) + 0.5,
+            f64::from(target[2]) + 0.5,
+        ];
         // the hit sound of the sound group of the block itself (volume 0.25, pitch 1, as Java)
         let hit = facts.sounds.hit.to_string();
         let _ = game.native_play_local_sound(&hit, heard, 0.25, 1.0, 0);
@@ -10476,7 +13038,11 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
             actor.progress = 0;
             actor.wait = 0;
         } else {
-            actor.wait = if saw { ((hardness / break_speed) as i32).max(2) } else { (hardness / break_speed) as i32 };
+            actor.wait = if saw {
+                ((hardness / break_speed) as i32).max(2)
+            } else {
+                (hardness / break_speed) as i32
+            };
             game.destroy_block_progress(id, target, actor.progress.clamp(1, 10) - 1);
         }
     }
@@ -10489,13 +13055,22 @@ fn actors_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Nod
         })
         .collect();
     cracks.sort_by_key(|c| c.0);
-    let crk: Vec<String> = cracks.iter().map(|c| format!("{},{},{},{}", c.1[0], c.1[1], c.1[2], c.2)).collect();
+    let crk: Vec<String> = cracks
+        .iter()
+        .map(|c| format!("{},{},{},{}", c.1[0], c.1[1], c.1[2], c.2))
+        .collect();
     let crk = crk.join(";");
     if crk != get_text(nbt, "crk") {
         put_text(nbt, "crk", &crk);
         game.native_block_entity_sync(pos);
     }
-    let holding = mine.iter().any(|(i, a)| a.breaking.is_some() && list.get(*i).map(|m| m.name == DRILL_BLOCK || m.name == SAW_BLOCK).unwrap_or(false));
+    let holding = mine.iter().any(|(i, a)| {
+        a.breaking.is_some()
+            && list
+                .get(*i)
+                .map(|m| m.name == DRILL_BLOCK || m.name == SAW_BLOCK)
+                .unwrap_or(false)
+    });
     if let Ok(mut g) = ACTORS.lock() {
         let map = g.get_or_insert_with(HashMap::new);
         for (idx, a) in mine {
@@ -10526,6 +13101,7 @@ fn support_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity)
 // A push is added to their speed and ground friction takes part of it each tick, so a push of 0.454 of
 // the platform step keeps them still on it.
 pub fn client_tick(game: &mut Game<'_>) {
+    potato_tick(game);
     if !game.native_window() {
         return;
     }
@@ -10533,7 +13109,12 @@ pub fn client_tick(game: &mut Game<'_>) {
     fan_client(game);
     glue_fx(game);
     belt_preview_fx(game);
-    let Some(p) = game.native_player() else { return };
+    ctrl_tick(game);
+    boots_tick(game);
+    edit_tick(game);
+    let Some(p) = game.native_player() else {
+        return;
+    };
     glue_prune(game, [p.x, p.y, p.z]);
     let mut kick = [0.0f32; 3];
     let mut any = false;
@@ -10575,7 +13156,9 @@ pub fn client_tick(game: &mut Game<'_>) {
                     if !saw && m.name != DRILL_BLOCK {
                         continue;
                     }
-                    let Some(look) = actor_look(m, *pos, sh.axis, sh.angle, prev) else { continue };
+                    let Some(look) = actor_look(m, *pos, sh.axis, sh.angle, prev) else {
+                        continue;
+                    };
                     if saw && look.vertical {
                         continue;
                     }
@@ -10592,14 +13175,21 @@ pub fn client_tick(game: &mut Game<'_>) {
                         && p.y < f64::from(c[1]) + 1.0;
                     if inside && cell_free(game, c) {
                         // thrown along the motion with a lift of a quarter of it, 4 at most (throwEntity)
-                        let mut b = [look.motion[0], look.motion[1] + look.len / 4.0, look.motion[2]];
+                        let mut b = [
+                            look.motion[0],
+                            look.motion[1] + look.len / 4.0,
+                            look.motion[2],
+                        ];
                         let bl = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
                         if bl > 4.0 {
                             for v in b.iter_mut() {
                                 *v *= 4.0 / bl;
                             }
                         }
-                        hurt = Some((actor_damage(look.len), [b[0] as f32, b[1] as f32, b[2] as f32]));
+                        hurt = Some((
+                            actor_damage(look.len),
+                            [b[0] as f32, b[1] as f32, b[2] as f32],
+                        ));
                     }
                 }
             }
@@ -10620,12 +13210,20 @@ pub fn client_tick(game: &mut Game<'_>) {
 // A player on a level belt is carried along its line at the speed of the belt, and nudged towards the middle of it
 // across, so that the edge does not drop them (Create's BeltMovementHandler).
 fn belt_ride(game: &mut Game<'_>, at: [f64; 3]) -> Option<[f32; 3]> {
-    let cell = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+    let cell = [
+        at[0].floor() as i32,
+        at[1].floor() as i32,
+        at[2].floor() as i32,
+    ];
     let top = at[1] - f64::from(cell[1]);
     if !(0.5..=1.05).contains(&top) || game.native_block(cell) != "create:belt" {
         return None;
     }
-    if game.native_block_property(cell, "slope").map(|v| v.to_string() != "horizontal").unwrap_or(true) {
+    if game
+        .native_block_property(cell, "slope")
+        .map(|v| v.to_string() != "horizontal")
+        .unwrap_or(true)
+    {
         return None;
     }
     let front = parse_dir(&game.native_block_property(cell, "facing")?.to_string())?;
@@ -10648,21 +13246,23 @@ fn belt_ride(game: &mut Game<'_>, at: [f64; 3]) -> Option<[f32; 3]> {
 }
 
 // Where a bearing draws, for culling: its own block and as far as its carried blocks reach round it.
-pub fn bounds(
-    pos: [i32; 3],
-    block: &str,
-    entity: &ModBlockEntity,
-    bounds: &mut [f32; 6],
-) {
+pub fn bounds(pos: [i32; 3], block: &str, entity: &ModBlockEntity, bounds: &mut [f32; 6]) {
     if block == ARM_BLOCK {
         *bounds = [-3.0, -3.0, -3.0, 4.0, 4.0, 4.0];
         return;
     }
-    if !matches!(block, "create:mechanical_bearing" | "create:windmill_bearing") || get_int(&entity.nbt, "run", 0) != 1 {
+    if !matches!(
+        block,
+        "create:mechanical_bearing" | "create:windmill_bearing"
+    ) || get_int(&entity.nbt, "run", 0) != 1
+    {
         return;
     }
     let radius = match SHOWN.lock() {
-        Ok(guard) => guard.as_ref().and_then(|m| m.get(&pos).map(|s| s.radius)).unwrap_or(24.0),
+        Ok(guard) => guard
+            .as_ref()
+            .and_then(|m| m.get(&pos).map(|s| s.radius))
+            .unwrap_or(24.0),
         Err(_) => 24.0,
     };
     let e = radius.ceil() + 2.0;
@@ -10699,6 +13299,13 @@ fn dep_dmg(nbt: &Compound) -> u32 {
 }
 
 fn dep_set(nbt: &mut Compound, held: Option<(String, u32)>, damage: u32) {
+    let same = match (&held, dep_held(nbt)) {
+        (Some(a), Some(b)) => a.0 == b.0,
+        _ => false,
+    };
+    if !same {
+        nbt.remove(&JavaString::from("dhx"));
+    }
     let keep = held.is_some();
     match held {
         Some(h) => pair_store(nbt, "dh", &[h]),
@@ -10708,31 +13315,75 @@ fn dep_set(nbt: &mut Compound, held: Option<(String, u32)>, damage: u32) {
 }
 
 fn dep_filter(nbt: &Compound) -> String {
-    pair_list(nbt, "dfi").into_iter().next().map(|e| e.0).unwrap_or_default()
+    pair_list(nbt, "dfi")
+        .into_iter()
+        .next()
+        .map(|e| e.0)
+        .unwrap_or_default()
 }
 
 fn dep_passes(nbt: &Compound, item: &str) -> bool {
     let f = dep_filter(nbt);
-    f.is_empty() || f == item
+    filter_ok(&f, item)
 }
 
 fn dep_max_stack(game: &Game<'_>, item: &str) -> u32 {
-    game.res.items().get(item).map(|i| i.max_stack).unwrap_or(64).max(1)
+    let item = base_id(item);
+    game.res
+        .items()
+        .get(item)
+        .map(|i| i.max_stack)
+        .unwrap_or(64)
+        .max(1)
 }
 
 fn dep_max_damage(game: &Game<'_>, item: &str) -> u32 {
-    game.res.items().get(item).map(|i| i.max_damage).unwrap_or(0)
+    game.res
+        .items()
+        .get(item)
+        .map(|i| i.max_damage)
+        .unwrap_or(0)
+}
+
+// the held stack with its data and its damage
+fn dep_data_stack(nbt: &Compound, item: &str, count: u32) -> ItemStack {
+    let hex = get_text(nbt, "dhx");
+    let mut st = if hex.is_empty() {
+        stack_of(item, 1)
+    } else {
+        flt_data_decode(&hex)
+            .into_iter()
+            .next()
+            .filter(|s| *s.item == *item)
+            .unwrap_or_else(|| stack_of(item, 1))
+    };
+    st.count = count;
+    st.damage = dep_dmg(nbt);
+    st
+}
+
+fn dep_put_data(nbt: &mut Compound, hex: &str) {
+    if hex.is_empty() {
+        nbt.remove(&JavaString::from("dhx"));
+    } else {
+        nbt.insert(JavaString::from("dhx"), Tag::String(JavaString::from(hex)));
+    }
 }
 
 fn dep_stack(item: &str, count: u32, damage: u32) -> ItemStack {
-    ItemStack { item: Arc::from(item), count, damage, extra: None }
+    ItemStack {
+        item: Arc::from(item),
+        count,
+        damage,
+        extra: None,
+    }
 }
 
 // Inventory.add of the fake player: onto the held stack when it is the same, then into a free slot.
 fn dep_pick_up(game: &Game<'_>, nbt: &mut Compound, item: &str, count: u32) {
     let mut left = count;
     if let Some((h, c)) = dep_held(nbt) {
-        if h == item && dep_dmg(nbt) == 0 {
+        if h == item && dep_dmg(nbt) == 0 && get_text(nbt, "dhx").is_empty() {
             let room = dep_max_stack(game, item).saturating_sub(c);
             let put = room.min(left);
             if put > 0 {
@@ -10773,7 +13424,9 @@ fn dep_consume(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, keep: boo
     if keep {
         return;
     }
-    let Some((item, count)) = dep_held(nbt) else { return };
+    let Some((item, count)) = dep_held(nbt) else {
+        return;
+    };
     let dmg = dep_dmg(nbt);
     let max = dep_max_damage(game, &item);
     if max > 0 {
@@ -10787,7 +13440,11 @@ fn dep_consume(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, keep: boo
             dep_set(nbt, Some((item, count)), dmg + 1);
         }
     } else {
-        let remainder = game.res.items().get(item.as_str()).and_then(|i| i.remainder.clone());
+        let remainder = game
+            .res
+            .items()
+            .get(item.as_str())
+            .and_then(|i| i.remainder.clone());
         if count <= 1 {
             dep_set(nbt, None, 0);
             if let Some(r) = remainder {
@@ -10816,7 +13473,10 @@ fn deploy_read(j: &serde_json::Value, keep: bool) -> Deploy {
     let mut outs: Vec<(String, u32, f32)> = Vec::new();
     if let Some(rs) = j.get("results").and_then(|v| v.as_array()) {
         for o in rs {
-            let id = o.get("id").and_then(|v| v.as_str()).or_else(|| o.get("item").and_then(|v| v.as_str()));
+            let id = o
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| o.get("item").and_then(|v| v.as_str()));
             let Some(id) = id else { continue };
             let count = o.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let chance = o.get("chance").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
@@ -10839,7 +13499,11 @@ fn seq_find(game: &Game<'_>, item: &str) -> Option<(serde_json::Value, usize)> {
     let st = seq_state(item);
     for r in game.native_recipes_of_type("create:sequenced_assembly") {
         let j: &serde_json::Value = &r.json;
-        let trans = j.get("transitional_item").and_then(|v| v.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+        let trans = j
+            .get("transitional_item")
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         match &st {
             Some((base, n)) => {
                 if base.as_str() == trans {
@@ -10868,13 +13532,22 @@ fn seq_step(j: &serde_json::Value, step: usize) -> Option<&serde_json::Value> {
 
 // SequencedAssemblyRecipe.rollResult: one of the results, by weight.
 fn seq_roll(j: &serde_json::Value) -> (String, u32) {
-    let list: Vec<&serde_json::Value> = j.get("results").and_then(|v| v.as_array()).map(|a| a.iter().collect()).unwrap_or_default();
-    let chance = |o: &serde_json::Value| o.get("chance").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    let list: Vec<&serde_json::Value> = j
+        .get("results")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let chance =
+        |o: &serde_json::Value| o.get("chance").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     let total: f32 = list.iter().map(|o| chance(o)).sum();
     let mut number = fan_rand() * total;
     let mut last: (String, u32) = ("minecraft:air".to_string(), 1);
     for o in list {
-        let id = o.get("id").and_then(|v| v.as_str()).or_else(|| o.get("item").and_then(|v| v.as_str())).unwrap_or("minecraft:air");
+        let id = o
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| o.get("item").and_then(|v| v.as_str()))
+            .unwrap_or("minecraft:air");
         let count = o.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
         last = (id.to_string(), count.max(1));
         number -= chance(o);
@@ -10887,12 +13560,21 @@ fn seq_roll(j: &serde_json::Value) -> (String, u32) {
 
 // SequencedAssemblyRecipe.advance: what the stack becomes after the step it waited for.
 fn seq_advance(j: &serde_json::Value, step: usize) -> (String, u32) {
-    let len = j.get("sequence").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(1).max(1);
+    let len = j
+        .get("sequence")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(1)
+        .max(1);
     let loops = j.get("loops").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
     if (step + 1) / len >= loops {
         return seq_roll(j);
     }
-    let trans = j.get("transitional_item").and_then(|v| v.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+    let trans = j
+        .get("transitional_item")
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     (format!("{}_s{}", trans, step + 1), 1)
 }
 
@@ -10903,7 +13585,9 @@ fn deploy_rec(game: &Game<'_>, target: &str, held: &str) -> Option<Deploy> {
     if ingredient_has(game, &sand, held) {
         for r in game.native_recipes_of_type("create:sandpaper_polishing") {
             let j: &serde_json::Value = &r.json;
-            let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else { continue };
+            let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else {
+                continue;
+            };
             if ings.len() == 1 && ingredient_has(game, &ings[0], target) {
                 return Some(deploy_read(j, false));
             }
@@ -10914,9 +13598,15 @@ fn deploy_rec(game: &Game<'_>, target: &str, held: &str) -> Option<Deploy> {
             if st.get("type").and_then(|v| v.as_str()) == Some("create:deploying") {
                 if let Some(ings) = st.get("ingredients").and_then(|v| v.as_array()) {
                     if ings.len() == 2 && ingredient_has(game, &ings[1], held) {
-                        let keep = st.get("keep_held_item").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let keep = st
+                            .get("keep_held_item")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let (item, count) = seq_advance(&j, step);
-                        return Some(Deploy { outs: vec![(item, count, 1.0)], keep });
+                        return Some(Deploy {
+                            outs: vec![(item, count, 1.0)],
+                            keep,
+                        });
                     }
                 }
             }
@@ -10925,11 +13615,19 @@ fn deploy_rec(game: &Game<'_>, target: &str, held: &str) -> Option<Deploy> {
     for kind in ["create:deploying", "create:item_application"] {
         for r in game.native_recipes_of_type(kind) {
             let j: &serde_json::Value = &r.json;
-            let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else { continue };
-            if ings.len() != 2 || !ingredient_has(game, &ings[0], target) || !ingredient_has(game, &ings[1], held) {
+            let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if ings.len() != 2
+                || !ingredient_has(game, &ings[0], target)
+                || !ingredient_has(game, &ings[1], held)
+            {
                 continue;
             }
-            let keep = j.get("keep_held_item").and_then(|v| v.as_bool()).unwrap_or(false);
+            let keep = j
+                .get("keep_held_item")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             return Some(deploy_read(j, keep));
         }
     }
@@ -10974,7 +13672,11 @@ fn deploy_pick(game: &mut Game<'_>, p: [i32; 3], held: &str) -> Option<(usize, D
 // Runs the recipe picked by `deploy_pick`: one item of the stack becomes the results; the rest of the stack
 // stays held and the results move on.
 fn deploy_apply(game: &mut Game<'_>, p: [i32; 3], index: usize, rec: &Deploy) {
-    let top = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 1.0, f64::from(p[2]) + 0.5];
+    let top = [
+        f64::from(p[0]) + 0.5,
+        f64::from(p[1]) + 1.0,
+        f64::from(p[2]) + 0.5,
+    ];
     let rolled = deploy_rolled(rec);
     if let Some(mut v) = belt_items_at(game, p) {
         if index >= v.len() {
@@ -10991,13 +13693,23 @@ fn deploy_apply(game: &mut Game<'_>, p: [i32; 3], index: usize, rec: &Deploy) {
             v.remove(index);
         }
         for (item, count) in rest {
-            v.push(BeltItem { item, count, p: (at + 0.04).min(1.0), moving, pt: 0, pm: 0 });
+            v.push(BeltItem {
+                item,
+                count,
+                p: (at + 0.04).min(1.0),
+                moving,
+                pt: 0,
+                pm: 0,
+                data: String::new(),
+            });
         }
         let _ = game.native_with_mod_block_entity(p, move |e| belt_store(&mut e.nbt, &v));
         game.native_block_entity_sync(p);
         return;
     }
-    let Some(nbt) = game.native_with_mod_block_entity(p, |e| e.nbt.clone()) else { return };
+    let Some(nbt) = game.native_with_mod_block_entity(p, |e| e.nbt.clone()) else {
+        return;
+    };
     let mut list = depot_list(&nbt);
     if index >= list.len() {
         return;
@@ -11027,15 +13739,22 @@ fn deployer_holds(game: &mut Game<'_>, belt: [i32; 3], item: &str) -> bool {
     if game.native_block(above) != DEPLOYER {
         return false;
     }
-    let down = game.native_block_property(above, "facing").map(|v| v == "down").unwrap_or(false);
+    let down = game
+        .native_block_property(above, "facing")
+        .map(|v| v == "down")
+        .unwrap_or(false);
     if !down {
         return false;
     }
-    let Some(nbt) = game.native_with_mod_block_entity(above, |e| e.nbt.clone()) else { return false };
+    let Some(nbt) = game.native_with_mod_block_entity(above, |e| e.nbt.clone()) else {
+        return false;
+    };
     if get_f32(&nbt, "speed") == 0.0 || get_int(&nbt, "dpunch", 0) == 1 {
         return false;
     }
-    let Some((held, _)) = dep_held(&nbt) else { return true };
+    let Some((held, _)) = dep_held(&nbt) else {
+        return true;
+    };
     if deploy_rec(game, item, &held).is_none() {
         return false;
     }
@@ -11048,10 +13767,22 @@ fn deployer_belt_below(game: &mut Game<'_>, target: [i32; 3]) -> bool {
 }
 
 // DeployerHandler.shouldActivate.
-fn deployer_should_activate(game: &mut Game<'_>, nbt: &Compound, front: [i32; 3], target: [i32; 3]) -> bool {
-    let Some((item, _)) = dep_held(nbt) else { return true };
+fn deployer_should_activate(
+    game: &mut Game<'_>,
+    nbt: &Compound,
+    front: [i32; 3],
+    target: [i32; 3],
+) -> bool {
+    let Some((item, _)) = dep_held(nbt) else {
+        return true;
+    };
     let at = game.native_block(target);
-    let is_block = game.res.items().get(item.as_str()).map(|i| i.block.is_some()).unwrap_or(false);
+    let is_block = game
+        .res
+        .items()
+        .get(item.as_str())
+        .map(|i| i.block.is_some())
+        .unwrap_or(false);
     if is_block && item == at {
         return false;
     }
@@ -11064,12 +13795,20 @@ fn deployer_should_activate(game: &mut Game<'_>, nbt: &Compound, front: [i32; 3]
 // The hand reaches out 1 block along the ray from 1.5 to 2.5 steps; it stops at what the ray meets.
 fn deployer_reach(game: &Game<'_>, pos: [i32; 3], front: [i32; 3]) -> f32 {
     let axis = axis_of(front);
-    let c = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let c = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     let mut origin = c;
     for a in 0..3 {
         origin[a] += f64::from(front[a]) * (1.5 - 3.0 / 16.0);
     }
-    let target = [pos[0] + front[0] * 2, pos[1] + front[1] * 2, pos[2] + front[2] * 2];
+    let target = [
+        pos[0] + front[0] * 2,
+        pos[1] + front[1] * 2,
+        pos[2] + front[2] * 2,
+    ];
     let mut best = 1.0f64;
     for b in game.outline_boxes(target) {
         let mut inside = true;
@@ -11081,7 +13820,11 @@ fn deployer_reach(game: &Game<'_>, pos: [i32; 3], front: [i32; 3]) -> f32 {
         if !inside {
             continue;
         }
-        let enter = if front[axis] > 0 { b[axis] - origin[axis] } else { origin[axis] - b[axis + 3] };
+        let enter = if front[axis] > 0 {
+            b[axis] - origin[axis]
+        } else {
+            origin[axis] - b[axis + 3]
+        };
         let enter = enter.max(0.0);
         if enter < best {
             best = enter;
@@ -11090,11 +13833,24 @@ fn deployer_reach(game: &Game<'_>, pos: [i32; 3], front: [i32; 3]) -> f32 {
     (0.5 + best.min(0.75)) as f32
 }
 
-fn deployer_place(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound, target: [i32; 3]) -> bool {
+fn deployer_place(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    nbt: &mut Compound,
+    target: [i32; 3],
+) -> bool {
     use horizon_core::geometry::Vec3;
     use horizon_world::level::{PlaceContext, PlaceOutcome};
-    let Some((item, _)) = dep_held(nbt) else { return false };
-    let is_block = game.res.items().get(item.as_str()).map(|i| i.block.is_some()).unwrap_or(false);
+    let Some((item, _)) = dep_held(nbt) else {
+        return false;
+    };
+    let is_block = game
+        .res
+        .items()
+        .get(item.as_str())
+        .map(|i| i.block.is_some())
+        .unwrap_or(false);
     if !is_block {
         return false;
     }
@@ -11135,10 +13891,14 @@ fn deployer_place(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut
     };
     let at = [placed.x, placed.y, placed.z];
     let stack = stack_of(&item, 1);
-    let Ok(state) = game.apply_item_block_state(at, state, &stack) else { return false };
+    let Ok(state) = game.apply_item_block_state(at, state, &stack) else {
+        return false;
+    };
     let name = game.res.facts().get(state).name.clone();
     if let Some(entity) = game.new_block_entity(&name) {
-        game.world.block_entities.insert((at[0], at[1], at[2]), entity);
+        game.world
+            .block_entities
+            .insert((at[0], at[1], at[2]), entity);
         game.apply_placed_item(at, &stack, false);
     }
     let _ = game.process_level_events();
@@ -11147,16 +13907,33 @@ fn deployer_place(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut
 }
 
 // An item application recipe on the block in front: the block turns into the first result.
-fn deployer_apply_world(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target: [i32; 3]) -> bool {
-    let Some((held, _)) = dep_held(nbt) else { return false };
+fn deployer_apply_world(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    target: [i32; 3],
+) -> bool {
+    let Some((held, _)) = dep_held(nbt) else {
+        return false;
+    };
     let state = game.world.block(target[0], target[1], target[2]);
     let name = game.res.facts().get(state).name.to_string();
     let mut found: Option<Deploy> = None;
     for r in game.native_recipes_of_type("create:item_application") {
         let j: &serde_json::Value = &r.json;
-        let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else { continue };
-        if ings.len() == 2 && ingredient_has(game, &ings[0], &name) && ingredient_has(game, &ings[1], &held) {
-            found = Some(deploy_read(j, j.get("keep_held_item").and_then(|v| v.as_bool()).unwrap_or(false)));
+        let Some(ings) = j.get("ingredients").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if ings.len() == 2
+            && ingredient_has(game, &ings[0], &name)
+            && ingredient_has(game, &ings[1], &held)
+        {
+            found = Some(deploy_read(
+                j,
+                j.get("keep_held_item")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            ));
             break;
         }
     }
@@ -11164,7 +13941,9 @@ fn deployer_apply_world(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, 
     let rolled = deploy_rolled(&rec);
     let mut it = rolled.into_iter();
     let Some(first) = it.next() else { return false };
-    let Some(base) = game.pack.assets.registry.default_state(&first.0) else { return false };
+    let Some(base) = game.pack.assets.registry.default_state(&first.0) else {
+        return false;
+    };
     let dim = game.dim.id().to_string();
     let _ = game.native_set_block(&dim, target, BlockStateId(0), 3);
     if game.native_set_block(&dim, target, base, 3) {
@@ -11173,7 +13952,11 @@ fn deployer_apply_world(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, 
             game.native_set_block_property(target, "axis", &axis);
         }
     }
-    let at = [f64::from(target[0]) + 0.5, f64::from(target[1]) + 0.5, f64::from(target[2]) + 0.5];
+    let at = [
+        f64::from(target[0]) + 0.5,
+        f64::from(target[1]) + 0.5,
+        f64::from(target[2]) + 0.5,
+    ];
     for (item, count) in it {
         game.spawn_item(stack_of(&item, count), at, [0.0, 0.1, 0.0], 10);
     }
@@ -11183,9 +13966,19 @@ fn deployer_apply_world(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, 
 }
 
 // Levers, doors, buttons and the like answer a deployer click as they answer a player.
-fn deployer_block_use(game: &mut Game<'_>, front: [i32; 3], target: [i32; 3], item: Option<&str>) -> bool {
+fn deployer_block_use(
+    game: &mut Game<'_>,
+    front: [i32; 3],
+    target: [i32; 3],
+    item: Option<&str>,
+) -> bool {
     use horizon_core::geometry::Vec3;
-    let name = game.res.facts().get(game.world.block(target[0], target[1], target[2])).name.to_string();
+    let name = game
+        .res
+        .facts()
+        .get(game.world.block(target[0], target[1], target[2]))
+        .name
+        .to_string();
     let n = name.strip_prefix("minecraft:").unwrap_or(&name);
     let usable = n == "lever"
         || n == "bell"
@@ -11220,10 +14013,24 @@ fn deployer_block_use(game: &mut Game<'_>, front: [i32; 3], target: [i32; 3], it
     } else {
         0.0
     };
-    let player = horizon_world::level::PlayerContext { yaw, pitch, may_build: true, can_eat: true, game_master: false };
+    let player = horizon_world::level::PlayerContext {
+        yaw,
+        pitch,
+        may_build: true,
+        can_eat: true,
+        game_master: false,
+    };
     let item = item.map(|i| i.to_string());
     let result = game.with_level(|b, level, ticks| {
-        b.use_item_on(level, ticks, BlockPos::new(target[0], target[1], target[2]), face, hit, player, item.as_deref())
+        b.use_item_on(
+            level,
+            ticks,
+            BlockPos::new(target[0], target[1], target[2]),
+            face,
+            hit,
+            player,
+            item.as_deref(),
+        )
     });
     let _ = game.process_level_events();
     result.consumes_action()
@@ -11236,7 +14043,11 @@ fn deployer_watch_kill(game: &mut Game<'_>, pos: [i32; 3], center: [f64; 3]) {
     let dim = game.dim.id().to_string();
     let lo = [center[0] - 4.0, center[1] - 4.0, center[2] - 4.0];
     let hi = [center[0] + 4.0, center[1] + 4.0, center[2] + 4.0];
-    let seen: Vec<u32> = game.native_item_entities(&dim, lo, hi).iter().map(|e| e.id).collect();
+    let seen: Vec<u32> = game
+        .native_item_entities(&dim, lo, hi)
+        .iter()
+        .map(|e| e.id)
+        .collect();
     let until = u64::from(game.ticks) + 60;
     if let Ok(mut k) = DEP_KILLS.lock() {
         k.retain(|e| e.0 != pos || e.1 != center);
@@ -11287,7 +14098,9 @@ fn deployer_collect_loot(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound)
 
 // One held item becomes another (a filled bucket for an empty one and back).
 fn dep_swap(game: &mut Game<'_>, nbt: &mut Compound, new: &str) {
-    let Some((item, count)) = dep_held(nbt) else { return };
+    let Some((item, count)) = dep_held(nbt) else {
+        return;
+    };
     if count <= 1 {
         dep_set(nbt, None, 0);
     } else {
@@ -11297,23 +14110,48 @@ fn dep_swap(game: &mut Game<'_>, nbt: &mut Compound, new: &str) {
 }
 
 fn dep_put_block(game: &mut Game<'_>, at: [i32; 3], name: &str) -> bool {
-    let Some(state) = game.pack.assets.registry.default_state(name) else { return false };
+    let Some(state) = game.pack.assets.registry.default_state(name) else {
+        return false;
+    };
     let dim = game.dim.id().to_string();
     game.native_set_block(&dim, at, state, 3)
 }
 
 fn dep_is_source(game: &Game<'_>, at: [i32; 3], fluid: &str) -> bool {
-    game.res.facts().get(game.world.block(at[0], at[1], at[2])).name.to_string() == fluid
+    game.res
+        .facts()
+        .get(game.world.block(at[0], at[1], at[2]))
+        .name
+        .to_string()
+        == fluid
         && game.native_block_property(at, "level").as_deref() == Some("0")
 }
 
 // Item uses the engine ties to the real player, done here for the common ones: buckets, hoes, shovels, axes
 // and flint and steel. The click lands on the block two steps in front; things are placed beside the deployer.
-fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound, target: [i32; 3]) -> bool {
-    let Some((item, _)) = dep_held(nbt) else { return false };
+fn deployer_use_item(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    nbt: &mut Compound,
+    target: [i32; 3],
+) -> bool {
+    let Some((item, _)) = dep_held(nbt) else {
+        return false;
+    };
     let near = [pos[0] + front[0], pos[1] + front[1], pos[2] + front[2]];
-    let tname = game.res.facts().get(game.world.block(target[0], target[1], target[2])).name.to_string();
-    let nname = game.res.facts().get(game.world.block(near[0], near[1], near[2])).name.to_string();
+    let tname = game
+        .res
+        .facts()
+        .get(game.world.block(target[0], target[1], target[2]))
+        .name
+        .to_string();
+    let nname = game
+        .res
+        .facts()
+        .get(game.world.block(near[0], near[1], near[2]))
+        .name
+        .to_string();
     let above = [target[0], target[1] + 1, target[2]];
     let above_air = is_air_name(&game.native_block(above));
     let plain = |n: &str| n.strip_prefix("minecraft:").unwrap_or(n).to_string();
@@ -11321,7 +14159,11 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
     let tool = plain(&item);
     // buckets
     if tool == "water_bucket" || tool == "lava_bucket" {
-        let fluid = if tool == "water_bucket" { "minecraft:water" } else { "minecraft:lava" };
+        let fluid = if tool == "water_bucket" {
+            "minecraft:water"
+        } else {
+            "minecraft:lava"
+        };
         let at = if is_air_name(&nname) {
             near
         } else if is_air_name(&tname) {
@@ -11332,16 +14174,27 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
         if !dep_put_block(game, at, fluid) {
             return false;
         }
-        let snd = if tool == "water_bucket" { "minecraft:item.bucket.empty" } else { "minecraft:item.bucket.empty_lava" };
+        let snd = if tool == "water_bucket" {
+            "minecraft:item.bucket.empty"
+        } else {
+            "minecraft:item.bucket.empty_lava"
+        };
         sfx(game, snd, at, 1.0, 1.0);
         dep_swap(game, nbt, "minecraft:bucket");
         return true;
     }
     if tool == "bucket" {
         for at in [near, target] {
-            for (fluid, full) in [("minecraft:water", "minecraft:water_bucket"), ("minecraft:lava", "minecraft:lava_bucket")] {
+            for (fluid, full) in [
+                ("minecraft:water", "minecraft:water_bucket"),
+                ("minecraft:lava", "minecraft:lava_bucket"),
+            ] {
                 if dep_is_source(game, at, fluid) && dep_put_block(game, at, "minecraft:air") {
-                    let snd = if fluid == "minecraft:water" { "minecraft:item.bucket.fill" } else { "minecraft:item.bucket.fill_lava" };
+                    let snd = if fluid == "minecraft:water" {
+                        "minecraft:item.bucket.fill"
+                    } else {
+                        "minecraft:item.bucket.fill_lava"
+                    };
                     sfx(game, snd, at, 1.0, 1.0);
                     dep_swap(game, nbt, full);
                     return true;
@@ -11357,7 +14210,13 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
         if !dep_put_block(game, near, "minecraft:fire") {
             return false;
         }
-        sfx(game, "minecraft:item.flintandsteel.use", near, 1.0, 1.0 + (fan_rand() - fan_rand()) * 0.2);
+        sfx(
+            game,
+            "minecraft:item.flintandsteel.use",
+            near,
+            1.0,
+            1.0 + (fan_rand() - fan_rand()) * 0.2,
+        );
         dep_consume(game, pos, nbt, false);
         return true;
     }
@@ -11377,8 +14236,10 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
         return false;
     }
     if tool.ends_with("_shovel") && front[1] != 1 && above_air {
-        if matches!(t.as_str(), "grass_block" | "dirt" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt")
-            && dep_put_block(game, target, "minecraft:dirt_path")
+        if matches!(
+            t.as_str(),
+            "grass_block" | "dirt" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt"
+        ) && dep_put_block(game, target, "minecraft:dirt_path")
         {
             sfx(game, "minecraft:item.shovel.flatten", target, 1.0, 1.0);
             dep_consume(game, pos, nbt, false);
@@ -11387,14 +14248,21 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
         return false;
     }
     if tool.ends_with("_axe") && !t.starts_with("stripped_") {
-        let stripped = if t.ends_with("_log") || t.ends_with("_wood") || t.ends_with("_stem") || t.ends_with("_hyphae") || t == "bamboo_block" {
+        let stripped = if t.ends_with("_log")
+            || t.ends_with("_wood")
+            || t.ends_with("_stem")
+            || t.ends_with("_hyphae")
+            || t == "bamboo_block"
+        {
             Some(format!("minecraft:stripped_{}", t))
         } else {
             None
         };
         if let Some(name) = stripped {
             let state = game.world.block(target[0], target[1], target[2]);
-            let axis = game.native_block_state_property(state, "axis").map(|a| a.to_string());
+            let axis = game
+                .native_block_state_property(state, "axis")
+                .map(|a| a.to_string());
             if dep_put_block(game, target, &name) {
                 if let Some(a) = axis {
                     game.native_set_block_property(target, "axis", &a);
@@ -11411,12 +14279,21 @@ fn deployer_use_item(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
 // Bone meal, shears, brushes, honeycomb, spawn eggs, bottles, boats, carts and the like: the engine already
 // has these for a dispenser, acting on the block in front, so the deployer borrows them. A dispenser also
 // puffs smoke and clicks. What it left is what the deployer holds; an unchanged stack means nothing happened.
-fn deployer_use_like_dispenser(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound) -> bool {
-    let Some((item, count)) = dep_held(nbt) else { return false };
+fn deployer_use_like_dispenser(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    nbt: &mut Compound,
+) -> bool {
+    let Some((item, count)) = dep_held(nbt) else {
+        return false;
+    };
     let dmg = dep_dmg(nbt);
     let n = item.strip_prefix("minecraft:").unwrap_or(&item).to_string();
-    let ok = matches!(n.as_str(), "bone_meal" | "shears" | "brush" | "honeycomb" | "glass_bottle" | "armor_stand")
-        || n.ends_with("_spawn_egg")
+    let ok = matches!(
+        n.as_str(),
+        "bone_meal" | "shears" | "brush" | "honeycomb" | "glass_bottle" | "armor_stand"
+    ) || n.ends_with("_spawn_egg")
         || n.ends_with("_boat")
         || n.ends_with("_raft")
         || n.ends_with("minecart")
@@ -11424,8 +14301,11 @@ fn deployer_use_like_dispenser(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 
     if !ok || n == "milk_bucket" {
         return false;
     }
-    let stack = dep_stack(&item, count, dmg);
-    let Ok(left) = game.dispense_item((pos[0], pos[1], pos[2]), direction_of(front), stack) else { return false };
+    let _ = dmg;
+    let stack = dep_data_stack(nbt, &item, count);
+    let Ok(left) = game.dispense_item((pos[0], pos[1], pos[2]), direction_of(front), stack) else {
+        return false;
+    };
     match left {
         Some(l) => {
             if l.count == count && l.damage == dmg && &*l.item == item.as_str() {
@@ -11441,13 +14321,21 @@ fn deployer_use_like_dispenser(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 
 // What one swing of the reach does at the block two steps in front.
 fn deployer_activate(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound) {
     use horizon_client::mobs::{Damage, DamageKind};
-    let target = [pos[0] + front[0] * 2, pos[1] + front[1] * 2, pos[2] + front[2] * 2];
+    let target = [
+        pos[0] + front[0] * 2,
+        pos[1] + front[1] * 2,
+        pos[2] + front[2] * 2,
+    ];
     if front == [0, -1, 0] && deployer_belt_below(game, target) {
         return;
     }
     let punch = get_int(nbt, "dpunch", 0) == 1;
     let held = dep_held(nbt);
-    let lo = [f64::from(target[0]), f64::from(target[1]), f64::from(target[2])];
+    let lo = [
+        f64::from(target[0]),
+        f64::from(target[1]),
+        f64::from(target[2]),
+    ];
     let corner_lo = horizon_core::geometry::Vec3::new(lo[0], lo[1], lo[2]);
     let corner_hi = horizon_core::geometry::Vec3::new(lo[0] + 1.0, lo[1] + 1.0, lo[2] + 1.0);
     let mut mobs: Vec<usize> = Vec::new();
@@ -11461,11 +14349,57 @@ fn deployer_activate(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
     if punch {
         if !mobs.is_empty() {
             let i = mobs[(fan_rand() * mobs.len() as f32) as usize % mobs.len()];
-            let bonus = held.as_ref().and_then(|h| game.res.items().get(h.0.as_str()).map(|x| x.attack_damage)).unwrap_or(0.0);
+            let bonus = held
+                .as_ref()
+                .and_then(|h| game.res.items().get(h.0.as_str()).map(|x| x.attack_damage))
+                .unwrap_or(0.0);
             let mc = game.mobs[i].bounds().center();
             let c = [mc.x, mc.y, mc.z];
             deployer_watch_kill(game, pos, c);
-            game.mobs[i].damage(1.0 + bonus, Damage::of(DamageKind::PlayerAttack));
+            let weapon = held.as_ref().map(|h| dep_data_stack(nbt, &h.0, 1));
+            let kind = game.mobs[i].kind.id.to_string();
+            let amount = dep_enchanted_damage(game, weapon.as_ref(), &kind, 1.0 + bonus);
+            game.mobs[i].damage(amount, Damage::of(DamageKind::PlayerAttack));
+            if let Some(w) = weapon.as_ref() {
+                // the knockback enchantment: Player.attack's extra knockback at full strength, the way the deployer faces
+                let ctx = horizon_client::enchant::EffectContext {
+                    this: Some(&kind),
+                    attacker: Some("minecraft:player"),
+                    direct_attacker: Some("minecraft:player"),
+                    is_direct: true,
+                    items: Some(game.res.items()),
+                    ..Default::default()
+                };
+                let mut random = game.world.random.clone();
+                let enchanted = game.res.stations().enchantments.modify_value(
+                    Some(w),
+                    "minecraft:knockback",
+                    &ctx,
+                    &mut random,
+                    0.0,
+                );
+                game.world.random = random;
+                let (strength, _) =
+                    horizon_client::attack_strength::extra_knockback(enchanted, 1.0, false);
+                if strength > 0.0 {
+                    let (xd, zd) = if front[1] == 0 {
+                        (f64::from(-front[0]), f64::from(-front[2]))
+                    } else {
+                        (-1.0, 0.0)
+                    };
+                    game.mobs[i].knockback(f64::from(strength), xd, zd);
+                }
+                // the weapon's post-attack effects (fire aspect, bane of arthropods, ...), run as if it were in a hand
+                let saved = game.held().cloned();
+                *game.held_mut() = Some(w.clone());
+                game.post_attack(i);
+                *game.held_mut() = saved;
+            }
+            // Item.hurtEnemy: a sword wears 1, a pickaxe, axe, shovel or hoe 2
+            if let Some((h, _)) = held.as_ref() {
+                let w = dep_hit_wear(game, h);
+                dep_wear(game, nbt, w);
+            }
             return;
         }
         deployer_mine(game, pos, nbt, target, held.as_ref().map(|h| h.0.clone()));
@@ -11481,7 +14415,12 @@ fn deployer_activate(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
     if deployer_apply_world(game, pos, nbt, target) {
         return;
     }
-    let edible = game.res.items().get(item.as_str()).map(|i| i.food.is_some() && i.block.is_none()).unwrap_or(false);
+    let edible = game
+        .res
+        .items()
+        .get(item.as_str())
+        .map(|i| i.food.is_some() && i.block.is_none())
+        .unwrap_or(false);
     if edible {
         dep_consume(game, pos, nbt, false);
         return;
@@ -11493,7 +14432,13 @@ fn deployer_activate(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &
 }
 
 // Punch mode on a block: the wear builds up with each swing until the block gives way.
-fn deployer_mine(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target: [i32; 3], held: Option<String>) {
+fn deployer_mine(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    target: [i32; 3],
+    held: Option<String>,
+) {
     let state = game.world.block(target[0], target[1], target[2]);
     let facts = game.res.facts().get(state).clone();
     let name = facts.name.to_string();
@@ -11505,28 +14450,55 @@ fn deployer_mine(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target:
         game.destroy_block_progress(id, target, -1);
         return;
     }
-    let was = [get_int(nbt, "dbx", i32::MIN), get_int(nbt, "dby", i32::MIN), get_int(nbt, "dbz", i32::MIN)];
+    let was = [
+        get_int(nbt, "dbx", i32::MIN),
+        get_int(nbt, "dby", i32::MIN),
+        get_int(nbt, "dbz", i32::MIN),
+    ];
     if was != target {
         put_int(nbt, "dbx", target[0]);
         put_int(nbt, "dby", target[1]);
         put_int(nbt, "dbz", target[2]);
         put_f32(nbt, "dbp", 0.0);
     }
-    let at = [f64::from(target[0]) + 0.5, f64::from(target[1]) + 0.5, f64::from(target[2]) + 0.5];
+    let at = [
+        f64::from(target[0]) + 0.5,
+        f64::from(target[1]) + 0.5,
+        f64::from(target[2]) + 0.5,
+    ];
     let hit = facts.sounds.hit.to_string();
-    let hit = if hit.contains(':') { hit } else { String::from("minecraft:") + &hit };
+    let hit = if hit.contains(':') {
+        hit
+    } else {
+        String::from("minecraft:") + &hit
+    };
     let _ = game.native_play_local_sound(&hit, at, 0.25, 1.0, 0);
-    let stack = held.as_ref().map(|h| stack_of(h, 1));
-    let speed = game.res.items().mining_speed(stack.as_ref(), &name);
+    let stack = held.as_ref().map(|h| dep_data_stack(nbt, h, 1));
+    let mut speed = game.res.items().mining_speed(stack.as_ref(), &name);
+    if speed > 1.0 {
+        speed += game
+            .res
+            .stations()
+            .enchantments
+            .attribute_add(stack.as_ref(), "minecraft:mining_efficiency") as f32;
+    }
     let harvest = !facts.requires_tool || game.res.items().correct_for_drops(stack.as_ref(), &name);
     let divisor = if harvest { 30.0 } else { 100.0 };
-    let step = if facts.hardness == 0.0 { 1.0 } else { speed / facts.hardness / divisor } * 16.0;
+    let step = if facts.hardness == 0.0 {
+        1.0
+    } else {
+        speed / facts.hardness / divisor
+    } * 16.0;
     let total = get_f32(nbt, "dbp") + step;
     if total >= 1.0 {
         put_f32(nbt, "dbp", 0.0);
         nbt.remove(&JavaString::from("dbx"));
         game.destroy_block_progress(id, target, -1);
-        let drops = if harvest { game.block_loot_at(target, state, None) } else { Vec::new() };
+        let drops = if harvest {
+            game.block_loot_at(target, state, stack.as_ref())
+        } else {
+            Vec::new()
+        };
         let dim = game.dim.id().to_string();
         if game.native_set_block(&dim, target, BlockStateId(0), 3) {
             game.destroy_particles(target, state);
@@ -11537,6 +14509,11 @@ fn deployer_mine(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target:
                     dep_pick_up(game, nbt, &d.item, d.count);
                 }
             }
+            // Item.mineBlock: the tool wears (not for a block that breaks at once)
+            if let Some(h) = held.as_ref() {
+                let w = dep_mine_wear(game, h, &name, facts.hardness);
+                dep_wear(game, nbt, w);
+            }
         }
     } else {
         put_f32(nbt, "dbp", total);
@@ -11546,9 +14523,17 @@ fn deployer_mine(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, target:
 }
 
 // The other deployer of a fist bump: the first one found at 2, 3 or 4 steps along `front`.
-fn deployer_partner(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3]) -> Option<([i32; 3], i32)> {
+fn deployer_partner(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+) -> Option<([i32; 3], i32)> {
     for i in 2..5 {
-        let p = [pos[0] + front[0] * i, pos[1] + front[1] * i, pos[2] + front[2] * i];
+        let p = [
+            pos[0] + front[0] * i,
+            pos[1] + front[1] * i,
+            pos[2] + front[2] * i,
+        ];
         if game.native_block(p) == DEPLOYER {
             return Some((p, i));
         }
@@ -11556,14 +14541,25 @@ fn deployer_partner(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3]) -> Opti
     None
 }
 
-fn deployer_fist_start(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound) -> bool {
-    let Some((other, i)) = deployer_partner(game, pos, front) else { return false };
-    let Some(on) = node_at(game, other) else { return false };
+fn deployer_fist_start(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    nbt: &mut Compound,
+) -> bool {
+    let Some((other, i)) = deployer_partner(game, pos, front) else {
+        return false;
+    };
+    let Some(on) = node_at(game, other) else {
+        return false;
+    };
     if on.front != neg(front) {
         return false;
     }
     let ok = game
-        .native_with_mod_block_entity(other, |e| get_int(&e.nbt, "dpunch", 0) == 1 && get_f32(&e.nbt, "speed") != 0.0)
+        .native_with_mod_block_entity(other, |e| {
+            get_int(&e.nbt, "dpunch", 0) == 1 && get_f32(&e.nbt, "speed") != 0.0
+        })
         .unwrap_or(false);
     if !ok {
         return false;
@@ -11584,9 +14580,15 @@ fn deployer_fist_start(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt:
 }
 
 fn deployer_fist_trigger(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nbt: &mut Compound) {
-    let Some((other, _)) = deployer_partner(game, pos, front) else { return };
+    let Some((other, _)) = deployer_partner(game, pos, front) else {
+        return;
+    };
     let ready = game
-        .native_with_mod_block_entity(other, |e| get_int(&e.nbt, "dfb", 0) == 1 && get_int(&e.nbt, "dst", 0) == 1 && get_int(&e.nbt, "dt", 0) <= 0)
+        .native_with_mod_block_entity(other, |e| {
+            get_int(&e.nbt, "dfb", 0) == 1
+                && get_int(&e.nbt, "dst", 0) == 1
+                && get_int(&e.nbt, "dt", 0) <= 0
+        })
         .unwrap_or(false);
     if !ready {
         return;
@@ -11603,10 +14605,22 @@ fn deployer_fist_trigger(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], nb
         f64::from(pos[1] + other[1]) / 2.0 + 0.5,
         f64::from(pos[2] + other[2]) / 2.0 + 0.5,
     ];
-    let _ = game.native_play_local_sound("minecraft:entity.player.attack.nodamage", mid, 0.75, 0.75, 0);
+    let _ = game.native_play_local_sound(
+        "minecraft:entity.player.attack.nodamage",
+        mid,
+        0.75,
+        0.75,
+        0,
+    );
 }
 
-fn deployer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
+fn deployer_tick(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    speed: f32,
+) -> bool {
     if !server_side(game) {
         return false;
     }
@@ -11618,7 +14632,11 @@ fn deployer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &No
     let front = me.front;
     // a block that was being worn away and is gone ends its cracks
     if get_int(nbt, "dbx", i32::MIN) != i32::MIN {
-        let b = [get_int(nbt, "dbx", 0), get_int(nbt, "dby", 0), get_int(nbt, "dbz", 0)];
+        let b = [
+            get_int(nbt, "dbx", 0),
+            get_int(nbt, "dby", 0),
+            get_int(nbt, "dbz", 0),
+        ];
         if is_air_name(&game.native_block(b)) {
             game.destroy_block_progress(drill_id(pos), b, -1);
             nbt.remove(&JavaString::from("dbx"));
@@ -11631,7 +14649,11 @@ fn deployer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &No
         return false;
     }
     let state = get_int(nbt, "dst", 0);
-    let target = [pos[0] + front[0] * 2, pos[1] + front[1] * 2, pos[2] + front[2] * 2];
+    let target = [
+        pos[0] + front[0] * 2,
+        pos[1] + front[1] * 2,
+        pos[2] + front[2] * 2,
+    ];
     if state == 1 {
         if get_int(nbt, "dfb", 0) == 1 {
             deployer_fist_trigger(game, pos, front, nbt);
@@ -11641,7 +14663,11 @@ fn deployer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &No
         if !punch && front == [0, -1, 0] {
             if let Some((held, _)) = dep_held(nbt) {
                 if let Some((i, rec)) = deploy_pick(game, target, &held) {
-                    let sanding = ingredient_has(game, &serde_json::json!({ "tag": "create:sandpaper" }), &held);
+                    let sanding = ingredient_has(
+                        game,
+                        &serde_json::json!({ "tag": "create:sandpaper" }),
+                        &held,
+                    );
                     deploy_apply(game, target, i, &rec);
                     dep_consume(game, pos, nbt, rec.keep);
                     // BeltDeployerCallbacks: a used up item breaks, then the pick up sound, then the sanding
@@ -11689,8 +14715,9 @@ fn deployer_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &No
         }
     }
     if let Some((h, c)) = dep_held(nbt) {
-        if overflow.len() <= 10 && !dep_passes(nbt, &h) {
-            overflow.push((h, c));
+        let hs = dep_data_stack(nbt, &h, c);
+        if overflow.len() <= 10 && !filter_ok_stack(&dep_filter(nbt), &hs) {
+            overflow.push((cid(&hs), c));
             dep_set(nbt, None, 0);
             moved = true;
         }
@@ -11763,35 +14790,59 @@ fn deployer_hit(game: &Game<'_>, pos: [i32; 3]) -> Option<[f64; 3]> {
         let (t0, t1) = ((lo[a] - o[a]) / d[a], (lo[a] + 1.0 - o[a]) / d[a]);
         t_in = t_in.max(t0.min(t1));
     }
-    Some([o[0] + d[0] * t_in - lo[0], o[1] + d[1] * t_in - lo[1], o[2] + d[2] * t_in - lo[2]])
+    Some([
+        o[0] + d[0] * t_in - lo[0],
+        o[1] + d[1] * t_in - lo[1],
+        o[2] + d[2] * t_in - lo[2],
+    ])
 }
 
 // A click on the deployer. The wrench on the front face flips between use and punch. An item on one of the two
 // side faces sets the filter (the same item again clears it). With the hand near the front a click swaps the
 // player stack with the held one.
 fn deployer_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>) -> bool {
-    let Some(me) = node_at(game, pos) else { return false };
-    let Some((face, depth)) = deployer_aim(game, pos, me.front) else { return false };
+    let Some(me) = node_at(game, pos) else {
+        return false;
+    };
+    let Some((face, depth)) = deployer_aim(game, pos, me.front) else {
+        return false;
+    };
     if held_item.as_deref() == Some("create:wrench") {
         if face != me.front {
             return false;
         }
-        let now = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "dpunch", 0)).unwrap_or(0);
+        let now = game
+            .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "dpunch", 0))
+            .unwrap_or(0);
         let next = if now == 1 { 0 } else { 1 };
-        let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "dpunch", next));
+        let _ =
+            game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "dpunch", next));
         game.native_block_entity_sync(pos);
-        say(game, if next == 1 { "Deployer: punch mode" } else { "Deployer: use mode" });
+        say(
+            game,
+            if next == 1 {
+                "Deployer: punch mode"
+            } else {
+                "Deployer: use mode"
+            },
+        );
         return true;
     }
-    let side = face != [0; 3] && axis_of(face) != axis_of(me.front) && axis_of(face) != me.chain_axis();
+    let side =
+        face != [0; 3] && axis_of(face) != axis_of(me.front) && axis_of(face) != me.chain_axis();
     // only the square of the filter slot (the middle of a side face) sets the filter; the rest of the block hands
     // the item to the hand, as in Create
     let on_slot = side
         && deployer_hit(game, pos)
-            .map(|p| (0..3).filter(|a| *a != axis_of(face)).all(|a| (p[a] - 0.5).abs() <= 0.25))
+            .map(|p| {
+                (0..3)
+                    .filter(|a| *a != axis_of(face))
+                    .all(|a| (p[a] - 0.5).abs() <= 0.25)
+            })
             .unwrap_or(false);
     if on_slot {
         let Some(item) = held_item else { return false };
+        let item = held_filter(game, &item);
         let cleared = game
             .native_with_mod_block_entity(pos, move |e| {
                 if dep_filter(&e.nbt) == item {
@@ -11804,27 +14855,49 @@ fn deployer_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>)
             })
             .unwrap_or(false);
         game.native_block_entity_sync(pos);
-        say(game, if cleared { "Deployer: filter cleared" } else { "Deployer: filter set" });
+        say(
+            game,
+            if cleared {
+                "Deployer: filter cleared"
+            } else {
+                "Deployer: filter set"
+            },
+        );
         return true;
     }
     let _ = depth;
     let player = game.held().cloned();
-    let inside = game.native_with_mod_block_entity(pos, |e| dep_held(&e.nbt).map(|h| (h, dep_dmg(&e.nbt)))).flatten();
+    let inside = game
+        .native_with_mod_block_entity(pos, |e| {
+            dep_held(&e.nbt).map(|(h, c)| dep_data_stack(&e.nbt, &h, c))
+        })
+        .flatten();
     if player.is_none() && inside.is_none() {
         return false;
     }
-    let put = player.map(|p| ((p.item.to_string(), p.count), p.damage));
+    let put = player.map(|p| ((p.item.to_string(), p.count), p.damage, belt_data(&p)));
     let _ = game.native_with_mod_block_entity(pos, move |e| match put {
-        Some((h, d)) => dep_set(&mut e.nbt, Some(h), d),
+        Some((h, d, x)) => {
+            dep_set(&mut e.nbt, Some(h), d);
+            dep_put_data(&mut e.nbt, &x);
+        }
         None => dep_set(&mut e.nbt, None, 0),
     });
-    *game.held_mut() = inside.map(|((i, c), d)| dep_stack(&i, c, d));
+    *game.held_mut() = inside;
     game.native_block_entity_sync(pos);
     true
 }
 
 // The deployer lets go of everything it carries when it is broken.
 fn deployer_spill(game: &mut Game<'_>, pos: [i32; 3]) {
+    // what it holds goes out with its data and damage
+    let _ = game.native_with_mod_block_entity(pos, |e| {
+        if let Some((h, c)) = dep_held(&e.nbt) {
+            let id = cid(&dep_data_stack(&e.nbt, &h, c));
+            pair_store(&mut e.nbt, "dh", &[(id, c)]);
+            e.nbt.remove(&JavaString::from("dhx"));
+        }
+    });
     spill_lists(game, pos, &["dh", "dinv", "dov"]);
 }
 
@@ -11832,7 +14905,14 @@ static DEPLOYER_VIEW: Mutex<Vec<([i32; 3], i32, i32, f64)>> = Mutex::new(Vec::ne
 
 // DeployerBlockEntity.getHandOffset: how far out the hand is. The timer that last arrived is run on by the time
 // since, at the timer speed of the shaft.
-fn deployer_offset(pos: [i32; 3], nbt: &Compound, speed: f64, now: f64, pose_len: f32, reach: f32) -> f32 {
+fn deployer_offset(
+    pos: [i32; 3],
+    nbt: &Compound,
+    speed: f64,
+    now: f64,
+    pose_len: f32,
+    reach: f32,
+) -> f32 {
     let state = get_int(nbt, "dst", 0);
     let timer = get_int(nbt, "dt", 0);
     let mut since = 0.0f64;
@@ -11863,11 +14943,24 @@ fn deployer_offset(pos: [i32; 3], nbt: &Compound, speed: f64, now: f64, pose_len
     (progress * (reach + pose_len)).min(21.0 / 16.0)
 }
 
-fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let Some(value) = game.native_block_state_property(state, "facing") else { return };
+fn deployer_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
     let value = value.to_string();
-    let Some(front) = parse_dir(&value) else { return };
-    let first = game.native_block_state_property(state, "axis_along_first").map(|v| v == "true").unwrap_or(false);
+    let Some(front) = parse_dir(&value) else {
+        return;
+    };
+    let first = game
+        .native_block_state_property(state, "axis_along_first")
+        .map(|v| v == "true")
+        .unwrap_or(false);
     let mut node = Node::new(Kind::Deployer, axis_of(front), front);
     node.first = first;
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
@@ -11884,7 +14977,11 @@ fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: 
         }
     }
     let now = draw.game_time as f64 + f64::from(draw.partial);
-    let reach = if get_f32(&entity.nbt, "dre") > 0.0 { get_f32(&entity.nbt, "dre") } else { 0.75 };
+    let reach = if get_f32(&entity.nbt, "dre") > 0.0 {
+        get_f32(&entity.nbt, "dre")
+    } else {
+        0.75
+    };
     let held = dep_held(&entity.nbt);
     let punch = get_int(&entity.nbt, "dpunch", 0) == 1;
     let (hand, pose_len) = if punch {
@@ -11903,13 +15000,23 @@ fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: 
     if first ^ (axis_of(front) == 2) {
         draw.rotate_about(f, 90.0, [0.5, 0.5, 0.5]);
     }
-    game.native_draw_block(draw, "create:deployer_pole_part", &[("facing", value.as_str())]);
+    game.native_draw_block(
+        draw,
+        "create:deployer_pole_part",
+        &[("facing", value.as_str())],
+    );
     draw.pop();
     game.native_draw_block(draw, hand, &[("facing", value.as_str())]);
     draw.pop();
     if let Some((item, count)) = held {
-        let stack = dep_stack(&item, count, dep_dmg(&entity.nbt));
-        let is_block = game.res.items().get(item.as_str()).map(|i| i.block.is_some()).unwrap_or(false) && !flat_item(game, &stack);
+        let stack = dep_data_stack(&entity.nbt, &item, count);
+        let is_block = game
+            .res
+            .items()
+            .get(item.as_str())
+            .map(|i| i.block.is_some())
+            .unwrap_or(false)
+            && !flat_item(game, &stack);
         let yaw = if front[1] != 0 {
             0.0f32
         } else {
@@ -11934,7 +15041,11 @@ fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: 
         };
         let display = front[1] > 0 && speed == 0.0 && !punch;
         draw.push();
-        draw.translate([0.5 + f[0] * offset, 0.5 + f[1] * offset, 0.5 + f[2] * offset]);
+        draw.translate([
+            0.5 + f[0] * offset,
+            0.5 + f[1] * offset,
+            0.5 + f[2] * offset,
+        ]);
         draw.rotate_about([0.0, 1.0, 0.0], yaw, [0.0, 0.0, 0.0]);
         if !display {
             draw.rotate_about([1.0, 0.0, 0.0], x_rot, [0.0, 0.0, 0.0]);
@@ -11948,7 +15059,11 @@ fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: 
             let scale = if is_block { 1.25f32 } else { 1.0 };
             draw.translate([0.0, if is_block { 0.5625 } else { 0.6875 }, 0.0]);
             draw.scale([scale, scale, scale]);
-            draw.rotate_about([0.0, 1.0, 0.0], ((draw.game_time as f64 + f64::from(draw.partial)) % 360.0) as f32, [0.0, 0.0, 0.0]);
+            draw.rotate_about(
+                [0.0, 1.0, 0.0],
+                ((draw.game_time as f64 + f64::from(draw.partial)) % 360.0) as f32,
+                [0.0, 0.0, 0.0],
+            );
             context = DisplayContext::Ground;
         } else {
             let scale = if is_block {
@@ -11959,7 +15074,11 @@ fn deployer_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: 
                 0.5
             };
             draw.scale([scale, scale, scale]);
-            context = if punch { DisplayContext::ThirdPersonRightHand } else { DisplayContext::Fixed };
+            context = if punch {
+                DisplayContext::ThirdPersonRightHand
+            } else {
+                DisplayContext::Fixed
+            };
         }
         game.native_draw_item(draw, &stack, context, None, pos[0] ^ pos[2]);
         draw.pop();
@@ -11978,12 +15097,25 @@ fn harvester_placement(
     answer: &mut Option<Option<BlockStateId>>,
 ) {
     let normal = context.face.normal();
-    let mut facing = if normal[1] != 0 { neg(nearest_looking(context.yaw, 0.0)) } else { normal };
+    let mut facing = if normal[1] != 0 {
+        neg(nearest_looking(context.yaw, 0.0))
+    } else {
+        normal
+    };
     if normal[1] == 0 {
-        let back = BlockPos::new(context.pos.x - normal[0], context.pos.y - normal[1], context.pos.z - normal[2]);
+        let back = BlockPos::new(
+            context.pos.x - normal[0],
+            context.pos.y - normal[1],
+            context.pos.z - normal[2],
+        );
         let st = level.block_state(back);
         if level.facts.get(st).name.to_string() == "create:mechanical_harvester" {
-            if let Some(f) = level.registry.state(st).and_then(|s| s.properties.get("facing")).and_then(|v| parse_dir(v)) {
+            if let Some(f) = level
+                .registry
+                .state(st)
+                .and_then(|s| s.properties.get("facing"))
+                .and_then(|v| parse_dir(v))
+            {
                 facing = f;
             }
         }
@@ -12026,6 +15158,26 @@ pub fn block_entity(block: &str, entity: &mut Option<(String, Compound)>) {
         *entity = Some((CHUTE_BE.to_string(), Compound::new()));
         return;
     }
+    if entity.is_none() && block == LINK_BLOCK {
+        *entity = Some((LINK_BE.to_string(), Compound::new()));
+        return;
+    }
+    if entity.is_none() && block == LECTERN_CTRL {
+        *entity = Some((LECT_BE.to_string(), Compound::new()));
+        return;
+    }
+    if entity.is_none() && block == ANALOG_LEVER {
+        *entity = Some((ANALOG_BE.to_string(), Compound::new()));
+        return;
+    }
+    if entity.is_none() && block == VAULT_BLOCK {
+        *entity = Some((VAULT_BE.to_string(), Compound::new()));
+        return;
+    }
+    if entity.is_none() && block == CRATE_BLOCK {
+        *entity = Some((CRATE_BE.to_string(), Compound::new()));
+        return;
+    }
     if entity.is_none() && kind_of(block).is_some() {
         let mut c = Compound::new();
         set_state(&mut c, 0.0, NONE_HOPS, None);
@@ -12034,22 +15186,55 @@ pub fn block_entity(block: &str, entity: &mut Option<(String, Compound)>) {
 }
 
 pub fn ticks(block: &str, ticks: &mut bool) {
-    if kind_of(block).is_some() || is_fluid_block(block) || block == BASIN_BLOCK || block == DEPOT_BLOCK || block == BURNER_BLOCK || block == ENGINE_BLOCK || is_chute_name(block) || funnel_brass(block).is_some() || tunnel_name(block) {
+    if kind_of(block).is_some()
+        || block == CRATE_BLOCK
+        || block == VAULT_BLOCK
+        || block == LINK_BLOCK
+        || is_fluid_block(block)
+        || block == BASIN_BLOCK
+        || block == DEPOT_BLOCK
+        || block == BURNER_BLOCK
+        || block == ENGINE_BLOCK
+        || is_chute_name(block)
+        || funnel_brass(block).is_some()
+        || tunnel_name(block)
+    {
         *ticks = true;
     }
 }
 
 pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    attr_ensure(game);
     if game.native_window() {
         client_fx(game, pos, &entity.nbt);
-    } else if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(8) == 0 && game.native_block(pos) == "create:belt" {
+    } else if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(8) == 0
+        && game.native_block(pos) == "create:belt"
+    {
         // keeps the outline of every belt (placed now or in an old world) in step with its facing, part and slope
         belt_shape_fix(game, pos);
-    } else if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(8) == 3 && game.native_block(pos) == "create:mechanical_crafter" {
+    } else if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(8) == 3
+        && game.native_block(pos) == "create:mechanical_crafter"
+    {
         crafter_look_fix(game, pos);
     }
     if entity.id == FLUID_BE {
         fluid_tick(game, pos, entity);
+        return;
+    }
+    if entity.id == CRATE_BE {
+        if !game.native_window() {
+            crate_tick(entity);
+        }
+        return;
+    }
+    if entity.id == LINK_BE {
+        link_tick(game, pos, entity);
+        return;
+    }
+    if entity.id == VAULT_BE {
+        if !game.native_window() {
+            vault_tick(game, pos, entity);
+        }
         return;
     }
     if entity.id == DEPOT_BE {
@@ -12141,13 +15326,17 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         if let Ok(mut slot) = COMMIT.lock() {
             if let Some((key, value)) = *slot {
                 if key == pos {
-                    put_int(&mut entity.nbt, "rpm", value.clamp(-MOTOR_MAX_RPM, MOTOR_MAX_RPM));
+                    put_int(
+                        &mut entity.nbt,
+                        "rpm",
+                        value.clamp(-MOTOR_MAX_RPM, MOTOR_MAX_RPM),
+                    );
                     *slot = None;
                 }
             }
         }
     }
-    let out = if me.kind.is_source() {
+    let mut out = if me.kind.is_source() {
         let target = source_target(game, pos, &me, &entity.nbt);
         put_f32(&mut entity.nbt, "target", target);
         let mut load = get_int(&entity.nbt, "load", 0);
@@ -12194,11 +15383,41 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     } else {
         step(game, pos, &me, &entity.nbt)
     };
+    if !me.kind.is_source() {
+        let mut ovh = 0;
+        if out.speed == 0.0 {
+            let due =
+                (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2]) * 3).rem_euclid(5) == 0;
+            if due {
+                if let Some((h, l, c)) = over_near(game, pos, &me) {
+                    ovh = h;
+                    out.load = l;
+                    out.cap = c;
+                }
+            } else {
+                ovh = get_int(&entity.nbt, "ovh", 0);
+                if ovh > 0 {
+                    out.load = get_int(&entity.nbt, "load", 0);
+                    out.cap = get_int(&entity.nbt, "cap", 0);
+                }
+            }
+        }
+        put_int(&mut entity.nbt, "ovh", ovh);
+    }
+    let load_changed = me.kind == Kind::Stressometer
+        && (get_int(&entity.nbt, "load", 0) != out.load
+            || get_int(&entity.nbt, "cap", 0) != out.cap);
     set_state(&mut entity.nbt, out.speed, out.hops, out.parent);
     put_int(&mut entity.nbt, "load", out.load);
     put_int(&mut entity.nbt, "cap", out.cap);
+    if load_changed {
+        game.native_block_entity_sync(pos);
+    }
     if me.kind == Kind::Drill {
         drill_tick(game, pos, &mut entity.nbt, &me, out.speed);
+    }
+    if me.kind == Kind::Backtank {
+        tank_tick(game, pos, &mut entity.nbt, out.speed);
     }
     if matches!(me.kind, Kind::Bearing | Kind::Windmill) {
         bearing_tick(game, pos, &mut entity.nbt, &me, old, out.speed);
@@ -12254,7 +15473,10 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             put_f32(&mut entity.nbt, "hl", t);
             game.native_block_entity_sync(pos);
         }
-        if moved || was || (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(20) == 0 {
+        if moved
+            || was
+            || (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(20) == 0
+        {
             let l = get_f32(&entity.nbt, "hl");
             hose_blocks(game, pos, l, moved);
         }
@@ -12281,7 +15503,9 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     {
         redstone_sync(game, pos);
     }
-    if me.is_chain() && (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(5) == 0 {
+    if me.is_chain()
+        && (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(5) == 0
+    {
         chain_part(game, pos, &me);
     }
     if me.kind == Kind::Motor {
@@ -12308,7 +15532,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             }
         }
         let ex = get_text(&entity.nbt, "ex");
-        c.insert(JavaString::from("ex"), Tag::String(JavaString::from(ex.as_str())));
+        c.insert(
+            JavaString::from("ex"),
+            Tag::String(JavaString::from(ex.as_str())),
+        );
         *tag = Some(c);
         return;
     }
@@ -12319,7 +15546,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         }
         for key in ["fl0", "fl1", "fl2", "fl3"] {
             let text = get_text(&entity.nbt, key);
-            c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+            c.insert(
+                JavaString::from(key),
+                Tag::String(JavaString::from(text.as_str())),
+            );
         }
         *tag = Some(c);
         return;
@@ -12327,7 +15557,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == FUNNEL_BE {
         let mut c = Compound::new();
         let flt = get_text(&entity.nbt, "flt");
-        c.insert(JavaString::from("flt"), Tag::String(JavaString::from(flt.as_str())));
+        c.insert(
+            JavaString::from("flt"),
+            Tag::String(JavaString::from(flt.as_str())),
+        );
         put_int(&mut c, "cnt", get_int(&entity.nbt, "cnt", 16));
         // the flaps swing on the client by these two
         put_int(&mut c, "fa", get_int(&entity.nbt, "fa", 0));
@@ -12338,11 +15571,20 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == CHUTE_BE {
         let mut c = Compound::new();
         let fs = get_text(&entity.nbt, "fs");
-        c.insert(JavaString::from("fs"), Tag::String(JavaString::from(fs.as_str())));
+        c.insert(
+            JavaString::from("fs"),
+            Tag::String(JavaString::from(fs.as_str())),
+        );
         let it = get_text(&entity.nbt, "it");
-        c.insert(JavaString::from("it"), Tag::String(JavaString::from(it.as_str())));
+        c.insert(
+            JavaString::from("it"),
+            Tag::String(JavaString::from(it.as_str())),
+        );
         let flt = get_text(&entity.nbt, "flt");
-        c.insert(JavaString::from("flt"), Tag::String(JavaString::from(flt.as_str())));
+        c.insert(
+            JavaString::from("flt"),
+            Tag::String(JavaString::from(flt.as_str())),
+        );
         for key in ["ic", "tm", "mv", "cnt"] {
             put_int(&mut c, key, get_int(&entity.nbt, key, 0));
         }
@@ -12367,11 +15609,17 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         let mut c = Compound::new();
         for key in ["in", "out"] {
             let text = get_text(&entity.nbt, key);
-            c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+            c.insert(
+                JavaString::from(key),
+                Tag::String(JavaString::from(text.as_str())),
+            );
         }
         put_int(&mut c, "mix", get_int(&entity.nbt, "mix", 0));
         let fl = get_text(&entity.nbt, "fl");
-        c.insert(JavaString::from("fl"), Tag::String(JavaString::from(fl.as_str())));
+        c.insert(
+            JavaString::from("fl"),
+            Tag::String(JavaString::from(fl.as_str())),
+        );
         put_int(&mut c, "fa", get_int(&entity.nbt, "fa", 0));
         *tag = Some(c);
         return;
@@ -12379,10 +15627,16 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == FLUID_BE {
         let mut c = Compound::new();
         let fl = get_text(&entity.nbt, "fl");
-        c.insert(JavaString::from("fl"), Tag::String(JavaString::from(fl.as_str())));
+        c.insert(
+            JavaString::from("fl"),
+            Tag::String(JavaString::from(fl.as_str())),
+        );
         put_int(&mut c, "fa", get_int(&entity.nbt, "fa", 0));
         let ff = get_text(&entity.nbt, "ff");
-        c.insert(JavaString::from("ff"), Tag::String(JavaString::from(ff.as_str())));
+        c.insert(
+            JavaString::from("ff"),
+            Tag::String(JavaString::from(ff.as_str())),
+        );
         put_int(&mut c, "fd", get_int(&entity.nbt, "fd", 0));
         put_int(&mut c, "sw", get_int(&entity.nbt, "sw", 0));
         // the spout's filling: when it began and what it pours (the stream is drawn from these)
@@ -12390,16 +15644,24 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "sd", get_int(&entity.nbt, "sd", 0));
         put_text(&mut c, "sf", &get_text(&entity.nbt, "sf"));
         let hi = get_text(&entity.nbt, "hi");
-        c.insert(JavaString::from("hi"), Tag::String(JavaString::from(hi.as_str())));
+        c.insert(
+            JavaString::from("hi"),
+            Tag::String(JavaString::from(hi.as_str())),
+        );
         put_int(&mut c, "ht", get_int(&entity.nbt, "ht", 0));
         let att = get_text(&entity.nbt, "as");
-        c.insert(JavaString::from("as"), Tag::String(JavaString::from(att.as_str())));
+        c.insert(
+            JavaString::from("as"),
+            Tag::String(JavaString::from(att.as_str())),
+        );
         *tag = Some(c);
         return;
     }
     if entity.id == BE_ID {
         let mut c = Compound::new();
         put_f32(&mut c, "speed", get_f32(&entity.nbt, "speed"));
+        put_int(&mut c, "load", get_int(&entity.nbt, "load", 0));
+        put_int(&mut c, "cap", get_int(&entity.nbt, "cap", 0));
         put_f32(&mut c, "sqm", get_f32(&entity.nbt, "sqm"));
         // the way to the block feeding this one: a gearbox draws each of its shaft halves by it
         if let Some(p) = get_parent(&entity.nbt) {
@@ -12419,18 +15681,27 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_f32(&mut c, "mp", get_f32(&entity.nbt, "mp"));
         put_f32(&mut c, "hl", get_f32(&entity.nbt, "hl"));
         let bi = get_text(&entity.nbt, "bi");
-        c.insert(JavaString::from("bi"), Tag::String(JavaString::from(bi.as_str())));
+        c.insert(
+            JavaString::from("bi"),
+            Tag::String(JavaString::from(bi.as_str())),
+        );
         put_int(&mut c, "sp", get_int(&entity.nbt, "sp", 0));
         for key in ["cp", "cr", "ch", "cs", "bp", "bx", "by", "bz"] {
             put_int(&mut c, key, get_int(&entity.nbt, key, 0));
         }
         for key in ["mi", "cq", "bc", "bv"] {
             let text = get_text(&entity.nbt, key);
-            c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+            c.insert(
+                JavaString::from(key),
+                Tag::String(JavaString::from(text.as_str())),
+            );
         }
         for key in ["ci", "si", "co", "mq"] {
             let text = get_text(&entity.nbt, key);
-            c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
+            c.insert(
+                JavaString::from(key),
+                Tag::String(JavaString::from(text.as_str())),
+            );
         }
         if get_int(&entity.nbt, "exq", -1) >= 0 {
             // a portable storage interface: how far it is out, over what gap, whether powered and connected
@@ -12489,14 +15760,32 @@ fn fresh_click(game: &Game<'_>, pos: [i32; 3]) -> bool {
 }
 
 fn stack_of(item: &str, count: u32) -> ItemStack {
-    ItemStack { item: Arc::from(item), count, damage: 0, extra: None }
+    if let Some((id, hex)) = item.split_once('@') {
+        if let Some(mut s) = flt_data_decode(hex).into_iter().next() {
+            if *s.item == *id {
+                s.count = count;
+                return s;
+            }
+        }
+        return stack_of(id, count);
+    }
+    ItemStack {
+        item: Arc::from(item),
+        count,
+        damage: 0,
+        extra: None,
+    }
 }
 
 // Where taken items appear: at the player eyes, so they are picked up at once.
 fn at_player(game: &Game<'_>, pos: [i32; 3]) -> [f64; 3] {
     match game.eye_position() {
         Some(p) => p,
-        None => [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5],
+        None => [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 1.0,
+            f64::from(pos[2]) + 0.5,
+        ],
     }
 }
 
@@ -12566,7 +15855,9 @@ fn depot_click(game: &mut Game<'_>, pos: [i32; 3]) {
             return;
         }
     }
-    let have = game.native_with_mod_block_entity(pos, |e| depot_list(&e.nbt).len()).unwrap_or(0);
+    let have = game
+        .native_with_mod_block_entity(pos, |e| depot_list(&e.nbt).len())
+        .unwrap_or(0);
     if have == 0 {
         return;
     }
@@ -12583,7 +15874,13 @@ fn depot_click(game: &mut Game<'_>, pos: [i32; 3]) {
         })
         .flatten();
     if let Some((item, count)) = taken {
-        sfx(game, "minecraft:entity.item.frame.remove_item", pos, 0.6, 1.0);
+        sfx(
+            game,
+            "minecraft:entity.item.frame.remove_item",
+            pos,
+            0.6,
+            1.0,
+        );
         game.native_block_entity_sync(pos);
         let at = at_player(game, pos);
         game.spawn_item(stack_of(&item, count), at, [0.0, 0.0, 0.0], 0);
@@ -12604,7 +15901,7 @@ fn belt_take(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
                     best = i;
                 }
             }
-            let item = v[best].item.clone();
+            let item = v[best].clone();
             if v[best].count > 1 {
                 v[best].count -= 1;
             } else {
@@ -12617,7 +15914,7 @@ fn belt_take(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     let Some(item) = taken else { return false };
     game.native_block_entity_sync(pos);
     let at = at_player(game, pos);
-    game.spawn_item(stack_of(&item, 1), at, [0.0, 0.0, 0.0], 0);
+    game.spawn_item(belt_stack(&item, 1), at, [0.0, 0.0, 0.0], 0);
     true
 }
 
@@ -12625,17 +15922,51 @@ fn belt_take(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
 pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
     let name = game.res.facts().get(state).name.to_string();
     if name == DEPOT_BLOCK {
-        let all = game.native_with_mod_block_entity(pos, |e| depot_list(&e.nbt)).unwrap_or_default();
-        let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+        let all = game
+            .native_with_mod_block_entity(pos, |e| depot_list(&e.nbt))
+            .unwrap_or_default();
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
         for (item, count) in all {
             game.spawn_item(stack_of(&item, count), at, [0.0, 0.1, 0.0], 10);
         }
     } else if is_chute_name(&name) {
-        let held = game.native_with_mod_block_entity(pos, |e| chute_item(&e.nbt)).flatten();
+        let held = game
+            .native_with_mod_block_entity(pos, |e| chute_item(&e.nbt))
+            .flatten();
         if let Some((item, count)) = held {
-            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+            let at = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 0.5,
+                f64::from(pos[2]) + 0.5,
+            ];
             game.spawn_item(stack_of(&item, count), at, [0.0, 0.1, 0.0], 10);
         }
+    } else if name == VAULT_BLOCK {
+        let all: Vec<(String, u32)> = game
+            .native_with_mod_block_entity(pos, |e| {
+                e.items
+                    .iter()
+                    .flatten()
+                    .map(|s| (s.item.to_string(), s.count))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let at = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        for (item, count) in all {
+            game.spawn_item(stack_of(&item, count), at, [0.0, 0.1, 0.0], 10);
+        }
+    } else if name == LECTERN_CTRL {
+        lectern_destroyed(game, pos);
+    } else if is_backtank(&name) {
+        backtank_destroyed(game, pos, &name);
     } else if name == "create:millstone" {
         spill_lists(game, pos, &["mi", "mo"]);
     } else if name == DEPLOYER {
@@ -12659,7 +15990,10 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
     } else if name == "create:mechanical_bearing" || name == "create:windmill_bearing" {
         bearing_release(game, pos);
     } else if name == LARGE_WHEEL {
-        let axis = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string())).map(axis_of);
+        let axis = game
+            .native_block_state_property(state, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+            .map(axis_of);
         if let Some(a) = axis {
             large_clear(game, pos, a);
         }
@@ -12754,6 +16088,9 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         return;
     }
     let name = game.native_block(pos);
+    if extras_click(game, pos, &held_item, &name, canceled) {
+        return;
+    }
     if held_item.as_deref() == Some("create:wrench") && name == ENGINE_BLOCK {
         // the engine's rotation direction option (Create scrolls it on the engine; here the wrench flips it)
         if fresh_click(game, pos) {
@@ -12762,7 +16099,11 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                 put_int(&mut e.nbt, "rev", r);
                 r
             });
-            let text = if flipped == Some(1) { "counter-clockwise" } else { "clockwise" };
+            let text = if flipped == Some(1) {
+                "counter-clockwise"
+            } else {
+                "clockwise"
+            };
             say(game, &("Create: steam engine turns ".to_string() + text));
         }
         *canceled = true;
@@ -12790,9 +16131,23 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                     }
                 }
                 if !handled {
-                    let done = if sn { wrench_dismantle(game, pos) } else { wrench_rotate(game, pos, &name) };
+                    let done = if sn {
+                        wrench_dismantle(game, pos)
+                    } else {
+                        wrench_rotate(game, pos, &name)
+                    };
                     if done {
-                        sfx(game, if sn { "minecraft:block.anvil.place" } else { "minecraft:block.copper.hit" }, pos, 0.5, 1.2);
+                        sfx(
+                            game,
+                            if sn {
+                                "minecraft:block.anvil.place"
+                            } else {
+                                "minecraft:block.copper.hit"
+                            },
+                            pos,
+                            0.5,
+                            1.2,
+                        );
                     }
                 }
             }
@@ -12806,7 +16161,9 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
         return;
     }
-    if (name == "create:mechanical_bearing" || name == "create:windmill_bearing") && held_item.is_none() {
+    if (name == "create:mechanical_bearing" || name == "create:windmill_bearing")
+        && held_item.is_none()
+    {
         if fresh_click(game, pos) {
             bearing_toggle(game, pos);
         }
@@ -12814,7 +16171,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         return;
     }
     if name == TANK || name == SPOUT || name == DRAIN {
-        let bucket = held_item.as_deref().map(|h| h == "minecraft:bucket" || bucket_fluid(h).is_some()).unwrap_or(false);
+        let bucket = held_item
+            .as_deref()
+            .map(|h| h == "minecraft:bucket" || bucket_fluid(h).is_some())
+            .unwrap_or(false);
         if bucket {
             // Every click event of a tap is cancelled, so the bucket never places water beside the block.
             *canceled = true;
@@ -13041,7 +16401,11 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         sfx(game, "create:cranking", pos, 0.5, 1.0);
     }
     let info = game.native_with_mod_block_entity(pos, |e| {
-        (get_f32(&e.nbt, "speed"), get_int(&e.nbt, "load", 0), get_int(&e.nbt, "cap", 0))
+        (
+            get_f32(&e.nbt, "speed"),
+            get_int(&e.nbt, "load", 0),
+            get_int(&e.nbt, "cap", 0),
+        )
     });
     if let Some((speed, load, cap)) = info {
         let s = sect();
@@ -13070,24 +16434,51 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         crusher_info(game, pos);
     }
     if me.kind == Kind::Pump {
-        let held = game.native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0)));
+        let held = game.native_with_mod_block_entity(pos, |e| {
+            (get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0))
+        });
         if let Some((fl, amt)) = held {
             let s = sect();
             let what = if amt > 0 { fluid_title(&fl) } else { "empty" };
-            let line = s.clone() + "7Pump holds: " + &s + "f" + what + " " + &amt.to_string() + &s + "7 mB";
+            let line = s.clone()
+                + "7Pump holds: "
+                + &s
+                + "f"
+                + what
+                + " "
+                + &amt.to_string()
+                + &s
+                + "7 mB";
             game.native_chat(&line);
         }
     }
     if me.kind == Kind::Hose {
-        let l = game.native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "hl")).unwrap_or(0.0);
+        let l = game
+            .native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "hl"))
+            .unwrap_or(0.0);
         let s = sect();
-        let line = s.clone() + "7Hose length: " + &s + "f" + &((l * 10.0).round() / 10.0).to_string() + &s + "7 blocks (turn one way to lower, the other to raise)";
+        let line = s.clone()
+            + "7Hose length: "
+            + &s
+            + "f"
+            + &((l * 10.0).round() / 10.0).to_string()
+            + &s
+            + "7 blocks (turn one way to lower, the other to raise)";
         game.native_chat(&line);
     }
     if me.kind == Kind::Valve {
-        let open = game.native_block_property(pos, "enabled").map(|v| v == "true").unwrap_or(false);
+        let open = game
+            .native_block_property(pos, "enabled")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         let s = sect();
-        let line = s.clone() + "7Fluid Valve: " + &s + "f" + if open { "open" } else { "closed" } + &s + "7 (turn it one way to open, the other to close)";
+        let line = s.clone()
+            + "7Fluid Valve: "
+            + &s
+            + "f"
+            + if open { "open" } else { "closed" }
+            + &s
+            + "7 (turn it one way to open, the other to close)";
         game.native_chat(&line);
     }
 }
@@ -13115,6 +16506,34 @@ pub fn submit(
     }
     if block == "create:creative_motor" {
         draw.light = open_light(game, pos);
+    }
+    if matches!(block, "create:speedometer" | "create:stressometer") {
+        gauge_submit(game, pos, block, state, entity, draw);
+        return;
+    }
+    if block == ANALOG_LEVER {
+        analog_submit(game, pos, state, draw);
+        return;
+    }
+    if block == PFI_BLOCK {
+        pfi_submit(game, state, entity, draw);
+        return;
+    }
+    if is_backtank(block) {
+        backtank_submit(game, pos, block, state, entity, draw);
+        return;
+    }
+    if block == CTRL_BLOCK {
+        ctrl_submit(game, pos, state, entity, draw);
+        return;
+    }
+    if encased_cog(block) {
+        encased_cog_submit(game, pos, block, state, entity, draw);
+        return;
+    }
+    if block == CREATIVE_TANK {
+        creative_tank_submit(game, state, entity, draw);
+        return;
     }
     if block == BASIN_BLOCK {
         basin_submit(game, pos, entity, draw);
@@ -13144,9 +16563,18 @@ pub fn submit(
         funnel_flaps_submit(game, pos, state, entity, draw);
     }
     if block == "create:brass_funnel" {
-        let face = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string())).unwrap_or([0, 1, 0]);
-        let on_belt = game.native_block_state_property(state, "on_belt").map(|v| v.to_string() == "true").unwrap_or(false);
-        let inline = game.native_block_state_property(state, "inline").map(|v| v.to_string() == "true").unwrap_or(false);
+        let face = game
+            .native_block_state_property(state, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+            .unwrap_or([0, 1, 0]);
+        let on_belt = game
+            .native_block_state_property(state, "on_belt")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
+        let inline = game
+            .native_block_state_property(state, "inline")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
         let flt = get_text(&entity.nbt, "flt");
         for (n, out, y, tilt) in funnel_slot_spec(face, on_belt, inline) {
             // drawn a hair in front of the slot plane so it does not sink into the model
@@ -13163,14 +16591,16 @@ pub fn submit(
         let list = depot_list(&entity.nbt);
         let n = list.len().min(DEPOT_SLOTS);
         for (k, (item, count)) in list.iter().take(n).enumerate() {
-            let stack = ItemStack { item: Arc::from(item.as_str()), count: *count, damage: 0, extra: None };
+            let stack = stack_of(item, *count);
             let [dx, dz] = depot_spot(n, k);
             let flat = flat_item(game, &stack);
             // a flat item lies on the depot as in Create; a solid item sits on its top (13 of 16)
             let top = if flat {
                 0.84
             } else {
-                let (lo, _) = game.resolve_item(&stack, DisplayContext::Ground, None, 0).bounding_box();
+                let (lo, _) = game
+                    .resolve_item(&stack, DisplayContext::Ground, None, 0)
+                    .bounding_box();
                 0.8125 - lo.y + 0.005
             };
             for c in 0..stack_copies(*count) {
@@ -13180,7 +16610,13 @@ pub fn submit(
                 if flat {
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
-                game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (k as i32) ^ (c as i32));
+                game.native_draw_item(
+                    draw,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    pos[0] ^ pos[2] ^ (k as i32) ^ (c as i32),
+                );
                 draw.pop();
             }
         }
@@ -13196,7 +16632,11 @@ pub fn submit(
             draw.push();
             draw.translate([0.0411, 2.5 / 16.0, 0.0411]);
             draw.scale([0.9167, sy, 0.9167]);
-            game.native_draw_block(draw, "create:fluid_level_part", &[("ext", "0"), ("fluid", fl.as_str()), ("level", "8")]);
+            game.native_draw_block(
+                draw,
+                "create:fluid_level_part",
+                &[("ext", "0"), ("fluid", fl.as_str()), ("level", "8")],
+            );
             draw.pop();
         }
         // SpoutRenderer: `left` is processingTicks (20 down to 0, -1 when idle). The stream is a box 1.2 blocks
@@ -13210,7 +16650,10 @@ pub fn submit(
         let fa_now = get_int(&entity.nbt, "fa", 0);
         let (started, filled) = match SPOUT_ANIM.lock() {
             Ok(mut g) => {
-                let e = g.get_or_insert_with(HashMap::new).entry(pos).or_insert((-1.0e9, fa_now, -1.0e9));
+                let e = g
+                    .get_or_insert_with(HashMap::new)
+                    .entry(pos)
+                    .or_insert((-1.0e9, fa_now, -1.0e9));
                 if working {
                     if e.0 < -1.0e8 || now_f < e.0 {
                         e.0 = now_f;
@@ -13238,7 +16681,11 @@ pub fn submit(
         // the window game makes the particles from what this drawing hands over
         fx_register(pos, &entity.nbt);
         let p = (1.0 - (left - 5.0) / 10.0).clamp(0.0, 1.0);
-        let radius = if working && !sf.is_empty() { (2.0 * p - 1.0) * (2.0 * p - 1.0) - 1.0 } else { 0.0 };
+        let radius = if working && !sf.is_empty() {
+            (2.0 * p - 1.0) * (2.0 * p - 1.0) - 1.0
+        } else {
+            0.0
+        };
         let squeeze = if left < 0.0 {
             0.0
         } else if left < 2.0 {
@@ -13248,13 +16695,24 @@ pub fn submit(
         } else {
             radius
         };
-        for (i, part) in ["create:spout_top_part", "create:spout_middle_part", "create:spout_bottom_part"].iter().enumerate() {
+        for (i, part) in [
+            "create:spout_top_part",
+            "create:spout_middle_part",
+            "create:spout_bottom_part",
+        ]
+        .iter()
+        .enumerate()
+        {
             draw.push();
             draw.translate([0.0, -3.0 * squeeze / 32.0 * i as f32, 0.0]);
             game.native_draw_block(draw, part, &[]);
             draw.pop();
         }
-        if working && matches!(sf.as_str(), "water" | "lava" | "milk") && radius < -0.001 && left >= 0.0 {
+        if working
+            && matches!(sf.as_str(), "water" | "lava" | "milk")
+            && radius < -0.001
+            && left >= 0.0
+        {
             // the model is 3 pixels wide and reaches from 2 pixels up to 8.5 down; Java's box is |radius| pixels
             // wide and runs from the spout's foot to 1.2 blocks under it
             let width = (-radius / 3.0).max(0.01);
@@ -13269,8 +16727,12 @@ pub fn submit(
     }
     if block == GLASS {
         let fl = get_text(&entity.nbt, "ff");
-        let Some(a) = game.native_block_state_property(state, "axis") else { return };
-        let Some(axis) = parse_axis(&a.to_string()) else { return };
+        let Some(a) = game.native_block_state_property(state, "axis") else {
+            return;
+        };
+        let Some(axis) = parse_axis(&a.to_string()) else {
+            return;
+        };
         if fl.is_empty() {
             draw.keep();
             return;
@@ -13282,7 +16744,15 @@ pub fn submit(
             frame = 7 - frame;
         }
         let frame = frame.to_string();
-        game.native_draw_block(draw, "create:pipe_flow_part", &[("axis", axis_char(axis)), ("fluid", fl.as_str()), ("frame", frame.as_str())]);
+        game.native_draw_block(
+            draw,
+            "create:pipe_flow_part",
+            &[
+                ("axis", axis_char(axis)),
+                ("fluid", fl.as_str()),
+                ("frame", frame.as_str()),
+            ],
+        );
         return;
     }
     if block == DRAIN {
@@ -13293,7 +16763,12 @@ pub fn submit(
             let el = draw.game_time as f32 + draw.partial - get_int(&entity.nbt, "ht", 0) as f32;
             let prog = (el / DRAIN_TIME as f32).clamp(0.0, 1.0);
             let tilt = (el / 10.0).clamp(0.0, 1.0) * 75.0;
-            let stack = ItemStack { item: Arc::from(hi.as_str()), count: 1, damage: 0, extra: None };
+            let stack = ItemStack {
+                item: Arc::from(hi.as_str()),
+                count: 1,
+                damage: 0,
+                extra: None,
+            };
             draw.push();
             draw.translate([0.5, 1.0, 0.5]);
             draw.rotate_about([0.0, 0.0, 1.0], -tilt, [0.0, 0.0, 0.0]);
@@ -13310,12 +16785,18 @@ pub fn submit(
             }
         }
         if amt > 0 && !fl.is_empty() {
-            let level = ((amt * 8 + SPOUT_CAP - 1) / SPOUT_CAP).clamp(1, 8).to_string();
-            game.native_draw_block(draw, "create:drain_fluid_part", &[("fluid", fl.as_str()), ("level", level.as_str())]);
+            let level = ((amt * 8 + SPOUT_CAP - 1) / SPOUT_CAP)
+                .clamp(1, 8)
+                .to_string();
+            game.native_draw_block(
+                draw,
+                "create:drain_fluid_part",
+                &[("fluid", fl.as_str()), ("level", level.as_str())],
+            );
         }
         return;
     }
-    if block == PIPE {
+    if block == PIPE || block == ENC_PIPE {
         for d in DIRS.iter() {
             if !pipe_open(game, pos, *d) {
                 continue;
@@ -13329,13 +16810,19 @@ pub fn submit(
                 _ => &["drain"],
             };
             for kind in parts {
-                game.native_draw_block(draw, "create:pipe_attach_part", &[("facing", dir_name(*d)), ("kind", *kind)]);
+                game.native_draw_block(
+                    draw,
+                    "create:pipe_attach_part",
+                    &[("facing", dir_name(*d)), ("kind", *kind)],
+                );
             }
         }
         return;
     }
     if block == HOSE {
-        let Some(f) = game.native_block_state_property(state, "facing") else { return };
+        let Some(f) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
         let f = f.to_string();
         let Some(front) = parse_dir(&f) else { return };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
@@ -13345,7 +16832,11 @@ pub fn submit(
         let mut about = [0.0f32; 3];
         about[axis] = 1.0;
         draw.push();
-        draw.rotate_about(about, (speed * 0.3 * (draw.game_time as f64 + f64::from(draw.partial))) as f32 % 360.0, [0.5, 0.5, 0.5]);
+        draw.rotate_about(
+            about,
+            (speed * 0.3 * (draw.game_time as f64 + f64::from(draw.partial))) as f32 % 360.0,
+            [0.5, 0.5, 0.5],
+        );
         game.native_draw_block(draw, "create:hose_coil_part", &[("facing", f.as_str())]);
         draw.pop();
         half_shaft(game, pos, cw(front), speed, draw);
@@ -13378,15 +16869,24 @@ pub fn submit(
         let fl = get_text(&entity.nbt, "fl");
         let amt = get_int(&entity.nbt, "fa", 0);
         if amt > 0 && !fl.is_empty() {
-            let level = ((amt * 8 + TANK_CAP - 1) / TANK_CAP).clamp(1, 8).to_string();
+            let level = ((amt * 8 + TANK_CAP - 1) / TANK_CAP)
+                .clamp(1, 8)
+                .to_string();
             let mut ext = 0;
             let layer = tank_layer(game, pos);
-            for (bit, d) in [[-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]].iter().enumerate() {
+            for (bit, d) in [[-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1]]
+                .iter()
+                .enumerate()
+            {
                 if layer.contains(&add3(pos, *d)) {
                     ext |= 1 << bit;
                 }
             }
-            let has = |k: &str| game.native_block_state_property(state, k).map(|v| v.to_string() == "true").unwrap_or(false);
+            let has = |k: &str| {
+                game.native_block_state_property(state, k)
+                    .map(|v| v.to_string() == "true")
+                    .unwrap_or(false)
+            };
             if has("bottom") {
                 ext |= 16;
             }
@@ -13394,7 +16894,15 @@ pub fn submit(
                 ext |= 32;
             }
             let ext = ext.to_string();
-            game.native_draw_block(draw, "create:fluid_level_part", &[("ext", ext.as_str()), ("fluid", fl.as_str()), ("level", level.as_str())]);
+            game.native_draw_block(
+                draw,
+                "create:fluid_level_part",
+                &[
+                    ("ext", ext.as_str()),
+                    ("fluid", fl.as_str()),
+                    ("level", level.as_str()),
+                ],
+            );
         }
         // Tanks side by side show one big cap on top and bottom: each tank draws its share of it.
         let cells = tank_layer(game, pos);
@@ -13407,22 +16915,43 @@ pub fn submit(
             if cells.len() as i32 == w * d && w <= 3 && d <= 3 {
                 let ux = w.to_string() + "_" + &(pos[0] - minx).to_string();
                 let uz = d.to_string() + "_" + &(pos[2] - minz).to_string();
-                let top = game.native_block_state_property(state, "top").map(|v| v.to_string() == "true").unwrap_or(false);
-                let bottom = game.native_block_state_property(state, "bottom").map(|v| v.to_string() == "true").unwrap_or(false);
+                let top = game
+                    .native_block_state_property(state, "top")
+                    .map(|v| v.to_string() == "true")
+                    .unwrap_or(false);
+                let bottom = game
+                    .native_block_state_property(state, "bottom")
+                    .map(|v| v.to_string() == "true")
+                    .unwrap_or(false);
                 if top {
-                    game.native_draw_block(draw, "create:tank_cap_part", &[("face", "up"), ("ux", ux.as_str()), ("uz", uz.as_str())]);
+                    game.native_draw_block(
+                        draw,
+                        "create:tank_cap_part",
+                        &[("face", "up"), ("ux", ux.as_str()), ("uz", uz.as_str())],
+                    );
                 }
                 if bottom {
-                    game.native_draw_block(draw, "create:tank_cap_part", &[("face", "down"), ("ux", ux.as_str()), ("uz", uz.as_str())]);
+                    game.native_draw_block(
+                        draw,
+                        "create:tank_cap_part",
+                        &[("face", "down"), ("ux", ux.as_str()), ("uz", uz.as_str())],
+                    );
                 }
             }
         }
         return;
     }
     if block == VALVE {
-        let Some(f) = game.native_block_state_property(state, "facing") else { return };
-        let Some(front) = parse_dir(&f.to_string()) else { return };
-        let first = game.native_block_state_property(state, "axis_along_first").map(|v| v.to_string() == "true").unwrap_or(false);
+        let Some(f) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
+        let Some(front) = parse_dir(&f.to_string()) else {
+            return;
+        };
+        let first = game
+            .native_block_state_property(state, "axis_along_first")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         through_shaft(game, pos, valve_axis(axis_of(front), first), speed, draw);
         if speed == 0.0 {
@@ -13433,33 +16962,57 @@ pub fn submit(
     if block == "create:belt" {
         // the belt cell is a solid block with no light of its own: take the brightest cell around it
         draw.light = open_light(game, pos);
-        let Some(f) = game.native_block_state_property(state, "facing") else { return };
+        let Some(f) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
         let f = f.to_string();
         let Some(front) = parse_dir(&f) else { return };
-        let part = game.native_block_state_property(state, "part").map(|v| v.to_string()).unwrap_or_default();
-        let slope = game.native_block_state_property(state, "slope").map(|v| v.to_string()).unwrap_or_default();
+        let part = game
+            .native_block_state_property(state, "part")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let slope = game
+            .native_block_state_property(state, "slope")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         let slope_name = match slope.as_str() {
             "upward" => "up",
             "downward" => "down",
             "vertical" => "vertical",
             _ => "flat",
         };
-        let flip_v = if slope == "vertical" { f64::from(front[0] - front[2]) } else { f64::from(belt_flip(front)) };
+        let flip_v = if slope == "vertical" {
+            f64::from(front[0] - front[2])
+        } else {
+            f64::from(belt_flip(front))
+        };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         if part == "start" || part == "middle" || part == "end" || part == "pulley" {
             // the moving belt shows on top of the casing too (the casing box is lower than the belt surface)
             {
-                let part = if part == "pulley" { "middle".to_string() } else { part.clone() };
+                let part = if part == "pulley" {
+                    "middle".to_string()
+                } else {
+                    part.clone()
+                };
                 // The belt surface is one of sixteen pictures, each shifted a pixel further along the belt.
                 let t = draw.game_time as f64 + f64::from(draw.partial);
                 let flip = if slope == "down" { -flip_v } else { flip_v };
-                let frame = ((-flip * t * speed / 30.0).floor() as i64).rem_euclid(16).to_string();
+                let frame = ((-flip * t * speed / 30.0).floor() as i64)
+                    .rem_euclid(16)
+                    .to_string();
                 let dye = get_text(&entity.nbt, "bc");
                 let color = if dye.is_empty() { "none" } else { dye.as_str() };
                 game.native_draw_block(
                     draw,
                     "create:belt_part",
-                    &[("facing", f.as_str()), ("part", part.as_str()), ("frame", frame.as_str()), ("color", color), ("slope", slope_name)],
+                    &[
+                        ("facing", f.as_str()),
+                        ("part", part.as_str()),
+                        ("frame", frame.as_str()),
+                        ("color", color),
+                        ("slope", slope_name),
+                    ],
                 );
             }
         }
@@ -13477,7 +17030,11 @@ pub fn submit(
                 pf += speed / 480.0 * flip_v * elapsed;
             }
             // a moving item goes on a little past the end of the piece until the next one has it
-            let reach = if b.moving && slope != "vertical" { 0.2 } else { 0.0 };
+            let reach = if b.moving && slope != "vertical" {
+                0.2
+            } else {
+                0.0
+            };
             let p = pf.clamp(-reach, 1.0 + reach) as f32;
             let line = axis_of(front);
             let mut at = [0.5, BELT_TOP, 0.5];
@@ -13490,7 +17047,12 @@ pub fn submit(
                 }
                 _ => {}
             }
-            let stack = ItemStack { item: Arc::from(b.item.as_str()), count: b.count, damage: 0, extra: None };
+            let stack = ItemStack {
+                item: Arc::from(b.item.as_str()),
+                count: b.count,
+                damage: 0,
+                extra: None,
+            };
             let is_block = game.pack.assets.registry.default_state(&b.item).is_some();
             for k in 0..stack_copies(b.count) {
                 let o = copy_offset(k, is_block);
@@ -13505,8 +17067,16 @@ pub fn submit(
                     _ => true,
                 };
                 if (slope == "upward" || slope == "downward") && on_ramp {
-                    let lean = if slope == "upward" { BELT_SLOPE_LEAN } else { -BELT_SLOPE_LEAN };
-                    draw.rotate_about([-front[2] as f32, 0.0, front[0] as f32], lean, [0.0, 0.0, 0.0]);
+                    let lean = if slope == "upward" {
+                        BELT_SLOPE_LEAN
+                    } else {
+                        -BELT_SLOPE_LEAN
+                    };
+                    draw.rotate_about(
+                        [-front[2] as f32, 0.0, front[0] as f32],
+                        lean,
+                        [0.0, 0.0, 0.0],
+                    );
                 }
                 if !is_block {
                     // a flat item on a slope would lie in the belt's own surface and vanish into it: it rides a little
@@ -13516,7 +17086,13 @@ pub fn submit(
                     }
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
-                game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (b.p * 100.0) as i32 ^ (k as i32));
+                game.native_draw_item(
+                    draw,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    pos[0] ^ pos[2] ^ (b.p * 100.0) as i32 ^ (k as i32),
+                );
                 draw.pop();
             }
         }
@@ -13525,9 +17101,16 @@ pub fn submit(
         }
         return;
     }
-    if matches!(block, "create:encased_chain_drive" | "create:adjustable_chain_gearshift") {
-        let Some(value) = game.native_block_state_property(state, "axis") else { return };
-        let Some(axis) = parse_axis(&value.to_string()) else { return };
+    if matches!(
+        block,
+        "create:encased_chain_drive" | "create:adjustable_chain_gearshift"
+    ) {
+        let Some(value) = game.native_block_state_property(state, "axis") else {
+            return;
+        };
+        let Some(axis) = parse_axis(&value.to_string()) else {
+            return;
+        };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         chain_shaft(game, axis, speed, draw);
         if speed == 0.0 {
@@ -13539,7 +17122,11 @@ pub fn submit(
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         let t = draw.game_time as f64 + f64::from(draw.partial);
         draw.push();
-        draw.rotate_about([0.0, 1.0, 0.0], ((speed * 0.3 * t) % 360.0) as f32, [0.5, 0.5, 0.5]);
+        draw.rotate_about(
+            [0.0, 1.0, 0.0],
+            ((speed * 0.3 * t) % 360.0) as f32,
+            [0.5, 0.5, 0.5],
+        );
         game.native_draw_block(draw, "create:millstone_inner_part", &[]);
         draw.pop();
         if speed.abs() >= 1.0 {
@@ -13554,22 +17141,34 @@ pub fn submit(
         return;
     }
     if block == "create:crushing_wheel" {
-        let Some(value) = game.native_block_state_property(state, "axis") else { return };
+        let Some(value) = game.native_block_state_property(state, "axis") else {
+            return;
+        };
         let value = value.to_string();
-        let Some(axis) = parse_axis(&value) else { return };
+        let Some(axis) = parse_axis(&value) else {
+            return;
+        };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         let t = draw.game_time as f64 + f64::from(draw.partial);
         let mut about = [0.0f32; 3];
         about[axis] = 1.0;
         draw.push();
         draw.rotate_about(about, ((speed * 0.3 * t) % 360.0) as f32, [0.5, 0.5, 0.5]);
-        game.native_draw_block(draw, "create:crushing_wheel_part", &[("axis", value.as_str())]);
+        game.native_draw_block(
+            draw,
+            "create:crushing_wheel_part",
+            &[("axis", value.as_str())],
+        );
         draw.pop();
         if speed.abs() >= 1.0 {
             fx_register(pos, &entity.nbt);
             if let Some((item, _, _)) = triple_list(&entity.nbt, "cq").first() {
                 if let Some(g) = crusher_gap_view(game, pos, axis) {
-                    let at = [(g[0] - pos[0]) as f32 + 0.5, (g[1] - pos[1]) as f32 + 1.0, (g[2] - pos[2]) as f32 + 0.5];
+                    let at = [
+                        (g[0] - pos[0]) as f32 + 0.5,
+                        (g[1] - pos[1]) as f32 + 1.0,
+                        (g[2] - pos[2]) as f32 + 0.5,
+                    ];
                     crumbs(game, draw, item, at, 8, pos[0] * 31 + pos[2]);
                 }
             }
@@ -13580,26 +17179,43 @@ pub fn submit(
         return;
     }
     if block == "create:mechanical_crafter" {
-        let Some(value) = game.native_block_state_property(state, "facing") else { return };
-        let Some(front) = parse_dir(&value.to_string()) else { return };
+        let Some(value) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
+        let Some(front) = parse_dir(&value.to_string()) else {
+            return;
+        };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         let axis = axis_of(front);
         let mut about = [0.0f32; 3];
         about[axis] = 1.0;
         draw.push();
         draw.rotate_about(about, spin_degrees(pos, axis, speed, draw), [0.5, 0.5, 0.5]);
-        game.native_draw_block(draw, "create:cogwheel_shaftless_part", &[("axis", axis_char(axis))]);
+        game.native_draw_block(
+            draw,
+            "create:cogwheel_shaftless_part",
+            &[("axis", axis_char(axis))],
+        );
         draw.pop();
         let facing_text = value.to_string();
-        let pointing = game.native_block_state_property(state, "pointing").unwrap_or("up").to_string();
+        let pointing = game
+            .native_block_state_property(state, "pointing")
+            .unwrap_or("up")
+            .to_string();
         game.native_draw_block(
             draw,
             "create:crafter_arrow_part",
-            &[("facing", facing_text.as_str()), ("pointing", pointing.as_str())],
+            &[
+                ("facing", facing_text.as_str()),
+                ("pointing", pointing.as_str()),
+            ],
         );
-        let shown = pair_list(&entity.nbt, "co").first().cloned().or_else(|| pair_list(&entity.nbt, "ci").first().cloned());
+        let shown = pair_list(&entity.nbt, "co")
+            .first()
+            .cloned()
+            .or_else(|| pair_list(&entity.nbt, "ci").first().cloned());
         if let Some((item, count)) = shown.as_ref() {
-            let stack = ItemStack { item: Arc::from(item.as_str()), count: *count, damage: 0, extra: None };
+            let stack = stack_of(item, *count);
             // sliding along the arrows to the last crafter, then shrinking away into it
             let now = game.ticks as f64 + f64::from(draw.partial);
             let stamp = f64::from(get_int(&entity.nbt, "cs", 0));
@@ -13608,13 +17224,18 @@ pub fn submit(
             // MechanicalCrafterRenderer: the item is a flat sprite at half size on the face, 0.58 out
             let mut grow = 0.5f32;
             if cp > 0 && now - stamp < 15.0 && pair_list(&entity.nbt, "co").is_empty() {
-                let pct = ((f64::from(cp) + f64::from(get_int(&entity.nbt, "cr", 0)) / 5.0 * (now - stamp)).min(100.0)) / 100.0;
+                let pct = ((f64::from(cp)
+                    + f64::from(get_int(&entity.nbt, "cr", 0)) / 5.0 * (now - stamp))
+                    .min(100.0))
+                    / 100.0;
                 // the first half of the work is the slide along the arrows, the second half the shrinking
                 let t = (pct * 2.0).min(1.0) * f64::from(get_int(&entity.nbt, "ch", 1).max(1));
                 let mut cur = pos;
                 let mut done = 0.0f64;
                 for _ in 0..9 {
-                    let Some((f2, d)) = crafter_at(game, cur) else { break };
+                    let Some((f2, d)) = crafter_at(game, cur) else {
+                        break;
+                    };
                     if f2 != front {
                         break;
                     }
@@ -13636,7 +17257,11 @@ pub fn submit(
                 grow = 0.5 * (1.0 - (pct * 2.0 - 1.0).clamp(0.0, 1.0)).max(0.02) as f32;
             }
             draw.push();
-            draw.translate([0.5 + front[0] as f32 * 0.58 + slide[0], 0.5 + slide[1], 0.5 + front[2] as f32 * 0.58 + slide[2]]);
+            draw.translate([
+                0.5 + front[0] as f32 * 0.58 + slide[0],
+                0.5 + slide[1],
+                0.5 + front[2] as f32 * 0.58 + slide[2],
+            ]);
             let deg = match front {
                 [0, 0, -1] => 0.0,
                 [0, 0, 1] => 180.0,
@@ -13658,9 +17283,16 @@ pub fn submit(
         return;
     }
     if block == "create:mechanical_piston" || block == "create:sticky_mechanical_piston" {
-        let Some(value) = game.native_block_state_property(state, "facing") else { return };
-        let Some(front) = parse_dir(&value.to_string()) else { return };
-        let first = game.native_block_state_property(state, "axis_along_first").map(|v| v == "true").unwrap_or(false);
+        let Some(value) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
+        let Some(front) = parse_dir(&value.to_string()) else {
+            return;
+        };
+        let first = game
+            .native_block_state_property(state, "axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         let mut node = Node::new(Kind::Piston, axis_of(front), front);
         node.first = first;
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
@@ -13671,12 +17303,20 @@ pub fn submit(
             let ext = get_int(&entity.nbt, "pext", 0);
             let mut prog = get_f32(&entity.nbt, "ppg").clamp(0.0, 1.0);
             if get_int(&entity.nbt, "pmv", 0) == 1 {
-                let sign = if front[axis_of(front)] < 0 { -1.0f32 } else { 1.0f32 };
+                let sign = if front[axis_of(front)] < 0 {
+                    -1.0f32
+                } else {
+                    1.0f32
+                };
                 let rate = (speed as f32 * sign / 512.0).clamp(-0.49, 0.49);
                 prog = (prog + rate * draw.partial as f32).clamp(0.0, 1.0);
             }
             let face = dir_name(front);
-            let ty = if block == "create:sticky_mechanical_piston" { "sticky" } else { "normal" };
+            let ty = if block == "create:sticky_mechanical_piston" {
+                "sticky"
+            } else {
+                "normal"
+            };
             let d = [front[0] as f32, front[1] as f32, front[2] as f32];
             // The poles are one chain that slides along with the head: those still behind the piston, the one inside
             // it and those already out in front (their blocks stand, unseen, one block behind this).
@@ -13690,22 +17330,42 @@ pub fn submit(
                 let at = c as f32 + prog;
                 draw.push();
                 draw.translate([d[0] * at, d[1] * at, d[2] * at]);
-                game.native_draw_block(draw, "create:piston_extension_pole", &[("facing", face), ("hidden", "false")]);
+                game.native_draw_block(
+                    draw,
+                    "create:piston_extension_pole",
+                    &[("facing", face), ("hidden", "false")],
+                );
                 draw.pop();
             }
             let e = ext as f32 + prog;
             draw.push();
             draw.translate([d[0] * e, d[1] * e, d[2] * e]);
-            game.native_draw_block(draw, "create:mechanical_piston_head", &[("facing", face), ("type", ty), ("hidden", "false")]);
+            game.native_draw_block(
+                draw,
+                "create:mechanical_piston_head",
+                &[("facing", face), ("type", ty), ("hidden", "false")],
+            );
             draw.pop();
             // what the head is pushing or pulling rides with it
             let cb = get_text(&entity.nbt, "pcb");
             if !cb.is_empty() {
-                let off = if get_int(&entity.nbt, "pcd", 0) < 0 { prog - 1.0 } else { prog };
+                let off = if get_int(&entity.nbt, "pcd", 0) < 0 {
+                    prog - 1.0
+                } else {
+                    prog
+                };
                 for m in moved_decode(&cb) {
-                    let props: Vec<(&str, &str)> = m.props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let props: Vec<(&str, &str)> = m
+                        .props
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
                     draw.push();
-                    draw.translate([m.at[0] as f32 + d[0] * off, m.at[1] as f32 + d[1] * off, m.at[2] as f32 + d[2] * off]);
+                    draw.translate([
+                        m.at[0] as f32 + d[0] * off,
+                        m.at[1] as f32 + d[1] * off,
+                        m.at[2] as f32 + d[2] * off,
+                    ]);
                     game.native_draw_block(draw, &m.name, &props);
                     draw.pop();
                 }
@@ -13716,11 +17376,21 @@ pub fn submit(
         return;
     }
     if block == "create:mechanical_saw" {
-        let Some(value) = game.native_block_state_property(state, "facing") else { return };
+        let Some(value) = game.native_block_state_property(state, "facing") else {
+            return;
+        };
         let value = value.to_string();
-        let Some(front) = parse_dir(&value) else { return };
-        let first = game.native_block_state_property(state, "axis_along_first").map(|v| v == "true").unwrap_or(false);
-        let flipped = game.native_block_state_property(state, "flipped").unwrap_or("false").to_string();
+        let Some(front) = parse_dir(&value) else {
+            return;
+        };
+        let first = game
+            .native_block_state_property(state, "axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let flipped = game
+            .native_block_state_property(state, "flipped")
+            .unwrap_or("false")
+            .to_string();
         let mut node = Node::new(Kind::Saw, axis_of(front), front);
         node.first = first;
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
@@ -13730,19 +17400,33 @@ pub fn submit(
             through_shaft(game, pos, node.saw_axis(), speed, draw);
         }
         if let Some((item, count)) = pair_list(&entity.nbt, "si").first() {
-            let stack = ItemStack { item: Arc::from(item.as_str()), count: *count, damage: 0, extra: None };
+            let stack = stack_of(item, *count);
             let is_block = game.pack.assets.registry.default_state(item).is_some();
             let along = (get_int(&entity.nbt, "sp", 0) as f32 / 100.0 - 0.5) * 0.9;
             let sign = if speed < 0.0 { -1.0f32 } else { 1.0f32 };
-            let (dx, dz) = if first { (0.0f32, -sign) } else { (sign, 0.0f32) };
+            let (dx, dz) = if first {
+                (0.0f32, -sign)
+            } else {
+                (sign, 0.0f32)
+            };
             for k in 0..stack_copies(*count) {
                 let o = copy_offset(k, is_block);
                 draw.push();
-                draw.translate([0.5 + dx * along + o[0], BELT_TOP + o[1], 0.5 + dz * along + o[2]]);
+                draw.translate([
+                    0.5 + dx * along + o[0],
+                    BELT_TOP + o[1],
+                    0.5 + dz * along + o[2],
+                ]);
                 if !is_block {
                     draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
                 }
-                game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (k as i32));
+                game.native_draw_item(
+                    draw,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    pos[0] ^ pos[2] ^ (k as i32),
+                );
                 draw.pop();
             }
         }
@@ -13755,10 +17439,25 @@ pub fn submit(
             // a log being sawn: the crack grows over it and wood chips fly off it
             let bp = get_int(&entity.nbt, "bp", 0);
             if bp > 0 {
-                let target = [get_int(&entity.nbt, "bx", pos[0]), get_int(&entity.nbt, "by", pos[1]), get_int(&entity.nbt, "bz", pos[2])];
-                let off = [(target[0] - pos[0]) as f32, (target[1] - pos[1]) as f32, (target[2] - pos[2]) as f32];
+                let target = [
+                    get_int(&entity.nbt, "bx", pos[0]),
+                    get_int(&entity.nbt, "by", pos[1]),
+                    get_int(&entity.nbt, "bz", pos[2]),
+                ];
+                let off = [
+                    (target[0] - pos[0]) as f32,
+                    (target[1] - pos[1]) as f32,
+                    (target[2] - pos[2]) as f32,
+                ];
                 let log = game.native_block(target);
-                crumbs(game, draw, &log, [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5], 6, seed + 7);
+                crumbs(
+                    game,
+                    draw,
+                    &log,
+                    [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5],
+                    6,
+                    seed + 7,
+                );
             }
         }
         let mode = if speed > 0.5 {
@@ -13787,11 +17486,17 @@ pub fn submit(
         psi_submit(game, state, entity, draw);
         return;
     }
-    if matches!(block, "create:mechanical_bearing" | "create:windmill_bearing") {
+    if matches!(
+        block,
+        "create:mechanical_bearing" | "create:windmill_bearing"
+    ) {
         bearing_submit(game, pos, block, state, entity, draw);
         return;
     }
-    if matches!(block, "create:mechanical_drill" | "create:mechanical_press" | "create:encased_fan") {
+    if matches!(
+        block,
+        "create:mechanical_drill" | "create:mechanical_press" | "create:encased_fan"
+    ) {
         extra_shafts(game, pos, block, state, entity, draw);
     }
     if block == "create:mechanical_drill" && f64::from(get_f32(&entity.nbt, "speed")).abs() >= 1.0 {
@@ -13799,19 +17504,44 @@ pub fn submit(
         fx_register(pos, &entity.nbt);
         let bp = get_int(&entity.nbt, "bp", 0);
         if bp > 0 {
-            let target = [get_int(&entity.nbt, "bx", pos[0]), get_int(&entity.nbt, "by", pos[1]), get_int(&entity.nbt, "bz", pos[2])];
-            let off = [(target[0] - pos[0]) as f32, (target[1] - pos[1]) as f32, (target[2] - pos[2]) as f32];
+            let target = [
+                get_int(&entity.nbt, "bx", pos[0]),
+                get_int(&entity.nbt, "by", pos[1]),
+                get_int(&entity.nbt, "bz", pos[2]),
+            ];
+            let off = [
+                (target[0] - pos[0]) as f32,
+                (target[1] - pos[1]) as f32,
+                (target[2] - pos[2]) as f32,
+            ];
             let hit = game.native_block(target);
-            crumbs(game, draw, &hit, [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5], 6, pos[0] * 31 + pos[2] + 7);
+            crumbs(
+                game,
+                draw,
+                &hit,
+                [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5],
+                6,
+                pos[0] * 31 + pos[2] + 7,
+            );
         }
     }
-    if matches!(block, "create:gearbox" | "create:vertical_gearbox" | "create:clutch" | "create:gearshift" | "create:sequenced_gearshift") {
+    if matches!(
+        block,
+        "create:gearbox"
+            | "create:vertical_gearbox"
+            | "create:clutch"
+            | "create:gearshift"
+            | "create:sequenced_gearshift"
+    ) {
         submit_halves(game, pos, block, state, entity, draw);
         return;
     }
     // (part, state property of the block, property of the part, 0 spin / 1 press / 2 wheel)
     let (part, prop, part_prop, anim) = match block {
-        "create:shaft" => ("create:shaft_part", "axis", "axis", 0),
+        "create:shaft"
+        | "create:andesite_encased_shaft"
+        | "create:brass_encased_shaft"
+        | "create:metal_girder_encased_shaft" => ("create:shaft_part", "axis", "axis", 0),
         "create:cogwheel" => ("create:cogwheel_part", "axis", "axis", 0),
         "create:large_cogwheel" => ("create:large_cogwheel_part", "axis", "axis", 0),
         "create:creative_motor" => ("create:motor_shaft_part", "facing", "facing", 0),
@@ -13824,7 +17554,9 @@ pub fn submit(
         "create:mechanical_pump" => ("create:pump_cog_part", "facing", "axis", 3),
         _ => return,
     };
-    let Some(value) = game.native_block_state_property(state, prop) else { return };
+    let Some(value) = game.native_block_state_property(state, prop) else {
+        return;
+    };
     let value = value.to_string();
     let axis = if prop == "axis" {
         parse_axis(&value)
@@ -13832,7 +17564,11 @@ pub fn submit(
         parse_dir(&value).map(axis_of)
     };
     let Some(axis) = axis else { return };
-    let part_value = if anim >= 2 { axis_char(axis).to_string() } else { value.clone() };
+    let part_value = if anim >= 2 {
+        axis_char(axis).to_string()
+    } else {
+        value.clone()
+    };
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let t = draw.game_time as f64 + f64::from(draw.partial);
     let degrees = (speed * 0.3 * t) % 360.0;
@@ -13848,7 +17584,11 @@ pub fn submit(
         let mut about = [0.0f32; 3];
         about[axis] = 1.0;
         let across: i32 = (0..3).filter(|i| *i != axis).map(|i| pos[i]).sum();
-        let mut offset = if block == "create:large_cogwheel" { 11.25 } else { 0.0 };
+        let mut offset = if block == "create:large_cogwheel" {
+            11.25
+        } else {
+            0.0
+        };
         if across % 2 == 0 {
             offset = 22.5;
         }
@@ -13884,7 +17624,9 @@ fn bearing_submit(
     entity: &ModBlockEntity,
     draw: &mut BlockEntityDraw,
 ) {
-    let Some(value) = game.native_block_state_property(state, "facing") else { return };
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
     let f = value.to_string();
     let Some(front) = parse_dir(&f) else { return };
     let axis = axis_of(front);
@@ -13954,10 +17696,23 @@ fn bearing_submit(
         }
         map.insert(
             pos,
-            Shown { t, angle: start, text: text.clone(), blocks, speed, sign, axis, radius: radius + 1.0, fresh: 0, cells: HashMap::new() },
+            Shown {
+                t,
+                angle: start,
+                text: text.clone(),
+                blocks,
+                speed,
+                sign,
+                axis,
+                radius: radius + 1.0,
+                fresh: 0,
+                cells: HashMap::new(),
+            },
         );
     }
-    let Some(shown) = map.get_mut(&pos) else { return };
+    let Some(shown) = map.get_mut(&pos) else {
+        return;
+    };
     let dt = (t - shown.t).clamp(0.0, 40.0);
     shown.angle = if stalled {
         // eases to the angle the server stopped at instead of jumping there
@@ -13980,23 +17735,42 @@ fn bearing_submit(
     game.native_draw_block(draw, plate, &[("facing", f.as_str())]);
     let psx = psx_decode(&get_text(&entity.nbt, "psx"));
     for (idx, m) in shown.blocks.iter().enumerate() {
-        let props: Vec<(&str, &str)> = m.props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let props: Vec<(&str, &str)> = m
+            .props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         draw.push();
         draw.translate([m.at[0] as f32, m.at[1] as f32, m.at[2] as f32]);
         game.native_draw_block(draw, &m.name, &props);
         if m.name == SAW_BLOCK {
             // the blade, working while the contraption moves
             let prop = |k: &str, d: &str| -> String {
-                m.props.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_else(|| d.to_string())
+                m.props
+                    .iter()
+                    .find(|(a, _)| a == k)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| d.to_string())
             };
-            let mode = if drive > 0.0 { "active" } else if drive < 0.0 { "reversed" } else { "inactive" };
+            let mode = if drive > 0.0 {
+                "active"
+            } else if drive < 0.0 {
+                "reversed"
+            } else {
+                "inactive"
+            };
             let first = prop("axis_along_first", "false");
             let flipped = prop("flipped", "false");
             let face = prop("facing", "north");
             game.native_draw_block(
                 draw,
                 "create:saw_blade_part",
-                &[("axis_along_first", first.as_str()), ("facing", face.as_str()), ("flipped", flipped.as_str()), ("mode", mode)],
+                &[
+                    ("axis_along_first", first.as_str()),
+                    ("facing", face.as_str()),
+                    ("flipped", flipped.as_str()),
+                    ("mode", mode),
+                ],
             );
         }
         if m.name == DRILL_BLOCK {
@@ -14008,7 +17782,11 @@ fn bearing_submit(
                     // a steady spin while the contraption is assembled, as it was before; the turn direction follows the shaft
                     let dir = if drive < 0.0 { -1.0 } else { 1.0 };
                     draw.rotate_about(about, ((t * 20.0 * dir) % 360.0) as f32, [0.5, 0.5, 0.5]);
-                    game.native_draw_block(draw, "create:drill_head_part", &[("facing", face.1.as_str())]);
+                    game.native_draw_block(
+                        draw,
+                        "create:drill_head_part",
+                        &[("facing", face.1.as_str())],
+                    );
                     draw.pop();
                 }
             }
@@ -14016,8 +17794,19 @@ fn bearing_submit(
         if m.name == PSI_BLOCK {
             if let Some(face) = m.props.iter().find(|(k, _)| k == "facing") {
                 if let Some(front) = parse_dir(&face.1) {
-                    let (quarters, gap) = psx.iter().find(|e| e.0 == idx).map(|e| (e.1, e.2)).unwrap_or((0, 0));
-                    psi_plates(game, draw, &face.1, front, "create:portable_storage_interface_middle_part", psi_out(quarters, gap));
+                    let (quarters, gap) = psx
+                        .iter()
+                        .find(|e| e.0 == idx)
+                        .map(|e| (e.1, e.2))
+                        .unwrap_or((0, 0));
+                    psi_plates(
+                        game,
+                        draw,
+                        &face.1,
+                        front,
+                        "create:portable_storage_interface_middle_part",
+                        psi_out(quarters, gap),
+                    );
                 }
             }
         }
@@ -14027,13 +17816,27 @@ fn bearing_submit(
     // the crack on the block in front of each drill and saw, in the world (not turned with the contraption)
     let crk = get_text(&entity.nbt, "crk");
     for (k, part) in crk.split(';').enumerate() {
-        let n: Vec<i32> = part.split(',').filter_map(|v| v.parse::<i32>().ok()).collect();
+        let n: Vec<i32> = part
+            .split(',')
+            .filter_map(|v| v.parse::<i32>().ok())
+            .collect();
         if n.len() != 4 {
             continue;
         }
-        let off = [(n[0] - pos[0]) as f32, (n[1] - pos[1]) as f32, (n[2] - pos[2]) as f32];
+        let off = [
+            (n[0] - pos[0]) as f32,
+            (n[1] - pos[1]) as f32,
+            (n[2] - pos[2]) as f32,
+        ];
         let hit = game.native_block([n[0], n[1], n[2]]);
-        crumbs(game, draw, &hit, [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5], 6, pos[0] * 31 + pos[2] + 7 + k as i32);
+        crumbs(
+            game,
+            draw,
+            &hit,
+            [off[0] + 0.5, off[1] + 0.5, off[2] + 0.5],
+            6,
+            pos[0] * 31 + pos[2] + 7 + k as i32,
+        );
     }
     if drive == 0.0 && crk.is_empty() {
         draw.keep();
@@ -14049,7 +17852,13 @@ fn spin_degrees(pos: [i32; 3], axis: usize, speed: f64, draw: &BlockEntityDraw) 
 }
 
 // A whole shaft through the block along `axis` (chain drives, the press).
-fn through_shaft(game: &Game<'_>, pos: [i32; 3], axis: usize, speed: f64, draw: &mut BlockEntityDraw) {
+fn through_shaft(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    axis: usize,
+    speed: f64,
+    draw: &mut BlockEntityDraw,
+) {
     let mut about = [0.0f32; 3];
     about[axis] = 1.0;
     draw.push();
@@ -14090,8 +17899,12 @@ fn extra_shafts(
     entity: &ModBlockEntity,
     draw: &mut BlockEntityDraw,
 ) {
-    let Some(value) = game.native_block_state_property(state, "facing") else { return };
-    let Some(front) = parse_dir(&value.to_string()) else { return };
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
+    let Some(front) = parse_dir(&value.to_string()) else {
+        return;
+    };
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     if block == "create:mechanical_drill" || block == "create:encased_fan" {
         half_shaft(game, pos, neg(front), speed, draw);
@@ -14110,10 +17923,23 @@ fn submit_halves(
     entity: &ModBlockEntity,
     draw: &mut BlockEntityDraw,
 ) {
-    let Some(value) = game.native_block_state_property(state, "axis") else { return };
-    let Some(axis) = parse_axis(&value.to_string()) else { return };
+    let Some(value) = game.native_block_state_property(state, "axis") else {
+        return;
+    };
+    let Some(axis) = parse_axis(&value.to_string()) else {
+        return;
+    };
     let seq = block == SEQ_BLOCK;
-    let axis = if seq && game.native_block_state_property(state, "vertical").map(|v| v == "true").unwrap_or(false) { 1 } else { axis };
+    let axis = if seq
+        && game
+            .native_block_state_property(state, "vertical")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+    {
+        1
+    } else {
+        axis
+    };
     let modi = get_f32(&entity.nbt, "sqm");
     let src = get_parent(&entity.nbt).unwrap_or([0; 3]);
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
@@ -14177,7 +18003,11 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
     }
     if kind == Kind::Arm {
         let ceiling = props.get("ceiling").map(|v| v == "true").unwrap_or(false);
-        return Some(Node::new(kind, 1, if ceiling { [0, -1, 0] } else { [0, 1, 0] }));
+        return Some(Node::new(
+            kind,
+            1,
+            if ceiling { [0, -1, 0] } else { [0, 1, 0] },
+        ));
     }
     if kind == Kind::Hose {
         let front = parse_dir(props.get("facing")?)?;
@@ -14185,8 +18015,21 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
     }
     if kind == Kind::Valve {
         let front = parse_dir(props.get("facing")?)?;
-        let first = props.get("axis_along_first").map(|v| v == "true").unwrap_or(false);
+        let first = props
+            .get("axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         return Some(Node::new(kind, valve_axis(axis_of(front), first), front));
+    }
+    if matches!(kind, Kind::Speedo | Kind::Stressometer) {
+        let front = parse_dir(props.get("facing")?)?;
+        let first = props
+            .get("axis_along_first")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let mut node = Node::new(kind, gauge_axis(front, first), front);
+        node.first = first;
+        return Some(node);
     }
     if kind.uses_facing() {
         let front = parse_dir(props.get("facing")?)?;
@@ -14197,7 +18040,10 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
             node.slope = slope_code(sl.as_deref());
         }
         if matches!(kind, Kind::Saw | Kind::Deployer | Kind::Piston) {
-            node.first = props.get("axis_along_first").map(|v| v == "true").unwrap_or(false);
+            node.first = props
+                .get("axis_along_first")
+                .map(|v| v == "true")
+                .unwrap_or(false);
         }
         Some(node)
     } else {
@@ -14207,7 +18053,18 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
         }
         let mut node = Node::new(kind, axis, [0; 3]);
         if node.is_chain() {
-            node.first = props.get("axis_along_first").map(|v| v == "true").unwrap_or(false);
+            node.first = props
+                .get("axis_along_first")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+        }
+        if matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel) && encased_cog(&name) {
+            let top = props.get("top_shaft").map(|v| v == "true").unwrap_or(false);
+            let bottom = props
+                .get("bottom_shaft")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            node.enc = 4 | u8::from(top) | (u8::from(bottom) << 1);
         }
         Some(node)
     }
@@ -14229,7 +18086,11 @@ fn chain_first_for(level: &GameLevel<'_>, at: BlockPos, axis: usize, look_axis: 
                 d[*a] = sgn;
                 let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
                 if let Some(n) = node_from_state(level, level.block_state(nb)) {
-                    let fits = if pass == 0 { n.is_chain() && n.chain_axis() == *a } else { n.is_chain() && n.axis != *a };
+                    let fits = if pass == 0 {
+                        n.is_chain() && n.chain_axis() == *a
+                    } else {
+                        n.is_chain() && n.axis != *a
+                    };
                     if fits {
                         return chain_first_towards(axis, *a);
                     }
@@ -14251,12 +18112,58 @@ pub fn placement(
     answer: &mut Option<Option<BlockStateId>>,
 ) {
     let name = level.facts.get(state).name.to_string();
-    if name == PIPE || name == TANK || name == GLASS {
+    if name == PIPE || name == ENC_PIPE || name == TANK || name == GLASS {
         fluid_placement(level, state, context, &name, answer);
         return;
     }
     if name == PISTON_POLE {
         pole_placement(level, state, context, answer);
+        return;
+    }
+    if name == LINK_BLOCK {
+        if let Some(st) =
+            level.native_state_with_property(state, "facing", dir_name(context.face.normal()))
+        {
+            *answer = Some(Some(st));
+        }
+        return;
+    }
+    if name == SMART_PIPE {
+        let normal = context.face.normal();
+        let (mut face, mut facing) = if normal[1] > 0 {
+            ("floor", nearest_looking(context.yaw, 0.0))
+        } else if normal[1] < 0 {
+            ("ceiling", nearest_looking(context.yaw, 0.0))
+        } else {
+            ("wall", normal)
+        };
+        // SmartFluidPipeBlock.getStateForPlacement: it lines up with a pipe or tank it can connect to
+        for d in DIRS.iter() {
+            let at = BlockPos::new(
+                context.pos.x + d[0],
+                context.pos.y + d[1],
+                context.pos.z + d[2],
+            );
+            let nb = level.facts.get(level.block_state(at)).name.to_string();
+            if is_fluid_block(&nb) {
+                if d[1] != 0 {
+                    face = "wall";
+                    if facing[1] != 0 {
+                        facing = nearest_looking(context.yaw, 0.0);
+                    }
+                } else {
+                    face = "floor";
+                    facing = *d;
+                }
+                break;
+            }
+        }
+        let placed = level.native_state_with_property(state, "face", face);
+        if let Some(st) =
+            placed.and_then(|st| level.native_state_with_property(st, "facing", dir_name(facing)))
+        {
+            *answer = Some(Some(st));
+        }
         return;
     }
     if name == ENGINE_BLOCK {
@@ -14270,14 +18177,20 @@ pub fn placement(
             ("wall", normal)
         };
         let placed = level.native_state_with_property(state, "face", face);
-        if let Some(s) = placed.and_then(|st| level.native_state_with_property(st, "facing", dir_name(facing))) {
+        if let Some(s) =
+            placed.and_then(|st| level.native_state_with_property(st, "facing", dir_name(facing)))
+        {
             *answer = Some(Some(s));
         }
         return;
     }
     if tunnel_name(&name) {
         // a tunnel runs across the belt under it; with no belt, across the way the player looks
-        let mut axis = if nearest_looking(context.yaw, 0.0)[0] != 0 { 0 } else { 2 };
+        let mut axis = if nearest_looking(context.yaw, 0.0)[0] != 0 {
+            0
+        } else {
+            2
+        };
         let below = BlockPos::new(context.pos.x, context.pos.y - 1, context.pos.z);
         // as in Create the tunnel's axis is the belt's; the belt is under the tunnel, or is the block that was
         // clicked (the tunnel goes on top of it)
@@ -14299,16 +18212,27 @@ pub fn placement(
         // extracting (taking things out of it), anywhere else pulling in.
         let normal = context.face.normal();
         let facing = dir_name(normal);
-        let back = BlockPos::new(context.pos.x - normal[0], context.pos.y - normal[1], context.pos.z - normal[2]);
+        let back = BlockPos::new(
+            context.pos.x - normal[0],
+            context.pos.y - normal[1],
+            context.pos.z - normal[2],
+        );
         let back_name = level.facts.get(level.block_state(back)).name.to_string();
-        let extracting = back_name == BASIN_BLOCK || back_name == DEPOT_BLOCK || back_name == "create:belt";
+        let extracting =
+            back_name == BASIN_BLOCK || back_name == DEPOT_BLOCK || back_name == "create:belt";
         if let Some(s1) = level.native_state_with_property(state, "facing", facing) {
-            let s2 = if extracting { level.native_state_with_property(s1, "unloading", "true") } else { Some(s1) };
+            let s2 = if extracting {
+                level.native_state_with_property(s1, "unloading", "true")
+            } else {
+                Some(s1)
+            };
             // sideways above a belt: a belt funnel, working on the belt below
             let below = BlockPos::new(context.pos.x, context.pos.y - 1, context.pos.z);
             let below_name = level.facts.get(level.block_state(below)).name.to_string();
             let s3 = match s2 {
-                Some(st) if normal[1] == 0 && below_name == "create:belt" => level.native_state_with_property(st, "on_belt", "true"),
+                Some(st) if normal[1] == 0 && below_name == "create:belt" => {
+                    level.native_state_with_property(st, "on_belt", "true")
+                }
                 other => other,
             };
             if let Some(s) = s3 {
@@ -14332,10 +18256,19 @@ pub fn placement(
         let normal = context.face.normal();
         let mut facing = neg(nearest_looking(context.yaw, context.pitch));
         if !context.sneaking {
-            let back = BlockPos::new(context.pos.x - normal[0], context.pos.y - normal[1], context.pos.z - normal[2]);
+            let back = BlockPos::new(
+                context.pos.x - normal[0],
+                context.pos.y - normal[1],
+                context.pos.z - normal[2],
+            );
             let st = level.block_state(back);
             if is_sail(&level.facts.get(st).name.to_string()) {
-                if let Some(f) = level.registry.state(st).and_then(|s| s.properties.get("facing")).and_then(|v| parse_dir(v)) {
+                if let Some(f) = level
+                    .registry
+                    .state(st)
+                    .and_then(|s| s.properties.get("facing"))
+                    .and_then(|v| parse_dir(v))
+                {
                     // the helper only continues a sail sideways, not out of its front or back
                     if axis_of(f) != axis_of(normal) {
                         facing = f;
@@ -14373,7 +18306,11 @@ pub fn placement(
         let vertical = name == "create:vertical_gearbox";
         let mut axis = if vertical {
             let a = axis_of(look);
-            if a == 1 { 0 } else { a }
+            if a == 1 {
+                0
+            } else {
+                a
+            }
         } else {
             1
         };
@@ -14384,14 +18321,40 @@ pub fn placement(
             }
         }
         level.native_state_with_property(state, "axis", axis_char(axis))
+    } else if kind == Kind::Controller {
+        let h = nearest_looking(context.yaw, 0.0);
+        let mut a = if h[0] != 0 { 0 } else { 2 };
+        if let Some(d) = feeding.iter().find(|d| d[1] == 0) {
+            a = axis_of(*d);
+        }
+        level.native_state_with_property(state, "axis", axis_char(a))
     } else if kind == Kind::Valve {
         // The pipe runs along the axis you look along; the shaft goes across it, towards a shaft beside the valve.
         // Against a pipe, tank or pump it lines up with it (the clicked face decides the axis); beside one it
         // takes that axis; with nothing to join it follows the axis of the face you clicked, then your look.
         let normal = context.face.normal();
-        let mut pipe = if normal == [0, 0, 0] { axis_of(look) } else { axis_of(normal) };
+        let mut pipe = if normal == [0, 0, 0] {
+            axis_of(look)
+        } else {
+            axis_of(normal)
+        };
         if feeding.is_empty() && !context.sneaking {
-            let is_fluid = |n: &str| matches!(n, PIPE | TANK | GLASS | SPOUT | DRAIN | PUMP | VALVE | BASIN_BLOCK);
+            let is_fluid = |n: &str| {
+                matches!(
+                    n,
+                    PIPE | ENC_PIPE
+                        | SMART_PIPE
+                        | TANK
+                        | CREATIVE_TANK
+                        | PFI_BLOCK
+                        | GLASS
+                        | SPOUT
+                        | DRAIN
+                        | PUMP
+                        | VALVE
+                        | BASIN_BLOCK
+                )
+            };
             let back = BlockPos::new(at.x - normal[0], at.y - normal[1], at.z - normal[2]);
             let back_name = level.facts.get(level.block_state(back)).name.to_string();
             if is_fluid(back_name.as_str()) {
@@ -14400,7 +18363,11 @@ pub fn placement(
                 let mut found: Option<usize> = None;
                 for a in 0..3 {
                     for s in [-1, 1] {
-                        let nb = BlockPos::new(at.x + if a == 0 { s } else { 0 }, at.y + if a == 1 { s } else { 0 }, at.z + if a == 2 { s } else { 0 });
+                        let nb = BlockPos::new(
+                            at.x + if a == 0 { s } else { 0 },
+                            at.y + if a == 1 { s } else { 0 },
+                            at.z + if a == 2 { s } else { 0 },
+                        );
                         let nn = level.facts.get(level.block_state(nb)).name.to_string();
                         if found.is_none() && is_fluid(nn.as_str()) {
                             found = Some(a);
@@ -14426,9 +18393,18 @@ pub fn placement(
         dirv[pipe] = if look[pipe] != 0 { look[pipe] } else { 1 };
         level
             .native_state_with_property(state, "facing", dir_name(dirv))
-            .and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
+            .and_then(|s| {
+                level.native_state_with_property(
+                    s,
+                    "axis_along_first",
+                    if first { "true" } else { "false" },
+                )
+            })
             .and_then(|s| level.native_state_with_property(s, "enabled", "true"))
-    } else if matches!(kind, Kind::Deployer | Kind::Piston) {
+    } else if matches!(
+        kind,
+        Kind::Deployer | Kind::Piston | Kind::Speedo | Kind::Stressometer
+    ) {
         // DirectionalAxisKineticBlock: faces away from the player (towards them when sneaking); the shaft runs
         // across it, towards a shaft beside the block when there is one.
         // as in Create: towards the player, away from them when sneaking
@@ -14462,7 +18438,13 @@ pub fn placement(
             };
         }
         let with_facing = level.native_state_with_property(state, "facing", dir_name(facing));
-        with_facing.and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
+        with_facing.and_then(|s| {
+            level.native_state_with_property(
+                s,
+                "axis_along_first",
+                if first { "true" } else { "false" },
+            )
+        })
     } else if kind == Kind::Saw {
         let mut facing = neg(look);
         if context.sneaking {
@@ -14480,7 +18462,13 @@ pub fn placement(
             }
         }
         let with_facing = level.native_state_with_property(state, "facing", dir_name(facing));
-        with_facing.and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
+        with_facing.and_then(|s| {
+            level.native_state_with_property(
+                s,
+                "axis_along_first",
+                if first { "true" } else { "false" },
+            )
+        })
     } else if kind == Kind::Crafter {
         let mut facing = neg(nearest_looking(context.yaw, 0.0));
         if let Some(d) = feeding.first() {
@@ -14496,10 +18484,16 @@ pub fn placement(
             if level.facts.get(st).name.to_string() != "create:mechanical_crafter" {
                 continue;
             }
-            let Some(props) = level.registry.state(st).map(|s| &s.properties) else { continue };
+            let Some(props) = level.registry.state(st).map(|s| &s.properties) else {
+                continue;
+            };
             if props.get("facing").and_then(|v| parse_dir(v)) == Some(facing) {
                 if let Some(p) = props.get("pointing") {
-                    pointing = POINTS.iter().copied().find(|x| *x == p.as_str()).unwrap_or("up");
+                    pointing = POINTS
+                        .iter()
+                        .copied()
+                        .find(|x| *x == p.as_str())
+                        .unwrap_or("up");
                     break;
                 }
             }
@@ -14517,7 +18511,15 @@ pub fn placement(
         }
         let placed = level.native_state_with_property(state, "facing", dir_name(f));
         let in_water = level.facts.get(level.block_state(at)).name.to_string() == "minecraft:water";
-        placed.map(|st| if in_water { level.native_state_with_property(st, "waterlogged", "true").unwrap_or(st) } else { st })
+        placed.map(|st| {
+            if in_water {
+                level
+                    .native_state_with_property(st, "waterlogged", "true")
+                    .unwrap_or(st)
+            } else {
+                st
+            }
+        })
     } else if kind.uses_facing() {
         // Directions where the neighbour can take a shaft end.
         let mut facing = match kind {
@@ -14545,7 +18547,13 @@ pub fn placement(
         if let Some(d) = feeding.first() {
             facing = match kind {
                 Kind::Motor => *d,
-                Kind::Crank | Kind::Drill | Kind::Handle | Kind::Fan | Kind::Bearing | Kind::Windmill | Kind::Arm => neg(*d),
+                Kind::Crank
+                | Kind::Drill
+                | Kind::Handle
+                | Kind::Fan
+                | Kind::Bearing
+                | Kind::Windmill
+                | Kind::Arm => neg(*d),
                 _ => facing,
             };
         }
@@ -14574,7 +18582,11 @@ pub fn placement(
     } else {
         let mut axes: Vec<usize> = feeding.iter().map(|d| axis_of(*d)).collect();
         axes.dedup();
-        let mut axis = if axes.len() == 1 { axes[0] } else { axis_of(look) };
+        let mut axis = if axes.len() == 1 {
+            axes[0]
+        } else {
+            axis_of(look)
+        };
         if axes.is_empty() && !context.sneaking {
             let clicked = BlockPos::new(context.hit_pos.x, context.hit_pos.y, context.hit_pos.z);
             if let Some(n) = node_from_state(level, level.block_state(clicked)) {
@@ -14586,20 +18598,37 @@ pub fn placement(
         let mut st = if kind == Kind::Sequenced {
             // HorizontalAxisKineticBlock with a vertical flag: a vertical gearshift keeps the horizontal axis you look along
             let (across, vertical) = if axis == 1 {
-                (if nearest_looking(context.yaw, 0.0)[0] != 0 { 0 } else { 2 }, true)
+                (
+                    if nearest_looking(context.yaw, 0.0)[0] != 0 {
+                        0
+                    } else {
+                        2
+                    },
+                    true,
+                )
             } else {
                 (axis, false)
             };
             level
                 .native_state_with_property(state, "axis", axis_char(across))
-                .and_then(|s| level.native_state_with_property(s, "vertical", if vertical { "true" } else { "false" }))
+                .and_then(|s| {
+                    level.native_state_with_property(
+                        s,
+                        "vertical",
+                        if vertical { "true" } else { "false" },
+                    )
+                })
         } else {
             level.native_state_with_property(state, "axis", axis_char(axis))
         };
         if matches!(kind, Kind::Chain | Kind::AdjChain) {
             if let Some(s1) = st {
                 let first = chain_first_for(level, at, axis, axis_of(look));
-                if let Some(s2) = level.native_state_with_property(s1, "axis_along_first", if first { "true" } else { "false" }) {
+                if let Some(s2) = level.native_state_with_property(
+                    s1,
+                    "axis_along_first",
+                    if first { "true" } else { "false" },
+                ) {
                     st = Some(s2);
                 }
             }
@@ -14634,8 +18663,22 @@ const SLIDER_W: f32 = 196.0;
 const SLIDER_H: f32 = 48.0;
 
 const BUTTONS: [Btn; 2] = [
-    Btn { id: 20, label: "CW", x: 12.0, y: 38.0, w: 24.0, h: 14.0 },
-    Btn { id: 21, label: "CCW", x: 12.0, y: 54.0, w: 24.0, h: 14.0 },
+    Btn {
+        id: 20,
+        label: "CW",
+        x: 12.0,
+        y: 38.0,
+        w: 24.0,
+        h: 14.0,
+    },
+    Btn {
+        id: 21,
+        label: "CCW",
+        x: 12.0,
+        y: 54.0,
+        w: 24.0,
+        h: 14.0,
+    },
 ];
 
 static DRAG: AtomicBool = AtomicBool::new(false);
@@ -14645,7 +18688,9 @@ static COMMIT: Mutex<Option<([i32; 3], i32)>> = Mutex::new(None);
 // The speed under a pointer (GUI pixels from the screen top left): the further right, the faster;
 // the upper half of the pad turns the other way (negative), the lower half turns forward.
 fn rpm_at(x: f32, y: f32) -> i32 {
-    let mag = ((x - SLIDER_X) / SLIDER_W * 256.0).round().clamp(0.0, 256.0) as i32;
+    let mag = ((x - SLIDER_X) / SLIDER_W * 256.0)
+        .round()
+        .clamp(0.0, 256.0) as i32;
     if y < SLIDER_Y + SLIDER_H / 2.0 {
         -mag
     } else {
@@ -14654,7 +18699,10 @@ fn rpm_at(x: f32, y: f32) -> i32 {
 }
 
 fn on_track(at: [f32; 2]) -> bool {
-    at[0] >= SLIDER_X - 6.0 && at[0] <= SLIDER_X + SLIDER_W + 6.0 && at[1] >= SLIDER_Y - 3.0 && at[1] < SLIDER_Y + SLIDER_H + 3.0
+    at[0] >= SLIDER_X - 6.0
+        && at[0] <= SLIDER_X + SLIDER_W + 6.0
+        && at[1] >= SLIDER_Y - 3.0
+        && at[1] < SLIDER_Y + SLIDER_H + 3.0
 }
 
 // What a press at `at` (GUI pixels from the screen top left) does: a menu button id.
@@ -14670,10 +18718,22 @@ fn hit(at: [f32; 2]) -> Option<i32> {
 }
 
 fn local(screen: &NativeScreenView<'_>) -> [f32; 2] {
-    [screen.mouse[0] - screen.rect[0], screen.mouse[1] - screen.rect[1]]
+    [
+        screen.mouse[0] - screen.rect[0],
+        screen.mouse[1] - screen.rect[1],
+    ]
 }
 
-pub fn mouse_pressed(screen: &NativeScreenView<'_>, button: i32) {
+pub fn mouse_pressed(
+    game: &Game<'_>,
+    screen: &NativeScreenView<'_>,
+    button: i32,
+    canceled: &mut bool,
+) {
+    if button == 0 && att_swipe_press(game, screen) {
+        *canceled = true;
+        return;
+    }
     if button == 0 && amount_menu(screen.menu) {
         if amount_on_track(local(screen)) {
             AMT_DRAG.store(true, Ordering::Relaxed);
@@ -14688,7 +18748,16 @@ pub fn mouse_pressed(screen: &NativeScreenView<'_>, button: i32) {
     }
 }
 
-pub fn mouse_released(screen: &NativeScreenView<'_>, button: i32) {
+pub fn mouse_released(
+    game: &Game<'_>,
+    screen: &NativeScreenView<'_>,
+    button: i32,
+    canceled: &mut bool,
+) {
+    if button == 0 && att_swipe_release(game, screen) {
+        *canceled = true;
+        return;
+    }
     if button == 0 && AMT_DRAG.swap(false, Ordering::Relaxed) {
         let at = AMT_AT.lock().ok().and_then(|g| *g);
         if let Some(key) = at {
@@ -14742,7 +18811,9 @@ static AMT_COMMIT: Mutex<Option<([i32; 3], i32)>> = Mutex::new(None);
 
 // The amount under a pointer (GUI pixels from the screen top left): 1 at the left end, 64 at the right.
 fn amount_value_at(x: f32, lo: i32, hi: i32) -> i32 {
-    (lo as f32 + (x - AS_X) / AS_W * (hi - lo) as f32).round().clamp(lo as f32, hi as f32) as i32
+    (lo as f32 + (x - AS_X) / AS_W * (hi - lo) as f32)
+        .round()
+        .clamp(lo as f32, hi as f32) as i32
 }
 
 // The range of the slider of a menu: a brass tunnel picks one of its six modes, the rest an amount.
@@ -14755,15 +18826,23 @@ fn amount_range(menu: Option<&str>) -> (i32, i32) {
 }
 
 fn amount_on_track(at: [f32; 2]) -> bool {
-    at[0] >= AS_X - 10.0 && at[0] <= AS_X + AS_W + 10.0 && at[1] >= AS_Y - 2.0 && at[1] < AS_Y + AS_H + 2.0
+    at[0] >= AS_X - 10.0
+        && at[0] <= AS_X + AS_W + 10.0
+        && at[1] >= AS_Y - 2.0
+        && at[1] < AS_Y + AS_H + 2.0
 }
 
 fn amount_menu(menu: Option<&str>) -> bool {
-    menu == Some(SMART_CHUTE) || menu == Some("create:brass_funnel") || menu == Some("create:brass_tunnel")
+    menu == Some(SMART_CHUTE)
+        || menu == Some("create:brass_funnel")
+        || menu == Some("create:brass_tunnel")
 }
 
 fn amount_hit(at: [f32; 2], lo: i32, hi: i32) -> Option<i32> {
-    if let Some(b) = AMOUNT_BUTTONS.iter().find(|b| at[0] >= b.x && at[0] < b.x + b.w && at[1] >= b.y && at[1] < b.y + b.h) {
+    if let Some(b) = AMOUNT_BUTTONS
+        .iter()
+        .find(|b| at[0] >= b.x && at[0] < b.x + b.w && at[1] >= b.y && at[1] < b.y + b.h)
+    {
         return Some(b.id);
     }
     if amount_on_track(at) {
@@ -14795,7 +18874,11 @@ fn amount_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
         *at = Some(pos);
     }
     let tunnel = entity.id == TUNNEL_BE;
-    let (field, lo, hi) = if tunnel { ("mode", 0, 6) } else { ("cnt", 1, 64) };
+    let (field, lo, hi) = if tunnel {
+        ("mode", 0, 6)
+    } else {
+        ("cnt", 1, 64)
+    };
     let cur = get_int(&entity.nbt, field, if tunnel { 0 } else { 16 });
     let next = match id {
         103 => cur - 1,
@@ -14821,42 +18904,125 @@ fn amount_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch,
     let tunnel = block == "create:brass_tunnel";
     let (lo, hi) = amount_range(Some(block));
     let set = data.first().copied().unwrap_or(if tunnel { 0 } else { 16 });
-    let now = if dragging { amount_value_at(cursor[0] - ox, lo, hi) } else { set };
+    let now = if dragging {
+        amount_value_at(cursor[0] - ox, lo, hi)
+    } else {
+        set
+    };
     game.native_fill(batch, [ox + 2.0, oy + 2.0, 172.0, 80.0], 0xFF1B100D);
-    let title = if tunnel { "Brass Tunnel" } else if block == SMART_CHUTE { "Smart Chute" } else { "Brass Funnel" };
+    let title = if tunnel {
+        "Brass Tunnel"
+    } else if block == SMART_CHUTE {
+        "Smart Chute"
+    } else {
+        "Brass Funnel"
+    };
     centred(game, batch, title, ox + 88.0, oy + 7.0, 0xE9D3A0);
-    centred(game, batch, if tunnel { "Distribution Mode" } else { "Extraction Stack Size" }, ox + 88.0, oy + 18.0, 0xCDBA8C);
-    let shown = if tunnel { TUNNEL_MODES[now.clamp(0, 6) as usize].to_string() } else { now.to_string() };
+    centred(
+        game,
+        batch,
+        if tunnel {
+            "Distribution Mode"
+        } else {
+            "Extraction Stack Size"
+        },
+        ox + 88.0,
+        oy + 18.0,
+        0xCDBA8C,
+    );
+    let shown = if tunnel {
+        TUNNEL_MODES[now.clamp(0, 6) as usize].to_string()
+    } else {
+        now.to_string()
+    };
     centred(game, batch, &shown, ox + 88.0, oy + 29.0, 0xFFF3E3B8);
     for b in AMOUNT_BUTTONS.iter() {
         let on = false;
         let over = amount_hit([cursor[0] - ox, cursor[1] - oy], lo, hi) == Some(b.id);
-        let face = if on { 0xFFF3E3B8 } else if over { 0xFFD8BC83 } else { BEIGE };
+        let face = if on {
+            0xFFF3E3B8
+        } else if over {
+            0xFFD8BC83
+        } else {
+            BEIGE
+        };
         game.native_fill(batch, [ox + b.x, oy + b.y, b.w, b.h], GOLD_DARK);
-        game.native_fill(batch, [ox + b.x + 1.0, oy + b.y + 1.0, b.w - 2.0, b.h - 2.0], face);
+        game.native_fill(
+            batch,
+            [ox + b.x + 1.0, oy + b.y + 1.0, b.w - 2.0, b.h - 2.0],
+            face,
+        );
         let w = game.native_text_width(b.label);
-        game.native_text(batch, b.label, [ox + b.x + (b.w - w) / 2.0, oy + b.y + 3.0], 0x3A2412, false);
+        game.native_text(
+            batch,
+            b.label,
+            [ox + b.x + (b.w - w) / 2.0, oy + b.y + 3.0],
+            0x3A2412,
+            false,
+        );
     }
     // the track: a gold frame, the filled part up to the handle, ticks every 8
     let thumb = ox + AS_X + (now - lo) as f32 / (hi - lo) as f32 * AS_W;
-    game.native_fill(batch, [ox + AS_X - 3.0, oy + AS_Y - 3.0, AS_W + 6.0, AS_H + 6.0], GOLD);
-    game.native_fill(batch, [ox + AS_X - 1.0, oy + AS_Y - 1.0, AS_W + 2.0, AS_H + 2.0], MAROON);
-    game.native_fill(batch, [ox + AS_X, oy + AS_Y + AS_H - 5.0, (thumb - (ox + AS_X)).max(0.0), 4.0], GOLD_DARK);
-    let ticks: Vec<i32> = if tunnel { (0..=5).collect() } else { vec![1, 8, 16, 24, 32, 40, 48, 56, 64] };
+    game.native_fill(
+        batch,
+        [ox + AS_X - 3.0, oy + AS_Y - 3.0, AS_W + 6.0, AS_H + 6.0],
+        GOLD,
+    );
+    game.native_fill(
+        batch,
+        [ox + AS_X - 1.0, oy + AS_Y - 1.0, AS_W + 2.0, AS_H + 2.0],
+        MAROON,
+    );
+    game.native_fill(
+        batch,
+        [
+            ox + AS_X,
+            oy + AS_Y + AS_H - 5.0,
+            (thumb - (ox + AS_X)).max(0.0),
+            4.0,
+        ],
+        GOLD_DARK,
+    );
+    let ticks: Vec<i32> = if tunnel {
+        (0..=5).collect()
+    } else {
+        vec![1, 8, 16, 24, 32, 40, 48, 56, 64]
+    };
     for v in ticks {
         let x = ox + AS_X + (v - lo) as f32 / (hi - lo) as f32 * AS_W;
         game.native_fill(batch, [x - 0.5, oy + AS_Y + 1.0, 1.0, 3.0], 0xFF4A2A22);
     }
     // the handle with the amount on it
-    game.native_fill(batch, [thumb - 11.0, oy + AS_Y + 2.0, 22.0, 14.0], GOLD_DARK);
-    game.native_fill(batch, [thumb - 10.0, oy + AS_Y + 3.0, 20.0, 12.0], if dragging { 0xFFF3E3B8 } else { BEIGE });
-    let label = if tunnel { (now + 1).to_string() } else { now.to_string() };
+    game.native_fill(
+        batch,
+        [thumb - 11.0, oy + AS_Y + 2.0, 22.0, 14.0],
+        GOLD_DARK,
+    );
+    game.native_fill(
+        batch,
+        [thumb - 10.0, oy + AS_Y + 3.0, 20.0, 12.0],
+        if dragging { 0xFFF3E3B8 } else { BEIGE },
+    );
+    let label = if tunnel {
+        (now + 1).to_string()
+    } else {
+        now.to_string()
+    };
     let w = game.native_text_width(&label);
-    game.native_text(batch, &label, [thumb - w / 2.0, oy + AS_Y + 5.0], 0x3A2412, false);
-    let hint = if tunnel { "Slide to pick the mode. Let go to confirm" } else { "Click the box with an item to set the filter" };
+    game.native_text(
+        batch,
+        &label,
+        [thumb - w / 2.0, oy + AS_Y + 5.0],
+        0x3A2412,
+        false,
+    );
+    let hint = if tunnel {
+        "Slide to pick the mode. Let go to confirm"
+    } else {
+        "Click the box with an item to set the filter"
+    };
     centred(game, batch, hint, ox + 88.0, oy + 78.0, 0xA89C78);
 }
-
 
 // ---- the engine container bridge ----
 // Basins and depots keep their items in the block entity text, but other mods (and the engine's hoppers)
@@ -14870,7 +19036,9 @@ fn mirror_read(n: &Compound, key: &str, len: usize) -> Vec<Option<(String, u32)>
         .map(|p| {
             let mut f = p.splitn(2, '|');
             match (f.next(), f.next()) {
-                (Some(i), Some(c)) if !i.is_empty() => c.parse::<u32>().ok().map(|c| (i.to_string(), c)),
+                (Some(i), Some(c)) if !i.is_empty() => {
+                    c.parse::<u32>().ok().map(|c| (i.to_string(), c))
+                }
                 _ => None,
             }
         })
@@ -14887,17 +19055,29 @@ fn mirror_write(n: &mut Compound, key: &str, v: &[Option<(String, u32)>]) {
             None => String::new(),
         })
         .collect();
-    n.insert(JavaString::from(key), Tag::String(JavaString::from(parts.join(";").as_str())));
+    n.insert(
+        JavaString::from(key),
+        Tag::String(JavaString::from(parts.join(";").as_str())),
+    );
 }
 
 // Mirrors `list` in the slots base..base+len of the entity. `cap` is how many stacks the list may hold.
-fn mirror_sync(e: &mut ModBlockEntity, key: &str, base: usize, len: usize, list: &mut Vec<(String, u32)>, cap: usize) {
+fn mirror_sync(
+    e: &mut ModBlockEntity,
+    key: &str,
+    base: usize,
+    len: usize,
+    list: &mut Vec<(String, u32)>,
+    cap: usize,
+) {
     if e.items.len() < base + len {
         e.items.resize(base + len, None);
     }
     let prev = mirror_read(&e.nbt, key, len);
     for i in 0..len {
-        let cur = e.items[base + i].as_ref().map(|s| (s.item.to_string(), s.count));
+        let cur = e.items[base + i]
+            .as_ref()
+            .map(|s| (s.item.to_string(), s.count));
         if cur == prev[i] {
             continue;
         }
@@ -14945,15 +19125,61 @@ fn depot_bridge(e: &mut ModBlockEntity) {
 }
 
 pub fn container(block: &str, container: &mut Option<ModContainer>) {
+    if block == VAULT_BLOCK {
+        let all: Vec<usize> = (0..VAULT_SLOTS).collect();
+        *container = Some(ModContainer {
+            slots: VAULT_SLOTS,
+            faces: [
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+            ],
+            inputs: all.clone(),
+            outputs: all,
+            menu: None,
+        });
+        return;
+    }
+    if block == CRATE_BLOCK {
+        let all: Vec<usize> = vec![0];
+        *container = Some(ModContainer {
+            slots: 1,
+            faces: [
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+            ],
+            inputs: Vec::new(),
+            outputs: all,
+            menu: None,
+        });
+        return;
+    }
     if block == ARM_BLOCK {
-        *container = Some(ModContainer { slots: 1, ..Default::default() });
+        *container = Some(ModContainer {
+            slots: 1,
+            ..Default::default()
+        });
         return;
     }
     if block == BASIN_BLOCK {
         let all: Vec<usize> = (0..BASIN_SLOTS * 2).collect();
         *container = Some(ModContainer {
             slots: BASIN_SLOTS * 2,
-            faces: [all.clone(), all.clone(), all.clone(), all.clone(), all.clone(), all.clone()],
+            faces: [
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+            ],
             inputs: (0..BASIN_SLOTS).collect(),
             // BasinBlockEntity: one handler for every side, the same as inputs and output together; items go
             // into the input slots only, and come out of any slot
@@ -14966,7 +19192,14 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         let all: Vec<usize> = (0..DEPOT_SLOTS).collect();
         *container = Some(ModContainer {
             slots: DEPOT_SLOTS,
-            faces: [all.clone(), all.clone(), all.clone(), all.clone(), all.clone(), all.clone()],
+            faces: [
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+            ],
             inputs: all.clone(),
             outputs: all,
             menu: None,
@@ -14974,14 +19207,25 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         return;
     }
     if amount_block(block) {
-        *container = Some(ModContainer { slots: 1, menu: Some(block.to_string()), ..Default::default() });
+        *container = Some(ModContainer {
+            slots: 1,
+            menu: Some(block.to_string()),
+            ..Default::default()
+        });
         return;
     }
     if block == PSI_BLOCK {
         let all: Vec<usize> = (0..PSI_SLOTS).collect();
         *container = Some(ModContainer {
             slots: PSI_SLOTS,
-            faces: [all.clone(), all.clone(), all.clone(), all.clone(), all.clone(), all.clone()],
+            faces: [
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+                all.clone(),
+            ],
             inputs: all.clone(),
             outputs: all,
             menu: None,
@@ -14989,7 +19233,11 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         return;
     }
     if block == SEQ_BLOCK {
-        *container = Some(ModContainer { slots: 1, menu: Some(SEQ_MENU.to_string()), ..Default::default() });
+        *container = Some(ModContainer {
+            slots: 1,
+            menu: Some(SEQ_MENU.to_string()),
+            ..Default::default()
+        });
         return;
     }
     if block == MOTOR_BLOCK {
@@ -15002,6 +19250,9 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
 }
 
 pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
+    if fmenu_screen(block, screen) || flt_screen(block, screen) || att_screen(block, screen) {
+        return;
+    }
     if amount_block(block) {
         *screen = Some(NativeScreen {
             width: 176.0,
@@ -15010,6 +19261,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
             inventory_y: 4000.0,
             inventory_x: 0.0,
             own_labels: true,
+            ..Default::default()
         });
         return;
     }
@@ -15021,6 +19273,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
             inventory_y: 4000.0,
             inventory_x: 0.0,
             own_labels: true,
+            ..Default::default()
         });
         return;
     }
@@ -15032,6 +19285,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
             inventory_y: 4000.0,
             inventory_x: 0.0,
             own_labels: true,
+            ..Default::default()
         });
     }
 }
@@ -15046,7 +19300,25 @@ fn centred(game: &Game<'_>, batch: &mut HudBatch, text: &str, centre: f32, y: f3
     game.native_text(batch, text, [centre - width / 2.0, y], color, false);
 }
 
-pub fn screen_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch, origin: [f32; 2]) {
+pub fn screen_draw(
+    game: &Game<'_>,
+    block: &str,
+    data: &[i32],
+    batch: &mut HudBatch,
+    origin: [f32; 2],
+) {
+    if block == FMENU_ID {
+        fmenu_draw(game, batch, origin);
+        return;
+    }
+    if block == FLT_MENU_ID {
+        flt_draw(game, batch, origin, data);
+        return;
+    }
+    if block == ATT_MENU_ID {
+        att_draw(game, batch, origin, data);
+        return;
+    }
     if amount_block(block) {
         amount_draw(game, block, data, batch, origin);
         return;
@@ -15063,51 +19335,156 @@ pub fn screen_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBa
     let cap = data.get(2).copied().unwrap_or(0);
     let cursor = game.native_cursor();
     let dragging = DRAG.load(Ordering::Relaxed);
-    let rpm = if dragging { rpm_at(cursor[0] - origin[0], cursor[1] - origin[1]) } else { setting };
+    let rpm = if dragging {
+        rpm_at(cursor[0] - origin[0], cursor[1] - origin[1])
+    } else {
+        setting
+    };
     let (ox, oy) = (origin[0], origin[1]);
     // the dark board the controls sit on
     game.native_fill(batch, [ox + 2.0, oy + 2.0, 252.0, 92.0], 0xFF1B100D);
-    centred(game, batch, "Generated Speed in RPM", ox + 128.0, oy + 10.0, 0xE9D3A0);
+    centred(
+        game,
+        batch,
+        "Generated Speed in RPM",
+        ox + 128.0,
+        oy + 10.0,
+        0xE9D3A0,
+    );
     // the direction buttons
     game.native_fill(batch, [ox + 10.0, oy + 36.0, 28.0, 34.0], GOLD);
     for b in BUTTONS.iter() {
         let on = (b.id == 20 && rpm >= 0) || (b.id == 21 && rpm < 0);
         let over = hit([cursor[0] - ox, cursor[1] - oy]) == Some(b.id);
-        let face = if on { 0xFFF3E3B8 } else if over { 0xFFD8BC83 } else { BEIGE };
+        let face = if on {
+            0xFFF3E3B8
+        } else if over {
+            0xFFD8BC83
+        } else {
+            BEIGE
+        };
         game.native_fill(batch, [ox + b.x, oy + b.y, b.w, b.h], GOLD_DARK);
-        game.native_fill(batch, [ox + b.x + 1.0, oy + b.y + 1.0, b.w - 2.0, b.h - 2.0], face);
+        game.native_fill(
+            batch,
+            [ox + b.x + 1.0, oy + b.y + 1.0, b.w - 2.0, b.h - 2.0],
+            face,
+        );
         let w = game.native_text_width(b.label);
-        game.native_text(batch, b.label, [ox + b.x + (b.w - w) / 2.0, oy + b.y + 3.0], 0x3A2412, false);
+        game.native_text(
+            batch,
+            b.label,
+            [ox + b.x + (b.w - w) / 2.0, oy + b.y + 3.0],
+            0x3A2412,
+            false,
+        );
     }
     // the pad: two lanes, the upper one negative (counter clockwise), the lower one positive;
     // ticks every 32 rpm
-    game.native_fill(batch, [ox + SLIDER_X - 3.0, oy + SLIDER_Y - 3.0, SLIDER_W + 6.0, SLIDER_H + 6.0], GOLD);
-    game.native_fill(batch, [ox + SLIDER_X - 1.0, oy + SLIDER_Y - 1.0, SLIDER_W + 2.0, SLIDER_H + 2.0], MAROON);
-    game.native_fill(batch, [ox + SLIDER_X, oy + SLIDER_Y + SLIDER_H / 2.0 - 0.5, SLIDER_W, 1.0], 0xFF4A2A22);
+    game.native_fill(
+        batch,
+        [
+            ox + SLIDER_X - 3.0,
+            oy + SLIDER_Y - 3.0,
+            SLIDER_W + 6.0,
+            SLIDER_H + 6.0,
+        ],
+        GOLD,
+    );
+    game.native_fill(
+        batch,
+        [
+            ox + SLIDER_X - 1.0,
+            oy + SLIDER_Y - 1.0,
+            SLIDER_W + 2.0,
+            SLIDER_H + 2.0,
+        ],
+        MAROON,
+    );
+    game.native_fill(
+        batch,
+        [
+            ox + SLIDER_X,
+            oy + SLIDER_Y + SLIDER_H / 2.0 - 0.5,
+            SLIDER_W,
+            1.0,
+        ],
+        0xFF4A2A22,
+    );
     for i in 0..=8 {
         let x = ox + SLIDER_X + i as f32 * SLIDER_W / 8.0;
         let tick = if i == 0 { 0xFF8A5A3A } else { 0xFF4A2A22 };
         game.native_fill(batch, [x - 0.5, oy + SLIDER_Y + 1.0, 1.0, 4.0], tick);
-        game.native_fill(batch, [x - 0.5, oy + SLIDER_Y + SLIDER_H - 5.0, 1.0, 4.0], tick);
+        game.native_fill(
+            batch,
+            [x - 0.5, oy + SLIDER_Y + SLIDER_H - 5.0, 1.0, 4.0],
+            tick,
+        );
     }
-    game.native_text(batch, "- (up)", [ox + SLIDER_X + 3.0, oy + SLIDER_Y + 6.0], 0x8A6A52, false);
-    game.native_text(batch, "+ (down)", [ox + SLIDER_X + 3.0, oy + SLIDER_Y + SLIDER_H - 14.0], 0x8A6A52, false);
+    game.native_text(
+        batch,
+        "- (up)",
+        [ox + SLIDER_X + 3.0, oy + SLIDER_Y + 6.0],
+        0x8A6A52,
+        false,
+    );
+    game.native_text(
+        batch,
+        "+ (down)",
+        [ox + SLIDER_X + 3.0, oy + SLIDER_Y + SLIDER_H - 14.0],
+        0x8A6A52,
+        false,
+    );
     // the handle with the speed on it: right = faster, up = negative
     let value = rpm.clamp(-MOTOR_MAX_RPM, MOTOR_MAX_RPM);
     let thumb = ox + SLIDER_X + value.abs() as f32 / 256.0 * SLIDER_W;
-    let lane = if value < 0 { oy + SLIDER_Y + 3.0 } else { oy + SLIDER_Y + SLIDER_H / 2.0 + 3.0 };
+    let lane = if value < 0 {
+        oy + SLIDER_Y + 3.0
+    } else {
+        oy + SLIDER_Y + SLIDER_H / 2.0 + 3.0
+    };
     game.native_fill(batch, [thumb - 19.0, lane, 38.0, 18.0], GOLD_DARK);
     game.native_fill(batch, [thumb - 18.0, lane + 1.0, 36.0, 16.0], BEIGE);
     let label = value.to_string();
     let w = game.native_text_width(&label);
-    game.native_text(batch, &label, [thumb - w / 2.0, lane + 5.0], 0x3A2412, false);
-    centred(game, batch, "Slide right = faster, up = reverse. Let go to confirm", ox + 128.0, oy + 76.0, 0xCDBA8C);
+    game.native_text(
+        batch,
+        &label,
+        [thumb - w / 2.0, lane + 5.0],
+        0x3A2412,
+        false,
+    );
+    centred(
+        game,
+        batch,
+        "Slide right = faster, up = reverse. Let go to confirm",
+        ox + 128.0,
+        oy + 76.0,
+        0xCDBA8C,
+    );
     let stress = "Stress: ".to_string() + &load.to_string() + " / " + &cap.to_string() + " SU";
     let color = if load > cap { 0xE05050 } else { 0xA89C78 };
     centred(game, batch, &stress, ox + 128.0, oy + 85.0, color);
 }
 
 pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
+    if block == ATT_MENU_ID {
+        if let Some(id) = att_hit(at) {
+            *button = Some(id);
+        }
+        return;
+    }
+    if block == FLT_MENU_ID {
+        if let Some(id) = flt_hit(at) {
+            *button = Some(id);
+        }
+        return;
+    }
+    if block == FMENU_ID {
+        if let Some(id) = fmenu_hit(at) {
+            *button = Some(id);
+        }
+        return;
+    }
     if block == SEQ_BLOCK {
         if let Some(id) = seq_hit(at) {
             *button = Some(id);
@@ -15133,7 +19510,9 @@ pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
         seq_press(&mut entity.nbt, id);
         return;
     }
-    if (entity.id == FUNNEL_BE || entity.id == CHUTE_BE || entity.id == TUNNEL_BE) && amount_block(&game.native_block(pos)) {
+    if (entity.id == FUNNEL_BE || entity.id == CHUTE_BE || entity.id == TUNNEL_BE)
+        && amount_block(&game.native_block(pos))
+    {
         amount_press(game, pos, entity, id);
         return;
     }
@@ -15186,7 +19565,8 @@ struct FanCurrent {
     built: i64,
 }
 
-static FAN_CURRENTS: Mutex<Option<std::collections::HashMap<[i32; 3], FanCurrent>>> = Mutex::new(None);
+static FAN_CURRENTS: Mutex<Option<std::collections::HashMap<[i32; 3], FanCurrent>>> =
+    Mutex::new(None);
 static FAN_ITEMS: Mutex<Option<std::collections::HashMap<u32, (u8, i32)>>> = Mutex::new(None);
 static FAN_DEPOTS: Mutex<Option<std::collections::HashMap<[i32; 3], (u8, i32)>>> = Mutex::new(None);
 
@@ -15195,7 +19575,11 @@ fn fan_type_at(cur: &FanCurrent, offset: f32) -> u8 {
     if offset < 0.0 || offset > cur.reach {
         return 0;
     }
-    let block = if cur.pushing { offset.floor() as usize + 1 } else { (offset.ceil() as usize).max(1) };
+    let block = if cur.pushing {
+        offset.floor() as usize + 1
+    } else {
+        (offset.ceil() as usize).max(1)
+    };
     let i = block.min(cur.types.len()).saturating_sub(1);
     cur.types.get(i).copied().unwrap_or(0)
 }
@@ -15209,7 +19593,11 @@ fn fan_passes(game: &Game<'_>, p: [i32; 3]) -> bool {
         return true;
     }
     let name: &str = &f.name;
-    if name.ends_with("_bars") || name.contains("copper_grate") || name.ends_with("_fence") || name.ends_with("_leaves") {
+    if name.ends_with("_bars")
+        || name.contains("copper_grate")
+        || name.ends_with("_fence")
+        || name.ends_with("_leaves")
+    {
         return true;
     }
     if name.ends_with("campfire") || name == "minecraft:mangrove_roots" {
@@ -15253,7 +19641,10 @@ fn fan_catalyst(game: &mut Game<'_>, p: [i32; 3]) -> u8 {
     if name == "minecraft:lava" {
         return 2;
     }
-    let lit = game.native_block_property(p, "lit").map(|v| v == "true").unwrap_or(true);
+    let lit = game
+        .native_block_property(p, "lit")
+        .map(|v| v == "true")
+        .unwrap_or(true);
     match name.as_str() {
         "minecraft:soul_fire" => 4,
         "minecraft:soul_campfire" => {
@@ -15273,7 +19664,9 @@ fn fan_catalyst(game: &mut Game<'_>, p: [i32; 3]) -> u8 {
         }
         // heat at least fading blasts, smouldering (no fuel) smokes
         BURNER_BLOCK => {
-            let fuel = game.native_with_mod_block_entity(p, |e| get_int(&e.nbt, "fuel", 0)).unwrap_or(0);
+            let fuel = game
+                .native_with_mod_block_entity(p, |e| get_int(&e.nbt, "fuel", 0))
+                .unwrap_or(0);
             if fuel > 0 {
                 2
             } else {
@@ -15292,7 +19685,11 @@ fn fan_build(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3], about: f32) -
     let max = 3.0 + (FAN_DISTANCE - 3.0) * factor;
     let mut reach = max;
     for i in 0..(max.ceil() as i32) {
-        let at = [pos[0] + facing[0] * (i + 1), pos[1] + facing[1] * (i + 1), pos[2] + facing[2] * (i + 1)];
+        let at = [
+            pos[0] + facing[0] * (i + 1),
+            pos[1] + facing[1] * (i + 1),
+            pos[2] + facing[2] * (i + 1),
+        ];
         if !fan_passes(game, at) {
             reach = (i as f32).min(max);
             break;
@@ -15301,17 +19698,31 @@ fn fan_build(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3], about: f32) -
     let limit = reach.ceil() as usize;
     let mut types = vec![0u8; limit];
     let mut kind = 0u8;
-    let order: Vec<usize> = if pushing { (1..=limit).collect() } else { (1..=limit).rev().collect() };
+    let order: Vec<usize> = if pushing {
+        (1..=limit).collect()
+    } else {
+        (1..=limit).rev().collect()
+    };
     for i in order {
         let n = i as i32;
-        let at = [pos[0] + facing[0] * n, pos[1] + facing[1] * n, pos[2] + facing[2] * n];
+        let at = [
+            pos[0] + facing[0] * n,
+            pos[1] + facing[1] * n,
+            pos[2] + facing[2] * n,
+        ];
         let found = fan_catalyst(game, at);
         if found != 0 {
             kind = found;
         }
         types[i - 1] = kind;
     }
-    FanCurrent { facing, pushing, reach, types, built: game.ticks as i64 }
+    FanCurrent {
+        facing,
+        pushing,
+        reach,
+        types,
+        built: game.ticks as i64,
+    }
 }
 
 fn fan_lookup(pos: [i32; 3]) -> Option<FanCurrent> {
@@ -15336,12 +19747,16 @@ fn fan_store(pos: [i32; 3], cur: Option<FanCurrent>) {
 // Concrete powder turns to concrete in a splashing fan (Create generates these); every other splashing
 // and haunting recipe comes from the pack recipe files, which are the originals from Create.
 fn fan_builtin(kind: &str, item: &str) -> Option<Rec> {
+    let item = base_id(item);
     if kind != "create:splashing" {
         return None;
     }
     let name = item.strip_prefix("minecraft:")?;
     let colour = name.strip_suffix("_concrete_powder")?;
-    Some(Rec { time: 1, outs: vec![(String::from("minecraft:") + colour + "_concrete", 1, 1.0)] })
+    Some(Rec {
+        time: 1,
+        outs: vec![(String::from("minecraft:") + colour + "_concrete", 1, 1.0)],
+    })
 }
 
 fn cooked_stack(game: &Game<'_>, kind: &str, stack: &ItemStack) -> Option<ItemStack> {
@@ -15366,18 +19781,31 @@ fn pack_stacks(list: Vec<(String, u32)>) -> Vec<ItemStack> {
 
 // What kind `kind` makes of `stack` (FanProcessingType.process): None when it does nothing to it, an empty
 // list when it burns it away (food in a blast).
-fn fan_results(game: &Game<'_>, seed: [i32; 3], kind: u8, stack: &ItemStack) -> Option<Vec<ItemStack>> {
+fn fan_results(
+    game: &Game<'_>,
+    seed: [i32; 3],
+    kind: u8,
+    stack: &ItemStack,
+) -> Option<Vec<ItemStack>> {
     let item = stack.item.to_string();
     match kind {
         1 | 4 => {
-            let which = if kind == 1 { "create:splashing" } else { "create:haunting" };
+            let which = if kind == 1 {
+                "create:splashing"
+            } else {
+                "create:haunting"
+            };
             let rec = custom_rec(game, which, &item).or_else(|| fan_builtin(which, &item))?;
             Some(pack_stacks(roll_outputs(game, seed, &rec, stack.count)))
         }
         3 => cooked_stack(game, "smoking", stack).map(|s| vec![s]),
         2 => {
-            let Some(smelted) = cooked_stack(game, "smelting", stack).or_else(|| cooked_stack(game, "blasting", stack)) else {
-                let fireproof = item.contains("netherite") || item == "minecraft:ancient_debris" || item == "minecraft:nether_star";
+            let Some(smelted) = cooked_stack(game, "smelting", stack)
+                .or_else(|| cooked_stack(game, "blasting", stack))
+            else {
+                let fireproof = item.contains("netherite")
+                    || item == "minecraft:ancient_debris"
+                    || item == "minecraft:nether_star";
                 return if fireproof { None } else { Some(Vec::new()) };
             };
             let smoked = cooked_stack(game, "smoking", stack);
@@ -15401,16 +19829,20 @@ fn fan_countdown(old: Option<(u8, i32)>, kind: u8, count: u32, extra: i32) -> i3
 
 // FanProcessing.applyProcessing for a dropped item.
 fn fan_item(game: &mut Game<'_>, id: u32, kind: u8) {
-    let Some((stack, at, motion)) = game
-        .dropped
-        .iter()
-        .find(|d| d.id == id)
-        .map(|d| (d.stack.clone(), [d.position.x, d.position.y, d.position.z], [d.velocity.x, d.velocity.y, d.velocity.z]))
-    else {
+    let Some((stack, at, motion)) = game.dropped.iter().find(|d| d.id == id).map(|d| {
+        (
+            d.stack.clone(),
+            [d.position.x, d.position.y, d.position.z],
+            [d.velocity.x, d.velocity.y, d.velocity.z],
+        )
+    }) else {
         return;
     };
     fan_process_particles(game, kind, at);
-    let old = FAN_ITEMS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&id).copied()));
+    let old = FAN_ITEMS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&id).copied()));
     let left = fan_countdown(old, kind, stack.count, 0);
     if left == -2 {
         return;
@@ -15468,7 +19900,10 @@ fn fan_depot(game: &mut Game<'_>, depot: [i32; 3], kind: u8) {
         return;
     };
     let stack = stack_of(&item, count);
-    let old = FAN_DEPOTS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&depot).copied()));
+    let old = FAN_DEPOTS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&depot).copied()));
     let left = fan_countdown(old, kind, count, 1);
     let set = |v: Option<(u8, i32)>| {
         if let Ok(mut g) = FAN_DEPOTS.lock() {
@@ -15510,7 +19945,11 @@ fn fan_depot(game: &mut Game<'_>, depot: [i32; 3], kind: u8) {
     for rest in it {
         let ok = depot_push_all(game, depot, &rest.item.to_string(), rest.count);
         if !ok {
-            let at = [f64::from(depot[0]) + 0.5, f64::from(depot[1]) + 1.0, f64::from(depot[2]) + 0.5];
+            let at = [
+                f64::from(depot[0]) + 0.5,
+                f64::from(depot[1]) + 1.0,
+                f64::from(depot[2]) + 0.5,
+            ];
             game.spawn_item(rest, at, [0.0; 3], 10);
         }
     }
@@ -15519,7 +19958,9 @@ fn fan_depot(game: &mut Game<'_>, depot: [i32; 3], kind: u8) {
 
 // The same on the items riding a belt piece. The time an item has left travels with it (pt, pm).
 fn fan_belt(game: &mut Game<'_>, belt: [i32; 3], kind: u8) {
-    let Some(mut items) = belt_items_at(game, belt) else { return };
+    let Some(mut items) = belt_items_at(game, belt) else {
+        return;
+    };
     if items.is_empty() {
         return;
     }
@@ -15527,7 +19968,11 @@ fn fan_belt(game: &mut Game<'_>, belt: [i32; 3], kind: u8) {
     let mut spill: Vec<ItemStack> = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        let old = if items[i].pt != 0 { Some((items[i].pt, items[i].pm)) } else { None };
+        let old = if items[i].pt != 0 {
+            Some((items[i].pt, items[i].pm))
+        } else {
+            None
+        };
         let left = fan_countdown(old, kind, items[i].count, 0);
         if left == -2 {
             i += 1;
@@ -15556,13 +20001,32 @@ fn fan_belt(game: &mut Game<'_>, belt: [i32; 3], kind: u8) {
         let mut first = true;
         for r in results {
             if first {
-                items.insert(i, BeltItem { item: r.item.to_string(), count: r.count, p, moving, pt: 0, pm: 0 });
+                items.insert(
+                    i,
+                    BeltItem {
+                        item: r.item.to_string(),
+                        count: r.count,
+                        data: belt_data(&r),
+                        p,
+                        moving,
+                        pt: 0,
+                        pm: 0,
+                    },
+                );
                 i += 1;
                 first = false;
                 continue;
             }
             match belt_free_spot(&items) {
-                Some(spot) => items.push(BeltItem { item: r.item.to_string(), count: r.count, p: spot, moving, pt: 0, pm: 0 }),
+                Some(spot) => items.push(BeltItem {
+                    item: r.item.to_string(),
+                    count: r.count,
+                    data: belt_data(&r),
+                    p: spot,
+                    moving,
+                    pt: 0,
+                    pm: 0,
+                }),
                 None => spill.push(r),
             }
         }
@@ -15573,7 +20037,11 @@ fn fan_belt(game: &mut Game<'_>, belt: [i32; 3], kind: u8) {
         game.native_block_entity_sync(belt);
     }
     for s in spill {
-        let at = [f64::from(belt[0]) + 0.5, f64::from(belt[1]) + 1.0, f64::from(belt[2]) + 0.5];
+        let at = [
+            f64::from(belt[0]) + 0.5,
+            f64::from(belt[1]) + 1.0,
+            f64::from(belt[2]) + 0.5,
+        ];
         game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
     }
 }
@@ -15589,7 +20057,11 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
         return;
     }
     // convertToDirection: the speed about the fans facing
-    let about = if front[0] + front[1] + front[2] > 0 { speed } else { -speed };
+    let about = if front[0] + front[1] + front[2] > 0 {
+        speed
+    } else {
+        -speed
+    };
     let now = game.ticks as i64;
     let stale = match fan_lookup(pos) {
         Some(c) => c.facing != front || c.pushing != (about > 0.0) || now - c.built >= FAN_CHECK,
@@ -15603,9 +20075,17 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
     if cur.reach < 0.25 {
         return;
     }
-    let center = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let center = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     let flow = if cur.pushing { front } else { neg(front) };
-    let first = [f64::from(pos[0] + front[0]), f64::from(pos[1] + front[1]), f64::from(pos[2] + front[2])];
+    let first = [
+        f64::from(pos[0] + front[0]),
+        f64::from(pos[1] + front[1]),
+        f64::from(pos[2] + front[2]),
+    ];
     let span = f64::from(cur.reach) - 1.0;
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
@@ -15624,7 +20104,10 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
             continue;
         }
         // AirCurrent.tickAffectedEntities: towards the flow, stronger nearer the fan
-        let dist = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt().max(0.01);
+        let dist =
+            ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2))
+                .sqrt()
+                .max(0.01);
         let acceleration = f64::from(about.abs()) / 512.0 / (dist / f64::from(cur.reach));
         let pushes = [
             f64::from(flow[0]) * acceleration - d.velocity.x,
@@ -15639,7 +20122,10 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
         d.velocity.y = d.velocity.y.clamp(-0.6, 0.6);
         d.velocity.z = d.velocity.z.clamp(-0.6, 0.6);
         // the distance along the facing from the fans face
-        let along: f64 = (0..3).map(|k| (p[k] - center[k]) * f64::from(front[k])).sum::<f64>() - 0.5;
+        let along: f64 = (0..3)
+            .map(|k| (p[k] - center[k]) * f64::from(front[k]))
+            .sum::<f64>()
+            - 0.5;
         let kind = fan_type_at(&cur, along as f32);
         if kind != 0 {
             hits.push((d.id, kind));
@@ -15657,7 +20143,11 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
         if kind == 0 {
             continue;
         }
-        let at = [pos[0] + front[0] * i, pos[1] + front[1] * i, pos[2] + front[2] * i];
+        let at = [
+            pos[0] + front[0] * i,
+            pos[1] + front[1] * i,
+            pos[2] + front[2] * i,
+        ];
         let below = [at[0], at[1] - 1, at[2]];
         for spot in [at, below] {
             let name = game.native_block(spot);
@@ -15678,12 +20168,17 @@ fn fan_tick(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], speed: f32) {
 static FAN_HAUNT: Mutex<Option<std::collections::HashMap<u32, i32>>> = Mutex::new(None);
 
 fn haunt_count(id: u32) -> i32 {
-    FAN_HAUNT.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&id).copied())).unwrap_or(0)
+    FAN_HAUNT
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&id).copied()))
+        .unwrap_or(0)
 }
 
 fn haunt_set(id: u32, n: i32) {
     if let Ok(mut g) = FAN_HAUNT.lock() {
-        g.get_or_insert_with(std::collections::HashMap::new).insert(id, n);
+        g.get_or_insert_with(std::collections::HashMap::new)
+            .insert(id, n);
     }
 }
 
@@ -15705,10 +20200,17 @@ fn fan_plain(game: &mut Game<'_>, at: [f64; 3], sound: &str, volume: f32, pitch:
 fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
     use horizon_client::mobs::{Damage, DamageKind, Species};
     let species = game.mobs[i].species();
-    let at = [game.mobs[i].position.x, game.mobs[i].position.y, game.mobs[i].position.z];
+    let at = [
+        game.mobs[i].position.x,
+        game.mobs[i].position.y,
+        game.mobs[i].position.z,
+    ];
     match kind {
         1 => {
-            if species == Species::Enderman || species == Species::SnowGolem || species == Species::Blaze {
+            if species == Species::Enderman
+                || species == Species::SnowGolem
+                || species == Species::Blaze
+            {
                 game.mobs[i].damage(2.0, Damage::of(DamageKind::Drown));
             }
             // extinguish_fire plays the sound itself (0.7 volume, pitch about 1.6)
@@ -15716,7 +20218,11 @@ fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
         }
         2 | 3 => {
             if !game.mobs[i].kind.flags.fire_immune {
-                let (seconds, amount, damage) = if kind == 2 { (10, 4.0, DamageKind::OnFire) } else { (2, 2.0, DamageKind::OnFire) };
+                let (seconds, amount, damage) = if kind == 2 {
+                    (10, 4.0, DamageKind::OnFire)
+                } else {
+                    (2, 2.0, DamageKind::OnFire)
+                };
                 game.mobs[i].ignite_for_ticks(seconds * 20);
                 game.mobs[i].damage(amount, Damage::of(damage));
             }
@@ -15729,7 +20235,13 @@ fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
                 let n = haunt_count(id);
                 if n < 100 {
                     if n % 10 == 0 {
-                        fan_plain(game, at, "minecraft:particle.soul_escape", 1.0, 1.5 * n as f32 / 100.0);
+                        fan_plain(
+                            game,
+                            at,
+                            "minecraft:particle.soul_escape",
+                            1.0,
+                            1.5 * n as f32 / 100.0,
+                        );
                     }
                     haunt_set(id, n + 1);
                     return;
@@ -15740,7 +20252,9 @@ fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
                     for key in ["UUID", "id", "Passengers"] {
                         nbt.remove(&JavaString::from(key));
                     }
-                    if let Some(Tag::Compound(armor)) = nbt.remove(&JavaString::from("body_armor_item")) {
+                    if let Some(Tag::Compound(armor)) =
+                        nbt.remove(&JavaString::from("body_armor_item"))
+                    {
                         let item = get_text(&armor, "id");
                         if !item.is_empty() {
                             game.spawn_item(stack_of(&item, 1), at, [0.0, 0.1, 0.0], 10);
@@ -15748,7 +20262,10 @@ fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
                     }
                     let dim = game.dim.id().to_string();
                     let id = game.mobs[i].id;
-                    if game.native_summon(&dim, "minecraft:skeleton_horse", at, nbt).is_some() {
+                    if game
+                        .native_summon(&dim, "minecraft:skeleton_horse", at, nbt)
+                        .is_some()
+                    {
                         game.native_remove_mob(&dim, id);
                     }
                 }
@@ -15760,15 +20277,31 @@ fn fan_mob_effect(game: &mut Game<'_>, i: usize, kind: u8) {
 
 // AirCurrent.tickAffectedEntities for the mobs and the player in the current: pushed towards the flow and
 // then affected by the type of the air where they stand.
-fn fan_entities(game: &mut Game<'_>, front: [i32; 3], about: f32, cur: &FanCurrent, lo: [f64; 3], hi: [f64; 3], center: [f64; 3]) {
+fn fan_entities(
+    game: &mut Game<'_>,
+    front: [i32; 3],
+    about: f32,
+    cur: &FanCurrent,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    center: [f64; 3],
+) {
     use horizon_core::geometry::Vec3;
     let flow = if cur.pushing { front } else { neg(front) };
     let reach = f64::from(cur.reach);
     let corner_lo = Vec3::new(lo[0], lo[1], lo[2]);
     let corner_hi = Vec3::new(hi[0], hi[1], hi[2]);
-    let along = |p: [f64; 3]| -> f32 { ((0..3).map(|k| (p[k] - center[k]) * f64::from(front[k])).sum::<f64>() - 0.5) as f32 };
+    let along = |p: [f64; 3]| -> f32 {
+        ((0..3)
+            .map(|k| (p[k] - center[k]) * f64::from(front[k]))
+            .sum::<f64>()
+            - 0.5) as f32
+    };
     let accel = |p: [f64; 3], sneaking: bool| -> f64 {
-        let dist = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt().max(0.01);
+        let dist =
+            ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2))
+                .sqrt()
+                .max(0.01);
         f64::from(about.abs()) / if sneaking { 4096.0 } else { 512.0 } / (dist / reach)
     };
     let mut acts: Vec<(usize, u8)> = Vec::new();
@@ -15780,7 +20313,9 @@ fn fan_entities(game: &mut Game<'_>, front: [i32; 3], about: f32, cur: &FanCurre
         let p = [m.position.x, m.position.y, m.position.z];
         let a = accel(p, false);
         let v = [m.velocity.x, m.velocity.y, m.velocity.z];
-        let push: Vec<f64> = (0..3).map(|k| (f64::from(flow[k]) * a - v[k]).clamp(-5.0, 5.0) / 8.0).collect();
+        let push: Vec<f64> = (0..3)
+            .map(|k| (f64::from(flow[k]) * a - v[k]).clamp(-5.0, 5.0) / 8.0)
+            .collect();
         m.velocity = Vec3::new(v[0] + push[0], v[1] + push[1], v[2] + push[2]);
         m.fall_distance = 0.0;
         m.needs_sync = true;
@@ -15795,7 +20330,9 @@ fn fan_entities(game: &mut Game<'_>, front: [i32; 3], about: f32, cur: &FanCurre
     // the player, then every guest of a LAN host (each swapped in as the player)
     let flying = game.creative && game.player.as_ref().map_or(false, |p| p.flying);
     let sneaking = game.player.as_ref().map_or(false, |p| p.shift_key_down);
-    fan_player(game, front, flow, about, cur, lo, hi, center, sneaking, flying);
+    fan_player(
+        game, front, flow, about, cur, lo, hi, center, sneaking, flying,
+    );
     if let Some(mut host) = game.lan.take() {
         let guests: Vec<(u32, bool, bool)> = host
             .hub
@@ -15805,7 +20342,9 @@ fn fan_entities(game: &mut Game<'_>, front: [i32; 3], about: f32, cur: &FanCurre
             .map(|g| (g.conn, g.sneaking, g.flying && g.creative()))
             .collect();
         for (conn, sneaking, flying) in guests {
-            let moved = game.as_guest(&mut host, conn, |g| fan_player(g, front, flow, about, cur, lo, hi, center, sneaking, flying));
+            let moved = game.as_guest(&mut host, conn, |g| {
+                fan_player(g, front, flow, about, cur, lo, hi, center, sneaking, flying)
+            });
             if let Some(Some(v)) = moved {
                 game.send_guest_motion(&host, conn, Some(v));
             }
@@ -15836,14 +20375,24 @@ fn fan_player(
         return None;
     }
     let at = [p.position.x, p.position.y, p.position.z];
-    let dist = ((at[0] - center[0]).powi(2) + (at[1] - center[1]).powi(2) + (at[2] - center[2]).powi(2)).sqrt().max(0.01);
-    let a = f64::from(about.abs()) / if sneaking { 4096.0 } else { 512.0 } / (dist / f64::from(cur.reach));
+    let dist =
+        ((at[0] - center[0]).powi(2) + (at[1] - center[1]).powi(2) + (at[2] - center[2]).powi(2))
+            .sqrt()
+            .max(0.01);
+    let a = f64::from(about.abs())
+        / if sneaking { 4096.0 } else { 512.0 }
+        / (dist / f64::from(cur.reach));
     let v = [p.velocity.x, p.velocity.y, p.velocity.z];
-    let push: Vec<f64> = (0..3).map(|k| (f64::from(flow[k]) * a - v[k]).clamp(-5.0, 5.0) / 8.0).collect();
+    let push: Vec<f64> = (0..3)
+        .map(|k| (f64::from(flow[k]) * a - v[k]).clamp(-5.0, 5.0) / 8.0)
+        .collect();
     p.velocity = Vec3::new(v[0] + push[0], v[1] + push[1], v[2] + push[2]);
     p.fall_distance = 0.0;
     let velocity = p.velocity;
-    let along = ((0..3).map(|k| (at[k] - center[k]) * f64::from(front[k])).sum::<f64>() - 0.5) as f32;
+    let along = ((0..3)
+        .map(|k| (at[k] - center[k]) * f64::from(front[k]))
+        .sum::<f64>()
+        - 0.5) as f32;
     match fan_type_at(cur, along) {
         1 => {
             if let Some(p) = game.player.as_mut() {
@@ -15875,7 +20424,8 @@ fn fan_player(
 
 // ---- fan particles (AirCurrent.tick, FanProcessingType.morphAirFlow and spawnProcessingParticles) ----
 
-static FAN_RNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+static FAN_RNG: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 // A random number in 0..1.
 fn fan_rand() -> f32 {
@@ -15910,12 +20460,22 @@ fn fan_tag(pos: [i32; 3]) -> i64 {
 // blows, or at the far end of the current when it sucks, jittered a quarter block on every axis. The engine draws
 // it as the pack particle create:air_flow (the engine edit gives it the owner tag), and fan_steer_particles then
 // moves it every tick the way AirFlowParticle.tick does.
-fn fan_air_particles(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], cur: &FanCurrent, center: [f64; 3]) {
+fn fan_air_particles(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    cur: &FanCurrent,
+    center: [f64; 3],
+) {
     use horizon_client::particles::ParticleOptions;
     if fan_rand() >= 0.5 || cur.reach <= 0.0 {
         return;
     }
-    let offset = if cur.pushing { 0.5 } else { f64::from(cur.reach) + 0.5 };
+    let offset = if cur.pushing {
+        0.5
+    } else {
+        f64::from(cur.reach) + 0.5
+    };
     let mut at = [0.0; 3];
     for k in 0..3 {
         at[k] = center[k] + f64::from(front[k]) * offset + f64::from(fan_rand() * 2.0 - 1.0) * 0.25;
@@ -15935,7 +20495,15 @@ fn fan_air_particles(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], cur: &
 // grown a quarter block, or a distance outside -0.25 to the reach plus one), moves by the flow times 0.125 times
 // (reach - (distance - 1)) times one half, takes the colour and sprite of the air at its distance (morphAirFlow),
 // and may shed the extra particle of that air along its last motion.
-fn fan_steer_particles(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], cur: &FanCurrent, lo: [f64; 3], hi: [f64; 3], center: [f64; 3]) {
+fn fan_steer_particles(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    front: [i32; 3],
+    cur: &FanCurrent,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    center: [f64; 3],
+) {
     use horizon_client::particles::{ParticleOptions, ParticleType};
     let tag = fan_tag(pos);
     let flow = if cur.pushing { front } else { neg(front) };
@@ -15949,7 +20517,11 @@ fn fan_steer_particles(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], cur:
             p.kill();
             return;
         }
-        let dist = (0..3).map(|k| (p.position[k] - center[k]) * f64::from(front[k])).sum::<f64>().abs() - 0.5;
+        let dist = (0..3)
+            .map(|k| (p.position[k] - center[k]) * f64::from(front[k]))
+            .sum::<f64>()
+            .abs()
+            - 0.5;
         if dist > reach + 1.0 || dist < -0.25 {
             p.kill();
             return;
@@ -15974,30 +20546,63 @@ fn fan_steer_particles(game: &mut Game<'_>, pos: [i32; 3], front: [i32; 3], cur:
             p.show_sprite(sprites[pick * (sprites.len() - 1) / 7]);
         }
         // spawnExtraParticle: the particle position, the motion it had until now times the multiplier
-        let lava = || ParticleOptions::block(ParticleType::Block, String::from("block/lava_still"), 0x00FF_FFFF);
+        let lava = || {
+            ParticleOptions::block(
+                ParticleType::Block,
+                String::from("block/lava_still"),
+                0x00FF_FFFF,
+            )
+        };
         let list: Vec<(ParticleOptions, f32, f64)> = match kind {
             1 => vec![
-                (ParticleOptions::simple(ParticleType::Bubble), 0.03125, 0.125),
-                (ParticleOptions::simple(ParticleType::BubblePop), 0.03125, 0.125),
+                (
+                    ParticleOptions::simple(ParticleType::Bubble),
+                    0.03125,
+                    0.125,
+                ),
+                (
+                    ParticleOptions::simple(ParticleType::BubblePop),
+                    0.03125,
+                    0.125,
+                ),
             ],
-            2 => vec![(ParticleOptions::simple(ParticleType::Flame), 0.03125, 0.25), (lava(), 0.0625, 0.25)],
+            2 => vec![
+                (ParticleOptions::simple(ParticleType::Flame), 0.03125, 0.25),
+                (lava(), 0.0625, 0.25),
+            ],
             3 => vec![
                 (ParticleOptions::simple(ParticleType::Smoke), 0.03125, 0.125),
-                (ParticleOptions::simple(ParticleType::LargeSmoke), 0.03125, 0.125),
+                (
+                    ParticleOptions::simple(ParticleType::LargeSmoke),
+                    0.03125,
+                    0.125,
+                ),
             ],
             4 => vec![
-                (ParticleOptions::simple(ParticleType::SoulFireFlame), 0.0078125, 0.125),
+                (
+                    ParticleOptions::simple(ParticleType::SoulFireFlame),
+                    0.0078125,
+                    0.125,
+                ),
                 (ParticleOptions::simple(ParticleType::Smoke), 0.03125, 0.125),
             ],
             _ => Vec::new(),
         };
         for (options, chance, multiplier) in list {
             if fan_rand() < chance {
-                let w = [p.velocity[0] * multiplier, p.velocity[1] * multiplier, p.velocity[2] * multiplier];
+                let w = [
+                    p.velocity[0] * multiplier,
+                    p.velocity[1] * multiplier,
+                    p.velocity[2] * multiplier,
+                ];
                 extras.push((options, p.position, w));
             }
         }
-        p.velocity = [f64::from(flow[0]) * speed, f64::from(flow[1]) * speed, f64::from(flow[2]) * speed];
+        p.velocity = [
+            f64::from(flow[0]) * speed,
+            f64::from(flow[1]) * speed,
+            f64::from(flow[2]) * speed,
+        ];
     });
     for (options, at, v) in extras {
         game.particles.add_with(&options, at, v, true, true);
@@ -16019,19 +20624,39 @@ fn fan_process_particles(_game: &mut Game<'_>, kind: u8, at: [f64; 3]) {
 // What the player sees of the fans, in the window game: the air in every current near them (and the extra
 // particles of the air) and the particles and sounds of the items being processed.
 fn fan_client(game: &mut Game<'_>) {
-    let Some(p) = game.native_player() else { return };
+    let Some(p) = game.native_player() else {
+        return;
+    };
     let seen: Vec<([i32; 3], FanCurrent)> = match FAN_CURRENTS.lock() {
-        Ok(g) => g.as_ref().map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default(),
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     for (pos, cur) in seen {
-        let (dx, dy, dz) = (f64::from(pos[0]) + 0.5 - p.x, f64::from(pos[1]) + 0.5 - p.y, f64::from(pos[2]) + 0.5 - p.z);
-        if dx * dx + dy * dy + dz * dz > 64.0 * 64.0 || cur.reach < 0.25 || game.native_block(pos) != "create:encased_fan" {
+        let (dx, dy, dz) = (
+            f64::from(pos[0]) + 0.5 - p.x,
+            f64::from(pos[1]) + 0.5 - p.y,
+            f64::from(pos[2]) + 0.5 - p.z,
+        );
+        if dx * dx + dy * dy + dz * dz > 64.0 * 64.0
+            || cur.reach < 0.25
+            || game.native_block(pos) != "create:encased_fan"
+        {
             continue;
         }
         let front = cur.facing;
-        let center = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
-        let first = [f64::from(pos[0] + front[0]), f64::from(pos[1] + front[1]), f64::from(pos[2] + front[2])];
+        let center = [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 0.5,
+            f64::from(pos[2]) + 0.5,
+        ];
+        let first = [
+            f64::from(pos[0] + front[0]),
+            f64::from(pos[1] + front[1]),
+            f64::from(pos[2] + front[2]),
+        ];
         let span = f64::from(cur.reach) - 1.0;
         let mut lo = [0.0f64; 3];
         let mut hi = [0.0f64; 3];
@@ -16064,23 +20689,58 @@ fn fan_process_particles_now(game: &mut Game<'_>, kind: u8, at: [f64; 3]) {
             let dust = ParticleOptions::dust([0.0, 85.0 / 255.0, 1.0], 1.0);
             let spit = ParticleOptions::simple(ParticleType::Spit);
             for options in [dust, spit] {
-                let spot = [at[0] + f64::from(fan_rand() - 0.5) * 0.5, at[1] + 0.5, at[2] + f64::from(fan_rand() - 0.5) * 0.5];
-                game.particles.add_with(&options, spot, [0.0, 0.125, 0.0], true, true);
+                let spot = [
+                    at[0] + f64::from(fan_rand() - 0.5) * 0.5,
+                    at[1] + 0.5,
+                    at[2] + f64::from(fan_rand() - 0.5) * 0.5,
+                ];
+                game.particles
+                    .add_with(&options, spot, [0.0, 0.125, 0.0], true, true);
             }
         }
-        2 => game.particles.add_with(&ParticleOptions::simple(ParticleType::LargeSmoke), up(0.25), [0.0, 0.0625, 0.0], true, true),
-        3 => game.particles.add_with(&ParticleOptions::simple(ParticleType::Poof), up(0.25), [0.0, 0.0625, 0.0], true, true),
+        2 => game.particles.add_with(
+            &ParticleOptions::simple(ParticleType::LargeSmoke),
+            up(0.25),
+            [0.0, 0.0625, 0.0],
+            true,
+            true,
+        ),
+        3 => game.particles.add_with(
+            &ParticleOptions::simple(ParticleType::Poof),
+            up(0.25),
+            [0.0, 0.0625, 0.0],
+            true,
+            true,
+        ),
         4 => {
             // the spot is moved 0.15 along a random direction (flattened to a twentieth in height)
-            let mut off = [f64::from(fan_rand() - 0.5) * 2.0, f64::from(fan_rand() - 0.5) * 2.0 * 0.05, f64::from(fan_rand() - 0.5) * 2.0];
-            let len = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt().max(1.0e-6);
+            let mut off = [
+                f64::from(fan_rand() - 0.5) * 2.0,
+                f64::from(fan_rand() - 0.5) * 2.0 * 0.05,
+                f64::from(fan_rand() - 0.5) * 2.0,
+            ];
+            let len = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2])
+                .sqrt()
+                .max(1.0e-6);
             for o in &mut off {
                 *o = *o / len * 0.15;
             }
             let spot = [at[0] + off[0], at[1] + off[1], at[2] + off[2]];
-            game.particles.add_with(&ParticleOptions::simple(ParticleType::SoulFireFlame), [spot[0], spot[1] + 0.45, spot[2]], [0.0, 0.0, 0.0], true, true);
+            game.particles.add_with(
+                &ParticleOptions::simple(ParticleType::SoulFireFlame),
+                [spot[0], spot[1] + 0.45, spot[2]],
+                [0.0, 0.0, 0.0],
+                true,
+                true,
+            );
             if fan_rand() < 0.5 {
-                game.particles.add_with(&ParticleOptions::simple(ParticleType::Smoke), [spot[0], spot[1] + 0.25, spot[2]], [0.0, 0.0, 0.0], true, true);
+                game.particles.add_with(
+                    &ParticleOptions::simple(ParticleType::Smoke),
+                    [spot[0], spot[1] + 0.25, spot[2]],
+                    [0.0, 0.0, 0.0],
+                    true,
+                    true,
+                );
             }
         }
         _ => {}
@@ -16120,7 +20780,8 @@ fn chute_info(game: &Game<'_>, p: [i32; 3]) -> Option<([i32; 3], bool)> {
     };
     // ChuteBlock.isOpen: a vertical chute (encased too), or one that is an intersection
     let shape = game.native_block_property(p, "shape");
-    let open = name == SMART_CHUTE || facing == [0, -1, 0] || shape.as_deref() == Some("intersection");
+    let open =
+        name == SMART_CHUTE || facing == [0, -1, 0] || shape.as_deref() == Some("intersection");
     Some((facing, open))
 }
 
@@ -16137,7 +20798,10 @@ fn chute_item(n: &Compound) -> Option<(String, u32)> {
 fn chute_set(n: &mut Compound, item: Option<(String, u32)>, timer: i32) {
     match item {
         Some((name, count)) => {
-            n.insert(JavaString::from("it"), Tag::String(JavaString::from(name.as_str())));
+            n.insert(
+                JavaString::from("it"),
+                Tag::String(JavaString::from(name.as_str())),
+            );
             put_int(n, "ic", count as i32);
             put_int(n, "tm", timer);
         }
@@ -16159,7 +20823,8 @@ fn chute_inventory(game: &mut Game<'_>, p: [i32; 3]) -> bool {
         return true;
     }
     let dim = game.dim.id().to_string();
-    game.native_container_slots(&dim, p, Direction::Up).is_some()
+    game.native_container_slots(&dim, p, Direction::Up)
+        .is_some()
 }
 
 // The chute an item leaves the one at `pos` into (getTargetChute): below, or below and ahead for a diagonal one.
@@ -16190,6 +20855,7 @@ fn chute_way_down(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3]) -> bool 
 
 // A millstone takes what it can mill, into its input (up to nine stacks).
 fn mill_give(game: &mut Game<'_>, p: [i32; 3], item: &str, count: u32) -> u32 {
+    let item = base_id(item);
     if recipe_for(game, "create:milling", item).is_none() {
         return 0;
     }
@@ -16219,7 +20885,12 @@ fn chute_give(game: &mut Game<'_>, pos: [i32; 3], item: &str, count: u32) -> u32
 // The same, the item starting `start` thousandths up the chute.
 fn chute_give_at(game: &mut Game<'_>, pos: [i32; 3], item: &str, count: u32, start: i32) -> u32 {
     let smart = game.native_block(pos) == SMART_CHUTE;
-    if smart && game.native_block_property(pos, "powered").map(|v| v == "true").unwrap_or(false) {
+    if smart
+        && game
+            .native_block_property(pos, "powered")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+    {
         return 0;
     }
     let item = item.to_string();
@@ -16249,7 +20920,13 @@ fn chute_give_at(game: &mut Game<'_>, pos: [i32; 3], item: &str, count: u32, sta
 
 // What the chute hands to the inventory below, else to the chute it leads into, else drops (handleDownwardOutput).
 // How many of the stack went.
-fn chute_output(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3], item: &str, count: u32) -> u32 {
+fn chute_output(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    facing: [i32; 3],
+    item: &str,
+    count: u32,
+) -> u32 {
     let below = [pos[0], pos[1] - 1, pos[2]];
     if chute_info(game, below).is_none() && chute_inventory(game, below) {
         let taken = if game.native_block(below) == "create:millstone" {
@@ -16268,7 +20945,11 @@ fn chute_output(game: &mut Game<'_>, pos: [i32; 3], facing: [i32; 3], item: &str
     if facing[1] == 0 || !chute_way_down(game, pos, facing) {
         return 0;
     }
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5 - 12.0 / 16.0, f64::from(pos[2]) + 0.5];
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5 - 12.0 / 16.0,
+        f64::from(pos[2]) + 0.5,
+    ];
     game.spawn_item(stack_of(item, count), at, [0.0, -0.25, 0.0], 10);
     count
 }
@@ -16298,7 +20979,9 @@ fn chute_inputs(game: &Game<'_>, pos: [i32; 3]) -> Vec<[i32; 3]> {
 
 // The speed of an encased fan at `p` that faces `facing`, else None.
 fn chute_fan_speed(game: &mut Game<'_>, p: [i32; 3], facing: &str) -> Option<f32> {
-    if game.native_block(p) != "create:encased_fan" || game.native_block_property(p, "facing").as_deref() != Some(facing) {
+    if game.native_block(p) != "create:encased_fan"
+        || game.native_block_property(p, "facing").as_deref() != Some(facing)
+    {
         return None;
     }
     game.native_with_mod_block_entity(p, |e| get_f32(&e.nbt, "speed"))
@@ -16328,8 +21011,12 @@ fn chute_push(game: &mut Game<'_>, pos: [i32; 3], depth: u32) -> f32 {
     if depth > 24 {
         return 0.0;
     }
-    let Some((facing, _)) = chute_info(game, pos) else { return 0.0 };
-    let Some(target) = chute_target(game, pos, facing) else { return 0.0 };
+    let Some((facing, _)) = chute_info(game, pos) else {
+        return 0.0;
+    };
+    let Some(target) = chute_target(game, pos, facing) else {
+        return 0.0;
+    };
     let branches = chute_inputs(game, target).len().max(1) as f32;
     chute_push(game, target, depth + 1) / branches
 }
@@ -16350,13 +21037,21 @@ fn chute_way_up(game: &mut Game<'_>, pos: [i32; 3], open: bool) -> bool {
     let inputs = chute_inputs(game, pos);
     for input in &inputs {
         let smart = game.native_block(*input) == SMART_CHUTE;
-        let powered = smart && game.native_block_property(*input, "powered").map(|v| v == "true").unwrap_or(false);
-        let empty = game.native_with_mod_block_entity(*input, |e| chute_item(&e.nbt).is_none()).unwrap_or(false);
+        let powered = smart
+            && game
+                .native_block_property(*input, "powered")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+        let empty = game
+            .native_with_mod_block_entity(*input, |e| chute_item(&e.nbt).is_none())
+            .unwrap_or(false);
         if empty && !powered {
             return true;
         }
     }
-    if game.native_block(above).ends_with("_funnel") && game.native_block_property(above, "facing").as_deref() == Some("up") {
+    if game.native_block(above).ends_with("_funnel")
+        && game.native_block_property(above, "facing").as_deref() == Some("up")
+    {
         return false;
     }
     let state = game.world.block(above[0], above[1], above[2]);
@@ -16368,7 +21063,14 @@ fn chute_way_up(game: &mut Game<'_>, pos: [i32; 3], open: bool) -> bool {
 
 // What the chute hands up at its top: the inventory above (when open), a chute leading in, else it throws the
 // item up. How many of the stack went.
-fn chute_up_output(game: &mut Game<'_>, pos: [i32; 3], open: bool, item: &str, count: u32, motion: f32) -> u32 {
+fn chute_up_output(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    open: bool,
+    item: &str,
+    count: u32,
+    motion: f32,
+) -> u32 {
     let above = [pos[0], pos[1] + 1, pos[2]];
     if open && chute_info(game, above).is_none() && chute_inventory(game, above) {
         let taken = if game.native_block(above) == "create:millstone" {
@@ -16384,8 +21086,17 @@ fn chute_up_output(game: &mut Game<'_>, pos: [i32; 3], open: bool, item: &str, c
             return taken;
         }
     }
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
-    game.spawn_item(stack_of(item, count), at, [0.0, f64::from(motion) * 2.0, 0.0], 10);
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 1.0,
+        f64::from(pos[2]) + 0.5,
+    ];
+    game.spawn_item(
+        stack_of(item, count),
+        at,
+        [0.0, f64::from(motion) * 2.0, 0.0],
+        10,
+    );
     count
 }
 
@@ -16396,7 +21107,9 @@ fn chute_shape(game: &mut Game<'_>, pos: [i32; 3]) {
     if game.native_block(pos) != CHUTE {
         return;
     }
-    let Some((facing, _)) = chute_info(game, pos) else { return };
+    let Some((facing, _)) = chute_info(game, pos) else {
+        return;
+    };
     let shape = game.native_block_property(pos, "shape").unwrap_or_default();
     let down = facing == [0, -1, 0];
     if !down {
@@ -16420,7 +21133,11 @@ fn chute_shape(game: &mut Game<'_>, pos: [i32; 3]) {
     let above = [pos[0], pos[1] + 1, pos[2]];
     let want = if down {
         if amount == 0 {
-            if shape == "intersection" { "normal" } else { shape.as_str() }
+            if shape == "intersection" {
+                "normal"
+            } else {
+                shape.as_str()
+            }
         } else {
             "intersection"
         }
@@ -16434,7 +21151,11 @@ fn chute_shape(game: &mut Game<'_>, pos: [i32; 3]) {
         let funnel_down = game.native_block(above).ends_with("_funnel")
             && game.native_block_property(above, "facing").as_deref() == Some("down");
         if amount == 1 && lead[index] && !above_down && !funnel_down {
-            if shape == "encased" { "encased" } else { "normal" }
+            if shape == "encased" {
+                "encased"
+            } else {
+                "normal"
+            }
         } else {
             "intersection"
         }
@@ -16449,7 +21170,9 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     if !server_side(game) {
         return false;
     }
-    let Some((facing, open)) = chute_info(game, pos) else { return false };
+    let Some((facing, open)) = chute_info(game, pos) else {
+        return false;
+    };
     let smart = game.native_block(pos) == SMART_CHUTE;
     let dim = game.dim.id().to_string();
     let now = game.ticks as i64;
@@ -16458,7 +21181,10 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     let mut paused = false;
     if smart {
         let on = game.native_neighbor_signal(&dim, pos) > 0;
-        let was = game.native_block_property(pos, "powered").map(|v| v == "true").unwrap_or(false);
+        let was = game
+            .native_block_property(pos, "powered")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         if on != was {
             game.native_set_block_property(pos, "powered", if on { "true" } else { "false" });
         }
@@ -16470,15 +21196,24 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     let above = [pos[0], pos[1] + 1, pos[2]];
     let above_chute = chute_info(game, above);
     let fed = above_chute.map_or(false, |(f, _)| f == [0, -1, 0]);
-    let filter = if smart { get_text(nbt, "flt") } else { String::new() };
+    let filter = if smart {
+        get_text(nbt, "flt")
+    } else {
+        String::new()
+    };
     let mut held = chute_item(nbt);
     let motion = chute_motion(game, pos);
     if held.is_none() && !paused && phase == 0 && motion > 0.0 {
         // air blowing up: it takes from the inventory below
         let below = [pos[0], pos[1] - 1, pos[2]];
         if chute_info(game, below).is_none() && funnel_storage(game, below) != 3 {
-            let amount = if smart { get_int(nbt, "cnt", CHUTE_EXTRACT as i32).clamp(1, 64) as u32 } else { CHUTE_EXTRACT };
-            if let Some((name, count)) = storage_take(game, below, amount, Direction::Up, &filter) {
+            let amount = if smart {
+                get_int(nbt, "cnt", CHUTE_EXTRACT as i32).clamp(1, 64) as u32
+            } else {
+                CHUTE_EXTRACT
+            };
+            if let Some(taken) = storage_take(game, below, amount, Direction::Up, &filter) {
+                let (name, count) = (cid(&taken), taken.count);
                 chute_set(nbt, Some((name.clone(), count)), 0);
                 put_int(nbt, "mv", 1);
                 return true;
@@ -16489,13 +21224,17 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         // the items lying on its top fall in (a whole stack), when it is open and no chute leads into it
         if open && !fed {
             let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
-            let found = game.native_item_entities(&dim, [x + 0.1, y + 1.0, z + 0.1], [x + 0.9, y + 1.6, z + 0.9]);
+            let found = game.native_item_entities(
+                &dim,
+                [x + 0.1, y + 1.0, z + 0.1],
+                [x + 0.9, y + 1.6, z + 0.9],
+            );
             for e in found {
                 if e.stack.count == 0 {
                     continue;
                 }
-                let name = e.stack.item.to_string();
-                if !filter.is_empty() && name != filter {
+                let name = cid(&e.stack);
+                if !filter_ok_stack(&filter, &e.stack) {
                     continue;
                 }
                 let mut gone = e.stack.clone();
@@ -16511,8 +21250,13 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         }
         // else the inventory above, unless it is a chute
         if held.is_none() && above_chute.is_none() && funnel_storage(game, above) != 3 {
-            let amount = if smart { get_int(nbt, "cnt", CHUTE_EXTRACT as i32).clamp(1, 64) as u32 } else { CHUTE_EXTRACT };
-            if let Some((name, count)) = storage_take(game, above, amount, Direction::Down, &filter) {
+            let amount = if smart {
+                get_int(nbt, "cnt", CHUTE_EXTRACT as i32).clamp(1, 64) as u32
+            } else {
+                CHUTE_EXTRACT
+            };
+            if let Some(taken) = storage_take(game, above, amount, Direction::Down, &filter) {
+                let (name, count) = (cid(&taken), taken.count);
                 chute_set(nbt, Some((name.clone(), count)), CHUTE_TOP);
                 put_int(nbt, "mv", 1);
                 held = Some((name, count));
@@ -16523,7 +21267,9 @@ fn chute_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             return true;
         }
     }
-    let Some((name, count)) = held else { return changed };
+    let Some((name, count)) = held else {
+        return changed;
+    };
     let tm = get_int(nbt, "tm", CHUTE_TOP);
     let step = (motion * 1000.0).round() as i32;
     let mut next = tm + step;
@@ -16581,11 +21327,22 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
                 game.native_set_block_property(pos, "shape", "normal");
                 sfx(game, "minecraft:block.metal.break", pos, 1.0, 0.8);
             } else if down {
-                game.native_set_block_property(pos, "shape", if shape == "normal" { "window" } else { "normal" });
+                game.native_set_block_property(
+                    pos,
+                    "shape",
+                    if shape == "normal" {
+                        "window"
+                    } else {
+                        "normal"
+                    },
+                );
             }
             return true;
         }
-        if held == Some("create:industrial_iron_block") && shape != "encased" && shape != "intersection" {
+        if held == Some("create:industrial_iron_block")
+            && shape != "encased"
+            && shape != "intersection"
+        {
             game.native_set_block_property(pos, "shape", "encased");
             sfx(game, "minecraft:block.netherite_block.hit", pos, 0.5, 1.05);
             return true;
@@ -16594,9 +21351,12 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
     }
     match held {
         Some(item) => {
-            let item = item.to_string();
+            let item = held_filter(game, item);
             let _ = game.native_with_mod_block_entity(pos, move |e| {
-                e.nbt.insert(JavaString::from("flt"), Tag::String(JavaString::from(item.as_str())));
+                e.nbt.insert(
+                    JavaString::from("flt"),
+                    Tag::String(JavaString::from(item.as_str())),
+                );
             });
             sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
             // the box sits on the side that was clicked
@@ -16604,14 +21364,19 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
                 if face[1] == 0 {
                     let name = dir_name(face).to_string();
                     let _ = game.native_with_mod_block_entity(pos, move |e| {
-                        e.nbt.insert(JavaString::from("fs"), Tag::String(JavaString::from(name.as_str())));
+                        e.nbt.insert(
+                            JavaString::from("fs"),
+                            Tag::String(JavaString::from(name.as_str())),
+                        );
                     });
                 }
             }
             say(game, "Smart chute: filter set");
         }
         None => {
-            let now = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16)).unwrap_or(16);
+            let now = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16))
+                .unwrap_or(16);
             let next = match now {
                 1 => 2,
                 2 => 4,
@@ -16621,8 +21386,12 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
                 32 => 64,
                 _ => 1,
             };
-            let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "cnt", next));
-            say(game, &("Smart chute: ".to_string() + &next.to_string() + " items at a time"));
+            let _ =
+                game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "cnt", next));
+            say(
+                game,
+                &("Smart chute: ".to_string() + &next.to_string() + " items at a time"),
+            );
         }
     }
     game.native_block_entity_sync(pos);
@@ -16630,13 +21399,23 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
 }
 
 // The item in the chute, drawn at its height (and ahead of the block, for a diagonal chute).
-fn chute_submit(game: &Game<'_>, state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn chute_submit(
+    game: &Game<'_>,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     if game.res.facts().get(state).name.to_string() == SMART_CHUTE {
-        let side = parse_dir(&get_text(&entity.nbt, "fs")).filter(|d| d[1] == 0).unwrap_or([0, 0, 1]);
+        let side = parse_dir(&get_text(&entity.nbt, "fs"))
+            .filter(|d| d[1] == 0)
+            .unwrap_or([0, 0, 1]);
         // Create puts the smart chute's filter slot 11/16 up the side
         filter_box_submit_at(game, side, false, Some(11.0 / 16.0), entity, draw);
     }
-    let Some((name, count)) = chute_item(&entity.nbt) else { return };
+    let Some((name, count)) = chute_item(&entity.nbt) else {
+        return;
+    };
+    let name = base_id(&name).to_string();
     let facing = game
         .native_block_state_property(state, "facing")
         .and_then(|v| parse_dir(&v.to_string()))
@@ -16647,41 +21426,88 @@ fn chute_submit(game: &Game<'_>, state: BlockStateId, entity: &ModBlockEntity, d
     }
     let height = height.clamp(0.0, 1.0);
     let ahead = if facing[1] == 0 { 1.0 - height } else { 0.0 };
-    let stack = ItemStack { item: Arc::from(name.as_str()), count, damage: 0, extra: None };
+    let stack = ItemStack {
+        item: Arc::from(name.as_str()),
+        count,
+        damage: 0,
+        extra: None,
+    };
     draw.push();
-    draw.translate([0.5 - facing[0] as f32 * ahead, height, 0.5 - facing[2] as f32 * ahead]);
+    draw.translate([
+        0.5 - facing[0] as f32 * ahead,
+        height,
+        0.5 - facing[2] as f32 * ahead,
+    ]);
     draw.scale([0.5, 0.5, 0.5]);
     game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos_seed(&name));
     draw.pop();
 }
 
 // The filter of a brass funnel or smart chute, shown as the item on the side of its box.
-fn filter_box_submit(game: &Game<'_>, face: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn filter_box_submit(
+    game: &Game<'_>,
+    face: [i32; 3],
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     filter_box_submit_at(game, face, false, None, entity, draw);
 }
 
 // `level`: the height of the slot on a side face, in blocks (Create's filter slots: smart chute 11/16, brass tunnel 13/16).
-fn filter_box_submit_at(game: &Game<'_>, face: [i32; 3], funnel_top_frame: bool, level: Option<f32>, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn filter_box_submit_at(
+    game: &Game<'_>,
+    face: [i32; 3],
+    funnel_top_frame: bool,
+    level: Option<f32>,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
     let flt = get_text(&entity.nbt, "flt");
     filter_item_draw_at(game, draw, &flt, face, funnel_top_frame, level, None);
 }
 
-fn filter_item_draw(game: &Game<'_>, draw: &mut BlockEntityDraw, flt: &str, face: [i32; 3], funnel_top_frame: bool, level: Option<f32>) {
+fn filter_item_draw(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    flt: &str,
+    face: [i32; 3],
+    funnel_top_frame: bool,
+    level: Option<f32>,
+) {
     filter_item_draw_at(game, draw, flt, face, funnel_top_frame, level, None);
 }
 
 // `depth`: how far from the middle of the block, along the face, the item stands (negative is inside the block).
-fn filter_item_draw_at(game: &Game<'_>, draw: &mut BlockEntityDraw, flt: &str, face: [i32; 3], funnel_top_frame: bool, level: Option<f32>, depth: Option<f32>) {
+fn filter_item_draw_at(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    flt: &str,
+    face: [i32; 3],
+    funnel_top_frame: bool,
+    level: Option<f32>,
+    depth: Option<f32>,
+) {
     filter_item_draw_tilt(game, draw, flt, face, funnel_top_frame, level, depth, false);
 }
 
 // Where Create puts the filter box of a brass funnel (FunnelFilterSlotPositioning), as (face, offset from the middle
 // along that face, height, tilted): a horizontal funnel one box tilted back 22.5 degrees, a funnel in line with the
 // belt (retracted) one upright, an upright funnel one on each of its four sides near its frame.
-fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32; 3], f32, f32, bool)> {
+fn funnel_slot_spec(
+    facing: [i32; 3],
+    on_belt: bool,
+    inline: bool,
+) -> Vec<([i32; 3], f32, f32, bool)> {
     if facing[1] != 0 {
-        let y = if facing[1] > 0 { 2.0 / 16.0 } else { 14.0 / 16.0 };
-        return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].into_iter().map(|n| (n, 0.469, y, false)).collect();
+        let y = if facing[1] > 0 {
+            2.0 / 16.0
+        } else {
+            14.0 / 16.0
+        };
+        return [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
+            .into_iter()
+            .map(|n| (n, 0.469, y, false))
+            .collect();
     }
     if on_belt && inline {
         vec![(facing, 0.05, 13.0 / 16.0, false)]
@@ -16692,17 +21518,39 @@ fn funnel_slot_spec(facing: [i32; 3], on_belt: bool, inline: bool) -> Vec<([i32;
     }
 }
 
-fn filter_item_draw_tilt(game: &Game<'_>, draw: &mut BlockEntityDraw, flt: &str, face: [i32; 3], funnel_top_frame: bool, level: Option<f32>, depth: Option<f32>, tilt: bool) {
+fn filter_item_draw_tilt(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    flt: &str,
+    face: [i32; 3],
+    funnel_top_frame: bool,
+    level: Option<f32>,
+    depth: Option<f32>,
+    tilt: bool,
+) {
     if flt.is_empty() {
         return;
     }
-    let stack = ItemStack { item: Arc::from(flt), count: 1, damage: 0, extra: None };
+    let stack = ItemStack {
+        item: Arc::from(filter_icon(flt)),
+        count: 1,
+        damage: 0,
+        extra: None,
+    };
     draw.push();
     // a vertical funnel is only 10/16 tall: its frame square is at that height, not on the block face
     // (a funnel that points down hangs from the ceiling, so its frame is 0.135 under the middle, not at the floor)
-    let reach = if face[1] != 0 && funnel_top_frame { 0.14 } else { 0.505 };
+    let reach = if face[1] != 0 && funnel_top_frame {
+        0.14
+    } else {
+        0.505
+    };
     let side = depth.unwrap_or(0.505);
-    let mut at = [0.5 + face[0] as f32 * side, 0.5 + face[1] as f32 * reach, 0.5 + face[2] as f32 * side];
+    let mut at = [
+        0.5 + face[0] as f32 * side,
+        0.5 + face[1] as f32 * reach,
+        0.5 + face[2] as f32 * side,
+    ];
     if face[1] == 0 {
         if let Some(y) = level {
             at[1] = y;
@@ -16751,31 +21599,84 @@ const SLOT_HALF: f64 = 0.25;
 // stands upright), a smart chute one on each of its four sides, 11/16 up; a brass tunnel one on each face along its
 // axis, 13/16 up, and the mode box on top.
 fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
-    let at = |x: f64, y: f64, z: f64| [f64::from(pos[0]) + x, f64::from(pos[1]) + y, f64::from(pos[2]) + z];
+    let at = |x: f64, y: f64, z: f64| {
+        [
+            f64::from(pos[0]) + x,
+            f64::from(pos[1]) + y,
+            f64::from(pos[2]) + z,
+        ]
+    };
     let mut out = Vec::new();
     if name == SMART_CHUTE {
         for n in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
-            out.push(FilterSlot { center: at(0.5 + f64::from(n[0]) * 0.5, 11.0 / 16.0, 0.5 + f64::from(n[2]) * 0.5), normal: n, top: false, key: 0 });
+            out.push(FilterSlot {
+                center: at(
+                    0.5 + f64::from(n[0]) * 0.5,
+                    11.0 / 16.0,
+                    0.5 + f64::from(n[2]) * 0.5,
+                ),
+                normal: n,
+                top: false,
+                key: 0,
+            });
         }
     } else if name == "create:brass_funnel" {
-        let f = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)).unwrap_or([0, 1, 0]);
-        let on_belt = game.native_block_property(pos, "on_belt").map(|v| v.to_string() == "true").unwrap_or(false);
-        let inline = game.native_block_property(pos, "inline").map(|v| v.to_string() == "true").unwrap_or(false);
+        let f = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v))
+            .unwrap_or([0, 1, 0]);
+        let on_belt = game
+            .native_block_property(pos, "on_belt")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
+        let inline = game
+            .native_block_property(pos, "inline")
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
         for (n, o, y, _) in funnel_slot_spec(f, on_belt, inline) {
-            out.push(FilterSlot { center: at(0.5 + f64::from(n[0]) * f64::from(o), f64::from(y), 0.5 + f64::from(n[2]) * f64::from(o)), normal: n, top: false, key: 0 });
+            out.push(FilterSlot {
+                center: at(
+                    0.5 + f64::from(n[0]) * f64::from(o),
+                    f64::from(y),
+                    0.5 + f64::from(n[2]) * f64::from(o),
+                ),
+                normal: n,
+                top: false,
+                key: 0,
+            });
         }
     } else if name == "create:brass_tunnel" {
         // with no belt under it a tunnel is only its plate: no filters and no mode box
-        let closed = game.native_block_property(pos, "shape").map(|v| v.to_string() == "closed").unwrap_or(false);
+        let closed = game
+            .native_block_property(pos, "shape")
+            .map(|v| v.to_string() == "closed")
+            .unwrap_or(false);
         if closed {
             return out;
         }
-        if let Some(axis) = game.native_block_property(pos, "axis").and_then(|v| tunnel_side_axis(&v.to_string())) {
+        if let Some(axis) = game
+            .native_block_property(pos, "axis")
+            .and_then(|v| tunnel_side_axis(&v.to_string()))
+        {
             for (key, n) in tunnel_filter_faces(game, pos, axis) {
-                out.push(FilterSlot { center: at(0.5 + f64::from(n[0]) * 0.5, 13.0 / 16.0, 0.5 + f64::from(n[2]) * 0.5), normal: n, top: false, key: key as u8 });
+                out.push(FilterSlot {
+                    center: at(
+                        0.5 + f64::from(n[0]) * 0.5,
+                        13.0 / 16.0,
+                        0.5 + f64::from(n[2]) * 0.5,
+                    ),
+                    normal: n,
+                    top: false,
+                    key: key as u8,
+                });
             }
         }
-        out.push(FilterSlot { center: at(0.5, 1.094, 0.5), normal: [0, 1, 0], top: true, key: 0 });
+        out.push(FilterSlot {
+            center: at(0.5, 1.094, 0.5),
+            normal: [0, 1, 0],
+            top: true,
+            key: 0,
+        });
     }
     out
 }
@@ -16794,7 +21695,9 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
             continue;
         }
         let hit = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-        let inside = (0..3).filter(|k| *k != a).all(|k| (hit[k] - slot.center[k]).abs() <= SLOT_HALF);
+        let inside = (0..3)
+            .filter(|k| *k != a)
+            .all(|k| (hit[k] - slot.center[k]).abs() <= SLOT_HALF);
         if inside && best.map_or(true, |b| t < b.0) {
             best = Some((t, slot));
         }
@@ -16809,7 +21712,9 @@ fn filter_box_hit(game: &Game<'_>, pos: [i32; 3], name: &str) -> bool {
 // Create outlines a filter or settings box only while the crosshair is on that very box. This draws the same
 // thin frame, as a model, around the slot being aimed at; nothing shows for the other slots of the block.
 fn slot_frame_submit(game: &Game<'_>, pos: [i32; 3], name: &str, draw: &mut BlockEntityDraw) {
-    let Some(slot) = filter_slot_aimed(game, pos, name) else { return };
+    let Some(slot) = filter_slot_aimed(game, pos, name) else {
+        return;
+    };
     let a = axis_of(slot.normal);
     let mut off = [0.0f32; 3];
     for k in 0..3 {
@@ -16838,7 +21743,11 @@ fn slot_highlight_fx(game: &mut Game<'_>) {
     let mut hit: Option<[i32; 3]> = None;
     let mut t = 0.0f64;
     while t < 5.0 {
-        let q = [(o[0] + d[0] * t).floor() as i32, (o[1] + d[1] * t).floor() as i32, (o[2] + d[2] * t).floor() as i32];
+        let q = [
+            (o[0] + d[0] * t).floor() as i32,
+            (o[1] + d[1] * t).floor() as i32,
+            (o[2] + d[2] * t).floor() as i32,
+        ];
         if !is_air(&game.native_block(q)) {
             hit = Some(q);
             break;
@@ -16858,7 +21767,11 @@ fn slot_highlight_fx(game: &mut Game<'_>) {
         let (u, v) = ((a + 1) % 3, (a + 2) % 3);
         let mut c = slot.center;
         c[a] += f64::from(slot.normal[a]) * 0.015;
-        let rgb = if on { [1.0, 1.0, 0.75] } else { [0.62, 0.62, 0.55] };
+        let rgb = if on {
+            [1.0, 1.0, 0.75]
+        } else {
+            [0.62, 0.62, 0.55]
+        };
         let mut budget = 60;
         let corner = |su: f64, sv: f64| {
             let mut p = c;
@@ -16872,7 +21785,15 @@ fn slot_highlight_fx(game: &mut Game<'_>) {
             (corner(1.0, 1.0), corner(-1.0, 1.0)),
             (corner(-1.0, 1.0), corner(-1.0, -1.0)),
         ] {
-            glue_line(game, p0, p1, rgb, if on { 0.55 } else { 0.4 }, tick, &mut budget);
+            glue_line(
+                game,
+                p0,
+                p1,
+                rgb,
+                if on { 0.55 } else { 0.4 },
+                tick,
+                &mut budget,
+            );
         }
     }
 }
@@ -16882,13 +21803,22 @@ fn filter_clear(game: &mut Game<'_>, pos: [i32; 3], what: &str) {
     let had = game
         .native_with_mod_block_entity(pos, |e| {
             let had = !get_text(&e.nbt, "flt").is_empty();
-            e.nbt.insert(JavaString::from("flt"), Tag::String(JavaString::from("")));
+            e.nbt
+                .insert(JavaString::from("flt"), Tag::String(JavaString::from("")));
             had
         })
         .unwrap_or(false);
     sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.6);
     game.native_block_entity_sync(pos);
-    say(game, &(what.to_string() + if had { ": filter removed" } else { ": no filter set" }));
+    say(
+        game,
+        &(what.to_string()
+            + if had {
+                ": filter removed"
+            } else {
+                ": no filter set"
+            }),
+    );
 }
 
 // The tooltip over the crosshair while the player looks at a filter box. Create shows the same lines.
@@ -16900,7 +21830,11 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     let mut hit: Option<[i32; 3]> = None;
     let mut t = 0.0f64;
     while t < 5.0 {
-        let p = [(o[0] + d[0] * t).floor() as i32, (o[1] + d[1] * t).floor() as i32, (o[2] + d[2] * t).floor() as i32];
+        let p = [
+            (o[0] + d[0] * t).floor() as i32,
+            (o[1] + d[1] * t).floor() as i32,
+            (o[2] + d[2] * t).floor() as i32,
+        ];
         if !is_air(&game.native_block(p)) {
             hit = Some(p);
             break;
@@ -16912,15 +21846,36 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     if name == "create:brass_tunnel" {
         if let Some(slot) = filter_slot_aimed(game, pos, &name) {
             let (title, body, hint) = if slot.top {
-                let mode = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0)).unwrap_or(0).clamp(0, 6);
-                ("Distribution mode".to_string(), TUNNEL_MODES[mode as usize].to_string(), "Click with empty hand to change")
+                let mode = game
+                    .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mode", 0))
+                    .unwrap_or(0)
+                    .clamp(0, 6);
+                (
+                    "Distribution mode".to_string(),
+                    TUNNEL_MODES[mode as usize].to_string(),
+                    "Click with empty hand to change",
+                )
             } else {
                 let key = ["fl0", "fl1", "fl2", "fl3"][(slot.key as usize).min(3)];
-                let flt = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, key)).unwrap_or_default();
-                let body = if flt.is_empty() { "Nothing set: any item passes".to_string() } else { flt.replace("minecraft:", "").replace("create:", "") };
-                ("Filter".to_string(), body, "Click with item to set, crouch and click to remove")
+                let flt = game
+                    .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, key))
+                    .unwrap_or_default();
+                let body = if flt.is_empty() {
+                    "Nothing set: any item passes".to_string()
+                } else {
+                    flt.replace("minecraft:", "").replace("create:", "")
+                };
+                (
+                    "Filter".to_string(),
+                    body,
+                    "Click with item to set, crouch and click to remove",
+                )
             };
-            let lines: Vec<(String, u32)> = vec![(title, 0xFFFFFFFF), (body, 0xFFFFFF55), (hint.to_string(), 0xFF55AAFF)];
+            let lines: Vec<(String, u32)> = vec![
+                (title, 0xFFFFFFFF),
+                (body, 0xFFFFFF55),
+                (hint.to_string(), 0xFF55AAFF),
+            ];
             let mut width = 0.0f32;
             for (text, _) in &lines {
                 width = width.max(game.native_text_width(text));
@@ -16932,7 +21887,13 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
             game.native_fill(batch, [x, y, width + 8.0, h], 0xF0230A3C);
             game.native_fill(batch, [x + 1.0, y + 1.0, width + 6.0, h - 2.0], 0xF0100010);
             for (i, (text, color)) in lines.iter().enumerate() {
-                game.native_text(batch, text, [x + 4.0, y + 4.0 + i as f32 * 10.0], *color, false);
+                game.native_text(
+                    batch,
+                    text,
+                    [x + 4.0, y + 4.0 + i as f32 * 10.0],
+                    *color,
+                    false,
+                );
             }
         }
         return;
@@ -16943,13 +21904,20 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     if !filter_box_hit(game, pos, &name) {
         return;
     }
-    let flt = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "flt")).unwrap_or_default();
-    let amount = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16)).unwrap_or(16);
+    let flt = game
+        .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "flt"))
+        .unwrap_or_default();
+    let amount = game
+        .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "cnt", 16))
+        .unwrap_or(16);
     let mut lines: Vec<(String, u32)> = vec![("Filter".to_string(), 0xFFFFFFFF)];
     if flt.is_empty() {
         lines.push(("Nothing set: any item passes".to_string(), 0xFFAAAAAA));
     } else {
-        lines.push((flt.replace("minecraft:", "").replace("create:", ""), 0xFFFFFF55));
+        lines.push((
+            flt.replace("minecraft:", "").replace("create:", ""),
+            0xFFFFFF55,
+        ));
     }
     lines.push((amount.to_string() + " items at a time", 0xFFAAAAAA));
     lines.push(("Click with item to set".to_string(), 0xFF55AAFF));
@@ -16966,7 +21934,13 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     game.native_fill(batch, [x, y, width + 8.0, h], 0xF0230A3C);
     game.native_fill(batch, [x + 1.0, y + 1.0, width + 6.0, h - 2.0], 0xF0100010);
     for (i, (text, color)) in lines.iter().enumerate() {
-        game.native_text(batch, text, [x + 4.0, y + 4.0 + i as f32 * 10.0], *color, false);
+        game.native_text(
+            batch,
+            text,
+            [x + 4.0, y + 4.0 + i as f32 * 10.0],
+            *color,
+            false,
+        );
     }
 }
 
@@ -16996,7 +21970,8 @@ fn click_face(game: &Game<'_>, pos: [i32; 3]) -> Option<[i32; 3]> {
 }
 
 fn pos_seed(name: &str) -> i32 {
-    name.bytes().fold(7i32, |h, b| h.wrapping_mul(31).wrapping_add(i32::from(b)))
+    name.bytes()
+        .fold(7i32, |h, b| h.wrapping_mul(31).wrapping_add(i32::from(b)))
 }
 
 // ChuteBlock.getStateForPlacement: put against a side of a block with a chute below it (and not sneaking) the
@@ -17070,7 +22045,11 @@ fn fluid_ninths(game: &Game<'_>, p: [i32; 3], fluid: &str) -> Option<i32> {
             .map(|v| v.to_string())
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        return Some(if level == 0 || level >= 8 { 8 } else { 8 - level });
+        return Some(if level == 0 || level >= 8 {
+            8
+        } else {
+            8 - level
+        });
     }
     if name == "minecraft:water" || name == "minecraft:lava" {
         return None;
@@ -17097,7 +22076,9 @@ fn fluid_flow(game: &Game<'_>, p: [i32; 3], fluid: &str) -> [f64; 3] {
     let mut v = [0.0f64; 3];
     for d in sides {
         let q = add3(p, d);
-        let Some(a) = fluid_ninths(game, q, fluid) else { continue };
+        let Some(a) = fluid_ninths(game, q, fluid) else {
+            continue;
+        };
         let mut f1 = 0.0;
         if a == 0 {
             if passes_fluid(game, q) {
@@ -17223,7 +22204,9 @@ fn large_ring(pos: [i32; 3], axis: usize) -> Vec<[i32; 3]> {
 }
 
 fn large_axis(game: &Game<'_>, pos: [i32; 3]) -> Option<usize> {
-    game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v.to_string())).map(axis_of)
+    game.native_block_property(pos, "facing")
+        .and_then(|v| parse_dir(&v.to_string()))
+        .map(axis_of)
 }
 
 fn large_clear(game: &mut Game<'_>, pos: [i32; 3], axis: usize) {
@@ -17236,7 +22219,11 @@ fn large_clear(game: &mut Game<'_>, pos: [i32; 3], axis: usize) {
 }
 
 fn drop_large(game: &mut Game<'_>, pos: [i32; 3]) {
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
     game.spawn_item(stack_of(LARGE_WHEEL, 1), at, [0.0, 0.1, 0.0], 10);
 }
 
@@ -17253,7 +22240,11 @@ fn large_tick(game: &mut Game<'_>, pos: [i32; 3], axis: usize) {
     let mut blocked = false;
     for c in ring.iter() {
         let name = game.native_block(*c).to_string();
-        if name == WHEEL_STRUCT || is_air(&name) || name == "minecraft:water" || name == "minecraft:lava" {
+        if name == WHEEL_STRUCT
+            || is_air(&name)
+            || name == "minecraft:water"
+            || name == "minecraft:lava"
+        {
             continue;
         }
         blocked = true;
@@ -17262,10 +22253,15 @@ fn large_tick(game: &mut Game<'_>, pos: [i32; 3], axis: usize) {
         large_clear(game, pos, axis);
         game.native_set_block(&dim, pos, BlockStateId(0), 3);
         drop_large(game, pos);
-        say(game, "Create: clear the blocks round the large water wheel to place it");
+        say(
+            game,
+            "Create: clear the blocks round the large water wheel to place it",
+        );
         return;
     }
-    let Some(state) = game.pack.assets.registry.default_state(WHEEL_STRUCT) else { return };
+    let Some(state) = game.pack.assets.registry.default_state(WHEEL_STRUCT) else {
+        return;
+    };
     for c in ring {
         if game.native_block(c) != WHEEL_STRUCT {
             game.native_set_block(&dim, c, state, 3);
@@ -17286,7 +22282,8 @@ fn large_struct_broken(game: &mut Game<'_>, pos: [i32; 3]) {
                 let mut q = pos;
                 q[a] += i;
                 q[b] += j;
-                let found = game.native_block(q) == LARGE_WHEEL && large_axis(game, q) == Some(axis);
+                let found =
+                    game.native_block(q) == LARGE_WHEEL && large_axis(game, q) == Some(axis);
                 if found {
                     large_clear(game, q, axis);
                     game.native_set_block(&dim, q, BlockStateId(0), 3);
@@ -17300,9 +22297,19 @@ fn large_struct_broken(game: &mut Game<'_>, pos: [i32; 3]) {
 
 // The wheel is drawn in four pieces (a model cannot reach past 16 pixels outside its block), each moved back
 // into place here, and turned about its axis; its shafts turn with it.
-fn large_wheel_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let Some(value) = game.native_block_state_property(state, "facing") else { return };
-    let Some(axis) = parse_dir(&value.to_string()).map(axis_of) else { return };
+fn large_wheel_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
+    let Some(axis) = parse_dir(&value.to_string()).map(axis_of) else {
+        return;
+    };
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let degrees = spin_degrees(pos, axis, speed, draw);
     let centre = [0.5f32, 0.5, 0.5];
@@ -17368,14 +22375,21 @@ fn powered_target(game: &Game<'_>, pos: [i32; 3], nbt: &Compound) -> f32 {
         return 0.0;
     }
     let dir = if get_int(nbt, "pdir", 1) >= 0 { 1 } else { -1 };
-    let modifier = 1 + if eff >= 1.0 { 3 } else { ((eff * 4.0).floor() as i32).min(2) };
+    let modifier = 1 + if eff >= 1.0 {
+        3
+    } else {
+        ((eff * 4.0).floor() as i32).min(2)
+    };
     powered_cap_set(pos, (eff * 16384.0) as i32);
     (dir * 16 * modifier) as f32
 }
 
 // A powered shaft with no engine behind it turns back into a plain shaft.
 fn unpower(game: &mut Game<'_>, pos: [i32; 3]) {
-    let axis = game.native_block_property(pos, "axis").map(|v| v.to_string()).unwrap_or_else(|| "x".to_string());
+    let axis = game
+        .native_block_property(pos, "axis")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "x".to_string());
     let dim = game.dim.id().to_string();
     if let Some(st) = game.pack.assets.registry.default_state("create:shaft") {
         game.native_set_block(&dim, pos, st, 3);
@@ -17399,9 +22413,13 @@ static BOILERS: Mutex<Option<HashMap<[i32; 3], Boiler>>> = Mutex::new(None);
 
 // Water pumped into a boiler with engines on it is used up as steam: it counts towards the supply and is gone.
 fn boiler_water(now: i64, key: [i32; 3], amount: i32) -> bool {
-    let Ok(mut g) = BOILERS.lock() else { return false };
+    let Ok(mut g) = BOILERS.lock() else {
+        return false;
+    };
     let Some(map) = g.as_mut() else { return false };
-    let Some(b) = map.get_mut(&key) else { return false };
+    let Some(b) = map.get_mut(&key) else {
+        return false;
+    };
     if !b.engines.iter().any(|e| now - e.1 < 30) {
         return false;
     }
@@ -17411,7 +22429,9 @@ fn boiler_water(now: i64, key: [i32; 3], amount: i32) -> bool {
 
 // An engine reports in every tick; the supply is sampled over five ticks, ten samples, and the best counts.
 fn boiler_beat(now: i64, key: [i32; 3], engine: [i32; 3], report: bool) -> (f32, i32) {
-    let Ok(mut g) = BOILERS.lock() else { return (0.0, 1) };
+    let Ok(mut g) = BOILERS.lock() else {
+        return (0.0, 1);
+    };
     let map = g.get_or_insert_with(HashMap::new);
     let b = map.entry(key).or_insert_with(|| Boiler {
         gathered: 0,
@@ -17461,7 +22481,9 @@ fn boiler_heat(game: &mut Game<'_>, pool: &Pool) -> (i32, bool) {
         let heat = match name.as_str() {
             BURNER_BLOCK => {
                 let (fuel, sup) = game
-                    .native_with_mod_block_entity(below, |e| (get_int(&e.nbt, "fuel", 0), get_int(&e.nbt, "sup", 0)))
+                    .native_with_mod_block_entity(below, |e| {
+                        (get_int(&e.nbt, "fuel", 0), get_int(&e.nbt, "sup", 0))
+                    })
                     .unwrap_or((0, 0));
                 if fuel > 0 {
                     if sup == 1 {
@@ -17473,7 +22495,12 @@ fn boiler_heat(game: &mut Game<'_>, pool: &Pool) -> (i32, bool) {
                     0
                 }
             }
-            "minecraft:magma_block" | "minecraft:lava" | "minecraft:campfire" | "minecraft:soul_campfire" | "minecraft:fire" | "minecraft:soul_fire" => 0,
+            "minecraft:magma_block"
+            | "minecraft:lava"
+            | "minecraft:campfire"
+            | "minecraft:soul_campfire"
+            | "minecraft:fire"
+            | "minecraft:soul_fire" => 0,
             _ => -1,
         };
         if heat == 0 {
@@ -17521,7 +22548,11 @@ fn engine_dirs(game: &Game<'_>, pos: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
 
 fn engine_dirs_of(game: &Game<'_>, state: BlockStateId) -> Option<([i32; 3], [i32; 3])> {
     let face = game.native_block_state_property(state, "face")?.to_string();
-    let facing = parse_dir(&game.native_block_state_property(state, "facing")?.to_string())?;
+    let facing = parse_dir(
+        &game
+            .native_block_state_property(state, "facing")?
+            .to_string(),
+    )?;
     let fd = match face.as_str() {
         "floor" => [0, 1, 0],
         "ceiling" => [0, -1, 0],
@@ -17536,15 +22567,20 @@ fn engine_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
     }
-    let Some((fd, facing)) = engine_dirs(game, pos) else { return false };
+    let Some((fd, facing)) = engine_dirs(game, pos) else {
+        return false;
+    };
     let tank = [pos[0] - fd[0], pos[1] - fd[1], pos[2] - fd[2]];
     let shaft = [pos[0] + 2 * fd[0], pos[1] + 2 * fd[1], pos[2] + 2 * fd[2]];
     let now = game.ticks as i64;
     let old_sp = get_f32(nbt, "sp");
     let old_eff = get_f32(nbt, "eff");
     let sname = game.native_block(shaft).to_string();
-    let shaft_axis = game.native_block_property(shaft, "axis").and_then(|v| parse_axis(&v.to_string()));
-    let shaft_ok = (sname == "create:shaft" || sname == POWERED_SHAFT) && shaft_axis.map_or(false, |a| a != axis_of(fd));
+    let shaft_axis = game
+        .native_block_property(shaft, "axis")
+        .and_then(|v| parse_axis(&v.to_string()));
+    let shaft_ok = (sname == "create:shaft" || sname == POWERED_SHAFT)
+        && shaft_axis.map_or(false, |a| a != axis_of(fd));
     if game.native_block(tank) != TANK {
         // nothing to stand on: like Create it does not survive, and drops as an item
         let gone = get_int(nbt, "orph", 0) + 1;
@@ -17552,7 +22588,11 @@ fn engine_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         if gone > 20 {
             let dim = game.dim.id().to_string();
             game.native_set_block(&dim, pos, BlockStateId(0), 3);
-            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
+            let at = [
+                f64::from(pos[0]) + 0.5,
+                f64::from(pos[1]) + 0.5,
+                f64::from(pos[2]) + 0.5,
+            ];
             game.spawn_item(stack_of(ENGINE_BLOCK, 1), at, [0.0, 0.1, 0.0], 10);
             return false;
         }
@@ -17573,8 +22613,13 @@ fn engine_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             }
         }
     }
-    let due = (now + i64::from(pos[0]) * 3 + i64::from(pos[2])).rem_euclid(10) == 0 || get_int(nbt, "bk", 0) == 0;
-    let mut key = [get_int(nbt, "bx", 0), get_int(nbt, "by", 0), get_int(nbt, "bz", 0)];
+    let due = (now + i64::from(pos[0]) * 3 + i64::from(pos[2])).rem_euclid(10) == 0
+        || get_int(nbt, "bk", 0) == 0;
+    let mut key = [
+        get_int(nbt, "bx", 0),
+        get_int(nbt, "by", 0),
+        get_int(nbt, "bz", 0),
+    ];
     if due {
         let pool = pool_of(game, tank);
         key = pool.cells[0];
@@ -17623,7 +22668,9 @@ fn engine_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
 
 // The engine is gone: its shaft stops being powered.
 fn engine_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
-    let Some((fd, _)) = engine_dirs_of(game, state) else { return };
+    let Some((fd, _)) = engine_dirs_of(game, state) else {
+        return;
+    };
     let shaft = [pos[0] + 2 * fd[0], pos[1] + 2 * fd[1], pos[2] + 2 * fd[2]];
     if game.native_block(shaft) == POWERED_SHAFT {
         unpower(game, shaft);
@@ -17632,9 +22679,16 @@ fn engine_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 
 fn engine_info(game: &mut Game<'_>, pos: [i32; 3]) {
     let info = game.native_with_mod_block_entity(pos, |e| {
-        (get_f32(&e.nbt, "eff"), get_f32(&e.nbt, "sp"), get_f32(&e.nbt, "sup"), get_int(&e.nbt, "eng", 1))
+        (
+            get_f32(&e.nbt, "eff"),
+            get_f32(&e.nbt, "sp"),
+            get_f32(&e.nbt, "sup"),
+            get_int(&e.nbt, "eng", 1),
+        )
     });
-    let Some((eff, sp, sup, eng)) = info else { return };
+    let Some((eff, sp, sup, eng)) = info else {
+        return;
+    };
     let s = sect();
     let line = s.clone()
         + "7Steam Engine: "
@@ -17687,14 +22741,27 @@ fn engine_orient(draw: &mut BlockEntityDraw, fd: [i32; 3], roll: bool) {
 // SteamEngineRenderer: a crank on the shaft drives the piston through a connecting rod 0.875 long; the crank
 // is 0.375 long. The piston slides by the distance below, the linkage swings with the rod, the connector turns
 // with the shaft. Nothing moves until a shaft stands two cells out of the engine, across its direction.
-fn engine_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let Some((fd, _)) = engine_dirs_of(game, state) else { return };
+fn engine_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some((fd, _)) = engine_dirs_of(game, state) else {
+        return;
+    };
     let shaft = [pos[0] + 2 * fd[0], pos[1] + 2 * fd[1], pos[2] + 2 * fd[2]];
     let sname = game.native_block(shaft).to_string();
     if sname != "create:shaft" && sname != POWERED_SHAFT {
         return;
     }
-    let Some(saxis) = game.native_block_property(shaft, "axis").and_then(|v| parse_axis(&v.to_string())) else { return };
+    let Some(saxis) = game
+        .native_block_property(shaft, "axis")
+        .and_then(|v| parse_axis(&v.to_string()))
+    else {
+        return;
+    };
     let fa = axis_of(fd);
     if saxis == fa {
         return;
@@ -17730,7 +22797,11 @@ fn engine_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &M
     draw.push();
     engine_orient(draw, fd, roll);
     draw.translate([0.0, 2.0, 0.0]);
-    draw.rotate_about([1.0, 0.0, 0.0], (-(a + std::f32::consts::FRAC_PI_2)).to_degrees(), [0.5, 0.5, 0.5]);
+    draw.rotate_about(
+        [1.0, 0.0, 0.0],
+        (-(a + std::f32::consts::FRAC_PI_2)).to_degrees(),
+        [0.5, 0.5, 0.5],
+    );
     game.native_draw_block(draw, "create:steam_engine_connector_part", &[]);
     draw.pop();
     if speed == 0.0 {
@@ -17773,7 +22844,10 @@ enum PointKind {
 fn arm_points(nbt: &Compound) -> Vec<([i32; 3], bool)> {
     let mut out = Vec::new();
     for part in get_text(nbt, "pts").split(';') {
-        let n: Vec<i32> = part.split(',').filter_map(|s| s.parse::<i32>().ok()).collect();
+        let n: Vec<i32> = part
+            .split(',')
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
         if n.len() == 4 {
             out.push(([n[0], n[1], n[2]], n[3] == 1));
         }
@@ -17798,7 +22872,6 @@ fn arm_points_encode(list: &[([i32; 3], bool)]) -> String {
     text
 }
 
-
 // The gap between a crushing wheel and its partner and the wheel on the low side of it, where the crusher keeps its work.
 fn crush_gap(game: &Game<'_>, w: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
     for a in [0usize, 2usize] {
@@ -17819,12 +22892,17 @@ fn crush_gap(game: &Game<'_>, w: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
 
 // What a funnel sits on, when it is not powered.
 fn funnel_behind(game: &mut Game<'_>, p: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
-    let facing = game.native_block_property(p, "facing").and_then(|v| parse_dir(&v))?;
+    let facing = game
+        .native_block_property(p, "facing")
+        .and_then(|v| parse_dir(&v))?;
     let dim = game.dim.id().to_string();
     if game.native_neighbor_signal(&dim, p) > 0 {
         return None;
     }
-    Some(([p[0] - facing[0], p[1] - facing[1], p[2] - facing[2]], facing))
+    Some((
+        [p[0] - facing[0], p[1] - facing[1], p[2] - facing[2]],
+        facing,
+    ))
 }
 
 // What the arm can work with at a block.
@@ -17845,12 +22923,22 @@ fn arm_point_kind(game: &Game<'_>, p: [i32; 3]) -> Option<PointKind> {
     }
     // a funnel that puts into what it sits on (not one that pulls out of it)
     if funnel_brass(&name).is_some() {
-        let pulling_out = game.native_block_property(p, "unloading").map(|v| v == "true").unwrap_or(false);
-        return if pulling_out { None } else { Some(PointKind::Funnel) };
+        let pulling_out = game
+            .native_block_property(p, "unloading")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        return if pulling_out {
+            None
+        } else {
+            Some(PointKind::Funnel)
+        };
     }
     // a saw that faces up and turns
     if name == "create:mechanical_saw" {
-        let up = game.native_block_property(p, "facing").map(|v| v == "up").unwrap_or(false);
+        let up = game
+            .native_block_property(p, "facing")
+            .map(|v| v == "up")
+            .unwrap_or(false);
         return if up { Some(PointKind::Saw) } else { None };
     }
     // a pair of crushing wheels with a gap between them
@@ -17872,7 +22960,11 @@ fn same_stack(a: &ItemStack, b: &ItemStack) -> bool {
 }
 
 // Runs `f` on the slots of a chest, a barrel or a container of a mod.
-fn inv_slots<R>(game: &mut Game<'_>, p: [i32; 3], f: impl FnOnce(&mut Vec<Option<ItemStack>>) -> R) -> Option<R> {
+fn inv_slots<R>(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    f: impl FnOnce(&mut Vec<Option<ItemStack>>) -> R,
+) -> Option<R> {
     use horizon_client::containers::BlockEntity;
     let key = (p[0], p[1], p[2]);
     let r = match game.world.block_entities.get_mut(&key)? {
@@ -17902,22 +22994,47 @@ fn point_slots(game: &mut Game<'_>, kind: PointKind, p: [i32; 3]) -> Vec<Option<
     match kind {
         PointKind::Inv => inv_slots(game, p, |v| v.clone()).unwrap_or_default(),
         PointKind::Depot => game
-            .native_with_mod_block_entity(p, |e| depot_list(&e.nbt).into_iter().map(|(n, c)| Some(stack_of(&n, c))).collect())
+            .native_with_mod_block_entity(p, |e| {
+                depot_list(&e.nbt)
+                    .into_iter()
+                    .map(|(n, c)| Some(stack_of(&n, c)))
+                    .collect()
+            })
             .unwrap_or_default(),
         PointKind::Belt => game
-            .native_with_mod_block_entity(p, |e| belt_items(&e.nbt).into_iter().map(|b| Some(stack_of(&b.item, b.count))).collect())
+            .native_with_mod_block_entity(p, |e| {
+                belt_items(&e.nbt)
+                    .into_iter()
+                    .map(|b| Some(belt_stack(&b, b.count)))
+                    .collect()
+            })
             .unwrap_or_default(),
         // the arm takes only what the basin has finished, as the item handler of a basin lets it
         PointKind::Basin => game
-            .native_with_mod_block_entity(p, |e| bag_read(&e.nbt, "out").into_iter().map(|(n, c)| Some(stack_of(&n, c))).collect())
+            .native_with_mod_block_entity(p, |e| {
+                bag_read(&e.nbt, "out")
+                    .into_iter()
+                    .map(|(n, c)| Some(stack_of(&n, c)))
+                    .collect()
+            })
             .unwrap_or_default(),
         // a millstone gives what it has ground
         PointKind::Millstone => game
-            .native_with_mod_block_entity(p, |e| pair_list(&e.nbt, "mo").into_iter().map(|(n, c)| Some(stack_of(&n, c))).collect())
+            .native_with_mod_block_entity(p, |e| {
+                pair_list(&e.nbt, "mo")
+                    .into_iter()
+                    .map(|(n, c)| Some(stack_of(&n, c)))
+                    .collect()
+            })
             .unwrap_or_default(),
         // a saw gives what it has cut
         PointKind::Saw => game
-            .native_with_mod_block_entity(p, |e| pair_list(&e.nbt, "so").into_iter().map(|(n, c)| Some(stack_of(&n, c))).collect())
+            .native_with_mod_block_entity(p, |e| {
+                pair_list(&e.nbt, "so")
+                    .into_iter()
+                    .map(|(n, c)| Some(stack_of(&n, c)))
+                    .collect()
+            })
             .unwrap_or_default(),
         // funnels and crushing wheels only take
         PointKind::Funnel | PointKind::CrushWheel => Vec::new(),
@@ -17925,7 +23042,13 @@ fn point_slots(game: &mut Game<'_>, kind: PointKind, p: [i32; 3]) -> Vec<Option<
 }
 
 // Takes `amount` out of one slot of a point (up to what the slot holds).
-fn point_extract_slot(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], slot: usize, amount: u32) -> Option<ItemStack> {
+fn point_extract_slot(
+    game: &mut Game<'_>,
+    kind: PointKind,
+    p: [i32; 3],
+    slot: usize,
+    amount: u32,
+) -> Option<ItemStack> {
     match kind {
         PointKind::Inv => inv_slots(game, p, |v| {
             let have = v.get_mut(slot)?.as_mut()?;
@@ -18074,7 +23197,9 @@ fn point_room(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: &ItemStack)
         }
         PointKind::Belt => {
             let free = game
-                .native_with_mod_block_entity(p, |e| belt_items(&e.nbt).iter().all(|b| (b.p - 0.5).abs() > 0.3))
+                .native_with_mod_block_entity(p, |e| {
+                    belt_items(&e.nbt).iter().all(|b| (b.p - 0.5).abs() > 0.3)
+                })
                 .unwrap_or(false);
             if free {
                 st.count.min(1)
@@ -18093,7 +23218,9 @@ fn point_room(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: &ItemStack)
         }
         PointKind::Funnel => {
             // what the funnel sits on decides
-            let Some((behind, _)) = funnel_behind(game, p) else { return 0 };
+            let Some((behind, _)) = funnel_behind(game, p) else {
+                return 0;
+            };
             match arm_point_kind(game, behind) {
                 Some(PointKind::Funnel) | None => st.count,
                 Some(k) => point_room(game, k, behind, st),
@@ -18102,7 +23229,9 @@ fn point_room(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: &ItemStack)
         PointKind::Saw => {
             // a saw takes a stack when it has nothing on it
             let free = game
-                .native_with_mod_block_entity(p, |e| pair_list(&e.nbt, "si").is_empty() && pair_list(&e.nbt, "so").is_empty())
+                .native_with_mod_block_entity(p, |e| {
+                    pair_list(&e.nbt, "si").is_empty() && pair_list(&e.nbt, "so").is_empty()
+                })
                 .unwrap_or(false);
             if free {
                 st.count
@@ -18113,11 +23242,15 @@ fn point_room(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: &ItemStack)
         PointKind::CrushWheel => {
             // a pair of wheels takes a stack that has a crushing recipe, when it is empty
             let name = st.item.to_string();
-            let Some((_, lo)) = crush_gap(game, p) else { return 0 };
+            let Some((_, lo)) = crush_gap(game, p) else {
+                return 0;
+            };
             if recipe_for(game, "create:crushing", &name).is_none() {
                 return 0;
             }
-            let free = game.native_with_mod_block_entity(lo, |e| triple_list(&e.nbt, "cq").is_empty()).unwrap_or(false);
+            let free = game
+                .native_with_mod_block_entity(lo, |e| triple_list(&e.nbt, "cq").is_empty())
+                .unwrap_or(false);
             if free {
                 st.count
             } else {
@@ -18146,7 +23279,12 @@ fn point_room(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: &ItemStack)
 }
 
 // Puts a stack into a point; what did not go in is returned.
-fn point_put(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: ItemStack) -> Option<ItemStack> {
+fn point_put(
+    game: &mut Game<'_>,
+    kind: PointKind,
+    p: [i32; 3],
+    st: ItemStack,
+) -> Option<ItemStack> {
     let mut left = st;
     match kind {
         PointKind::Inv => {
@@ -18197,13 +23335,22 @@ fn point_put(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: ItemStack) -
         }
         PointKind::Belt => {
             let name = left.item.to_string();
+            let data = belt_data(&left);
             let put = game
                 .native_with_mod_block_entity(p, move |e| {
                     let mut v = belt_items(&e.nbt);
                     if !v.iter().all(|b| (b.p - 0.5).abs() > 0.3) {
                         return 0;
                     }
-                    v.push(BeltItem { item: name, count: 1, p: 0.5, moving: true, pt: 0, pm: 0 });
+                    v.push(BeltItem {
+                        item: name,
+                        count: 1,
+                        p: 0.5,
+                        moving: true,
+                        pt: 0,
+                        pm: 0,
+                        data,
+                    });
                     belt_store(&mut e.nbt, &v);
                     1
                 })
@@ -18214,25 +23361,51 @@ fn point_put(game: &mut Game<'_>, kind: PointKind, p: [i32; 3], st: ItemStack) -
             left.count -= put.min(left.count);
         }
         PointKind::Funnel => {
-            let Some((behind, facing)) = funnel_behind(game, p) else { return Some(left) };
+            let Some((behind, facing)) = funnel_behind(game, p) else {
+                return Some(left);
+            };
             match arm_point_kind(game, behind) {
                 Some(PointKind::Funnel) | None => {
                     let name = left.item.to_string();
-                    let put = funnel_deliver(game, behind, &name, left.count, direction_of(facing), false, None);
+                    let put = funnel_deliver(
+                        game,
+                        behind,
+                        &name,
+                        left.count,
+                        direction_of(facing),
+                        false,
+                        None,
+                    );
                     left.count -= put.min(left.count);
                 }
                 Some(k) => return point_put(game, k, behind, left),
             }
         }
         PointKind::Saw => {
-            let item = BeltItem { item: left.item.to_string(), count: left.count, p: 0.5, moving: false, pt: 0, pm: 0 };
+            let item = BeltItem {
+                item: left.item.to_string(),
+                count: left.count,
+                data: belt_data(&left),
+                p: 0.5,
+                moving: false,
+                pt: 0,
+                pm: 0,
+            };
             if saw_accept(game, p, &item) {
                 left.count = 0;
             }
         }
         PointKind::CrushWheel => {
             if let Some((gap, _)) = crush_gap(game, p) {
-                let item = BeltItem { item: left.item.to_string(), count: left.count, p: 0.5, moving: false, pt: 0, pm: 0 };
+                let item = BeltItem {
+                    item: left.item.to_string(),
+                    count: left.count,
+                    data: belt_data(&left),
+                    p: 0.5,
+                    moving: false,
+                    pt: 0,
+                    pm: 0,
+                };
                 if crusher_accept(game, gap, &item) {
                     left.count = 0;
                 }
@@ -18321,7 +23494,10 @@ fn arm_select(game: &mut Game<'_>, pos: [i32; 3]) {
         Err(_) => return,
     };
     let at = pos[0].to_string() + " " + &pos[1].to_string() + " " + &pos[2].to_string();
-    say(game, &("Mechanical Arm: ".to_string() + what + " at " + &at));
+    say(
+        game,
+        &("Mechanical Arm: ".to_string() + what + " at " + &at),
+    );
 }
 
 // The selection, within the range of an arm at `pos` and of its dimension, taken from the item.
@@ -18349,7 +23525,10 @@ fn arm_click(game: &mut Game<'_>, pos: [i32; 3], holding_item: bool) {
     if holding_item {
         let pts = arm_take_selection(game, pos);
         if pts.is_empty() {
-            say(game, "Mechanical Arm: select blocks with the arm item first");
+            say(
+                game,
+                "Mechanical Arm: select blocks with the arm item first",
+            );
             return;
         }
         let n = pts.len();
@@ -18363,7 +23542,10 @@ fn arm_click(game: &mut Game<'_>, pos: [i32; 3], holding_item: bool) {
             put_int(&mut e.nbt, "ainit", 1);
         });
         game.native_block_entity_sync(pos);
-        say(game, &("Mechanical Arm: ".to_string() + &n.to_string() + " points"));
+        say(
+            game,
+            &("Mechanical Arm: ".to_string() + &n.to_string() + " points"),
+        );
         return;
     }
     let mode = game
@@ -18391,7 +23573,9 @@ fn arm_simulate(game: &mut Game<'_>, pts: &[([i32; 3], bool)], st: &ItemStack) -
     let mut rest = st.clone();
     for i in arm_list(pts, true) {
         let (p, _) = pts[i];
-        let Some(kind) = arm_point_kind(game, p) else { continue };
+        let Some(kind) = arm_point_kind(game, p) else {
+            continue;
+        };
         let room = point_room(game, kind, p, &rest);
         rest.count -= room.min(rest.count);
         if rest.count == 0 {
@@ -18402,9 +23586,17 @@ fn arm_simulate(game: &mut Game<'_>, pts: &[([i32; 3], bool)], st: &ItemStack) -
 }
 
 // How much of a slot of an input the outputs can take (getDistributableAmount).
-fn arm_distributable(game: &mut Game<'_>, pts: &[([i32; 3], bool)], kind: PointKind, p: [i32; 3], slot: usize) -> u32 {
+fn arm_distributable(
+    game: &mut Game<'_>,
+    pts: &[([i32; 3], bool)],
+    kind: PointKind,
+    p: [i32; 3],
+    slot: usize,
+) -> u32 {
     let slots = point_slots(game, kind, p);
-    let Some(Some(st)) = slots.get(slot) else { return 0 };
+    let Some(Some(st)) = slots.get(slot) else {
+        return 0;
+    };
     let mut st = st.clone();
     st.count = st.count.min(64);
     let rest = arm_simulate(game, pts, &st);
@@ -18424,12 +23616,22 @@ fn arm_range(len: usize, last: i32, mode: i32) -> (i32, i32) {
 }
 
 // Chooses a point to go to (selectIndex): the phase, the point, the start of the move, and the last point of its list.
-fn arm_select_point(nbt: &mut Compound, to_input: bool, global: usize, list_index: usize, len: usize) {
+fn arm_select_point(
+    nbt: &mut Compound,
+    to_input: bool,
+    global: usize,
+    list_index: usize,
+    len: usize,
+) {
     put_int(nbt, "ppi", get_int(nbt, "apt", -1));
     put_int(nbt, "ph", if to_input { ARM_TO_IN } else { ARM_TO_OUT });
     put_int(nbt, "cpi", global as i32);
     put_f32(nbt, "cpp", 0.0);
-    let last = if list_index + 1 == len { -1 } else { list_index as i32 };
+    let last = if list_index + 1 == len {
+        -1
+    } else {
+        list_index as i32
+    };
     put_int(nbt, if to_input { "li" } else { "lo" }, last);
 }
 
@@ -18512,7 +23714,11 @@ fn arm_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, spe
                 entity.items[0] = taken;
                 put_int(&mut entity.nbt, "ph", ARM_SEARCH_OUT);
                 if let Some((p, _)) = target {
-                    let at = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.5, f64::from(p[2]) + 0.5];
+                    let at = [
+                        f64::from(p[0]) + 0.5,
+                        f64::from(p[1]) + 0.5,
+                        f64::from(p[2]) + 0.5,
+                    ];
                     // (the pickup sound is left out: `native_play_sound` is on GameLevel, not Game)
                     let _ = at;
                 }
@@ -18531,7 +23737,11 @@ fn arm_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, spe
             let empty = rest.is_none();
             arm_hold_write(&mut entity.nbt, &rest);
             entity.items[0] = rest;
-            put_int(&mut entity.nbt, "ph", if empty { ARM_SEARCH_IN } else { ARM_SEARCH_OUT });
+            put_int(
+                &mut entity.nbt,
+                "ph",
+                if empty { ARM_SEARCH_IN } else { ARM_SEARCH_OUT },
+            );
         }
         put_int(&mut entity.nbt, "apt", at);
         put_int(&mut entity.nbt, "cpi", -1);
@@ -18644,8 +23854,16 @@ fn arm_angles(pos: [i32; 3], ceiling: bool, target: [f64; 3], claw_offset: [f64;
         f64::from(pos[2]) + 0.5,
     ];
     // the wrist is half a block from the target on the side the claw comes from (over it, for the claw faces down)
-    let claw = [target[0] + claw_offset[0], target[1] + claw_offset[1], target[2] + claw_offset[2]];
-    let mut diff = [claw[0] - origin[0], claw[1] - origin[1], claw[2] - origin[2]];
+    let claw = [
+        target[0] + claw_offset[0],
+        target[1] + claw_offset[1],
+        target[2] + claw_offset[2],
+    ];
+    let mut diff = [
+        claw[0] - origin[0],
+        claw[1] - origin[1],
+        claw[2] - origin[2],
+    ];
     let h = (diff[0] * diff[0] + diff[2] * diff[2]).sqrt();
     let mut base = diff[0].atan2(diff[2]).to_degrees() + 180.0;
     if ceiling {
@@ -18653,9 +23871,16 @@ fn arm_angles(pos: [i32; 3], ceiling: bool, target: [f64; 3], claw_offset: [f64;
         base = 180.0 - base;
     }
     let elev = diff[1].atan2(h).to_degrees();
-    let d = (diff[1] * diff[1] + h * h).sqrt().clamp(0.125, ARM_L1 + ARM_L2);
-    let mut lower = ((-ARM_L2 * ARM_L2 + ARM_L1 * ARM_L1 + d * d) / (2.0 * ARM_L1 * d)).acos().to_degrees() + elev;
-    let mut upper = ((-d * d + ARM_L1 * ARM_L1 + ARM_L2 * ARM_L2) / (2.0 * ARM_L2 * ARM_L1)).acos().to_degrees();
+    let d = (diff[1] * diff[1] + h * h)
+        .sqrt()
+        .clamp(0.125, ARM_L1 + ARM_L2);
+    let mut lower = ((-ARM_L2 * ARM_L2 + ARM_L1 * ARM_L1 + d * d) / (2.0 * ARM_L1 * d))
+        .acos()
+        .to_degrees()
+        + elev;
+    let mut upper = ((-d * d + ARM_L1 * ARM_L1 + ARM_L2 * ARM_L2) / (2.0 * ARM_L2 * ARM_L1))
+        .acos()
+        .to_degrees();
     if lower.is_nan() {
         lower = 0.0;
     }
@@ -18684,19 +23909,36 @@ fn arm_angles(pos: [i32; 3], ceiling: bool, target: [f64; 3], claw_offset: [f64;
 // their centre from above.
 fn arm_target(game: &Game<'_>, p: [i32; 3]) -> ([f64; 3], [f64; 3]) {
     let name = game.native_block(p);
-    let c = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.5, f64::from(p[2]) + 0.5];
+    let c = [
+        f64::from(p[0]) + 0.5,
+        f64::from(p[1]) + 0.5,
+        f64::from(p[2]) + 0.5,
+    ];
     if name == DEPOT_BLOCK || name == "create:mechanical_saw" {
         return ([c[0], f64::from(p[1]) + 0.875, c[2]], [0.0, 0.5, 0.0]);
     }
     if funnel_brass(&name).is_some() {
-        if let Some(f) = game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) {
+        if let Some(f) = game
+            .native_block_property(p, "facing")
+            .and_then(|v| parse_dir(&v))
+        {
             let f = [f64::from(f[0]), f64::from(f[1]), f64::from(f[2])];
-            return ([c[0] - f[0] * 0.15, c[1] - f[1] * 0.15, c[2] - f[2] * 0.15], [f[0] * 0.5, f[1] * 0.5, f[2] * 0.5]);
+            return (
+                [c[0] - f[0] * 0.15, c[1] - f[1] * 0.15, c[2] - f[2] * 0.15],
+                [f[0] * 0.5, f[1] * 0.5, f[2] * 0.5],
+            );
         }
     }
     if name == "create:crushing_wheel" {
         if let Some((gap, _)) = crush_gap(game, p) {
-            return ([f64::from(gap[0]) + 0.5, f64::from(gap[1]) + 1.0, f64::from(gap[2]) + 0.5], [0.0, 0.5, 0.0]);
+            return (
+                [
+                    f64::from(gap[0]) + 0.5,
+                    f64::from(gap[1]) + 1.0,
+                    f64::from(gap[2]) + 0.5,
+                ],
+                [0.0, 0.5, 0.0],
+            );
         }
     }
     (c, [0.0, 0.5, 0.0])
@@ -18725,10 +23967,22 @@ fn shortest(a: f64, b: f64) -> f64 {
 fn arm_pose(prev: Option<[f64; 4]>, target: Option<[f64; 4]>, progress: f64) -> [f64; 4] {
     let prev_pose = prev.unwrap_or([0.0, ARM_NO_TARGET[0], ARM_NO_TARGET[1], ARM_NO_TARGET[2]]);
     let t = target;
-    let base = angle_lerp(progress, prev_pose[0], t.map(|a| a[0]).unwrap_or(prev_pose[0]));
+    let base = angle_lerp(
+        progress,
+        prev_pose[0],
+        t.map(|a| a[0]).unwrap_or(prev_pose[0]),
+    );
     let none = [0.0, ARM_NO_TARGET[0], ARM_NO_TARGET[1], ARM_NO_TARGET[2]];
-    let (from, to) = if progress < 0.5 { (prev_pose, none) } else { (none, t.unwrap_or(none)) };
-    let k = if progress >= 1.0 { 1.0 } else { (progress % 0.5) * 2.0 };
+    let (from, to) = if progress < 0.5 {
+        (prev_pose, none)
+    } else {
+        (none, t.unwrap_or(none))
+    };
+    let k = if progress >= 1.0 {
+        1.0
+    } else {
+        (progress % 0.5) * 2.0
+    };
     [
         base,
         lerp(from[1], to[1], k),
@@ -18739,8 +23993,17 @@ fn arm_pose(prev: Option<[f64; 4]>, target: Option<[f64; 4]>, progress: f64) -> 
 
 // The arm as the game draws it: ArmRenderer chain, from the centre of the block. The arm is drawn
 // at the pose of its move; when it is not moving it stays over the point it came to.
-fn arm_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let ceiling = game.native_block_state_property(state, "ceiling").map(|v| v.to_string()) == Some("true".to_string());
+fn arm_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let ceiling = game
+        .native_block_state_property(state, "ceiling")
+        .map(|v| v.to_string())
+        == Some("true".to_string());
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let pts = arm_points(&entity.nbt);
     let cpi = get_int(&entity.nbt, "cpi", -1);
@@ -18756,7 +24019,11 @@ fn arm_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModB
         Some(arm_angles(pos, ceiling, target, offset))
     };
     let pose: [f64; 4] = if cpi >= 0 && cpp >= 0.0 {
-        let step = if speed != 0.0 { speed.abs().min(256.0) / 1024.0 } else { 0.0 };
+        let step = if speed != 0.0 {
+            speed.abs().min(256.0) / 1024.0
+        } else {
+            0.0
+        };
         let q = (cpp + step * f64::from(draw.partial)).clamp(0.0, 1.0);
         arm_pose(pose_of(ppi), pose_of(cpi), q)
     } else {
@@ -18768,7 +24035,12 @@ fn arm_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModB
     let held: Option<ItemStack> = if hold_name.is_empty() {
         None
     } else {
-        Some(ItemStack { item: Arc::from(hold_name.as_str()), count: get_int(&entity.nbt, "hc", 1).max(1) as u32, damage: 0, extra: None })
+        Some(ItemStack {
+            item: Arc::from(hold_name.as_str()),
+            count: get_int(&entity.nbt, "hc", 1).max(1) as u32,
+            damage: 0,
+            extra: None,
+        })
     };
     // the claw opens by 3/16 for a block, 5/64 for another item, 1/16 for nothing
     let block_item = held
@@ -18793,7 +24065,11 @@ fn arm_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &ModB
     // the cog turns with the kinetics, about the axis through the block
     draw.push();
     draw.translate([-0.5, -0.5, -0.5]);
-    draw.rotate_about([0.0, 1.0, 0.0], spin_degrees(pos, 1, speed, draw), [0.5, 0.5, 0.5]);
+    draw.rotate_about(
+        [0.0, 1.0, 0.0],
+        spin_degrees(pos, 1, speed, draw),
+        [0.5, 0.5, 0.5],
+    );
     game.native_draw_block(draw, "create:mechanical_arm_cog_part", &[]);
     draw.pop();
     // transformBase, transformLowerArm, transformUpperArm, transformHead as the jar has them
@@ -18869,12 +24145,20 @@ fn seq_limits(kind: i32) -> (bool, bool, i32, i32, i32) {
 
 fn seq_new(kind: i32) -> SeqStep {
     let (_, _, _, _, default) = seq_limits(kind);
-    SeqStep { kind, modi: 1, value: default }
+    SeqStep {
+        kind,
+        modi: 1,
+        value: default,
+    }
 }
 
 // Instruction.createDefault: one turn of 90 degrees, then the end.
 fn seq_default() -> Vec<SeqStep> {
-    let mut list = vec![SeqStep { kind: SQ_ANGLE, modi: 1, value: 90 }];
+    let mut list = vec![SeqStep {
+        kind: SQ_ANGLE,
+        modi: 1,
+        value: 90,
+    }];
     while list.len() < SEQ_ROWS {
         list.push(seq_new(SQ_END));
     }
@@ -18892,9 +24176,16 @@ fn seq_encode(list: &[SeqStep]) -> String {
 fn seq_decode(text: &str) -> Vec<SeqStep> {
     let mut out: Vec<SeqStep> = Vec::new();
     for part in text.split(';') {
-        let n: Vec<i32> = part.split(',').filter_map(|v| v.parse::<i32>().ok()).collect();
+        let n: Vec<i32> = part
+            .split(',')
+            .filter_map(|v| v.parse::<i32>().ok())
+            .collect();
         if n.len() == 3 && (0..=4).contains(&n[0]) && matches!(n[1], -2 | -1 | 1 | 2) {
-            out.push(SeqStep { kind: n[0], modi: n[1], value: n[2] });
+            out.push(SeqStep {
+                kind: n[0],
+                modi: n[1],
+                value: n[2],
+            });
         }
     }
     if out.is_empty() {
@@ -18919,7 +24210,11 @@ fn seq_duration(step: &SeqStep, speed: f32) -> i32 {
             if s <= 0.0 {
                 return i32::MAX / 2;
             }
-            let rate = if step.kind == SQ_ANGLE { s * 0.3 } else { s / 512.0 };
+            let rate = if step.kind == SQ_ANGLE {
+                s * 0.3
+            } else {
+                s / 512.0
+            };
             ((step.value as f32 / rate).ceil() as i32).saturating_add(2)
         }
         SQ_DELAY => step.value,
@@ -18942,14 +24237,24 @@ fn seq_show(game: &mut Game<'_>, pos: [i32; 3], state: i32) {
     // the states of the block are named (idle, then one for each of the first five instructions)
     let names = ["idle", "one", "two", "three", "four", "five"];
     let w: &str = names[state.clamp(0, 5) as usize];
-    let same = game.native_block_property(pos, "state").map(|v| v == w).unwrap_or(true);
+    let same = game
+        .native_block_property(pos, "state")
+        .map(|v| v == w)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "state", w);
     }
 }
 
 // SequencedGearshiftBlockEntity.run: starts instruction `i`, or goes idle at an end or past the list.
-fn seq_run(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, list: &[SeqStep], i: i32, speed: f32) -> i32 {
+fn seq_run(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    list: &[SeqStep],
+    i: i32,
+    speed: f32,
+) -> i32 {
     if i < 0 || i as usize >= list.len() || list[i as usize].kind == SQ_END {
         put_int(nbt, "sqc", -1);
         put_int(nbt, "sqd", -1);
@@ -19139,7 +24444,16 @@ fn seq_hit(at: [f32; 2]) -> Option<i32> {
     None
 }
 
-fn seq_button(game: &Game<'_>, batch: &mut HudBatch, ox: f32, y: f32, col: (f32, f32), label: &str, hot: bool, on: bool) {
+fn seq_button(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    ox: f32,
+    y: f32,
+    col: (f32, f32),
+    label: &str,
+    hot: bool,
+    on: bool,
+) {
     let face = if on {
         0xFFF3E3B8
     } else if hot {
@@ -19150,7 +24464,13 @@ fn seq_button(game: &Game<'_>, batch: &mut HudBatch, ox: f32, y: f32, col: (f32,
     game.native_fill(batch, [ox + col.0, y + 1.0, col.1, 16.0], GOLD_DARK);
     game.native_fill(batch, [ox + col.0 + 1.0, y + 2.0, col.1 - 2.0, 14.0], face);
     let w = game.native_text_width(label);
-    game.native_text(batch, label, [ox + col.0 + (col.1 - w) / 2.0, y + 5.0], 0x3A2412, false);
+    game.native_text(
+        batch,
+        label,
+        [ox + col.0 + (col.1 - w) / 2.0, y + 5.0],
+        0x3A2412,
+        false,
+    );
 }
 
 fn seq_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 2]) {
@@ -19158,8 +24478,19 @@ fn seq_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 2
     let running = data.first().copied().unwrap_or(-1);
     let cursor = game.native_cursor();
     let over = seq_hit([cursor[0] - ox, cursor[1] - oy]);
-    game.native_fill(batch, [ox + 2.0, oy + 2.0, SEQ_W - 4.0, SEQ_H - 4.0], 0xFF1B100D);
-    centred(game, batch, "Sequenced Gearshift", ox + SEQ_W / 2.0, oy + 9.0, 0xE9D3A0);
+    game.native_fill(
+        batch,
+        [ox + 2.0, oy + 2.0, SEQ_W - 4.0, SEQ_H - 4.0],
+        0xFF1B100D,
+    );
+    centred(
+        game,
+        batch,
+        "Sequenced Gearshift",
+        ox + SEQ_W / 2.0,
+        oy + 9.0,
+        0xE9D3A0,
+    );
     let mut hint = "Redstone pulse starts the sequence";
     for r in 0..SEQ_ROWS {
         let y = oy + SEQ_ROW_Y + r as f32 * SEQ_ROW_H;
@@ -19181,24 +24512,56 @@ fn seq_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 2
         }
         // the number of the row, lit while its instruction runs
         let lit = running == r as i32;
-        game.native_fill(batch, [ox + 6.0, y + 1.0, 12.0, 16.0], if lit { 0xFFF3E3B8 } else { GOLD_DARK });
+        game.native_fill(
+            batch,
+            [ox + 6.0, y + 1.0, 12.0, 16.0],
+            if lit { 0xFFF3E3B8 } else { GOLD_DARK },
+        );
         let n = (r + 1).to_string();
-        game.native_text(batch, &n, [ox + 9.0, y + 5.0], if lit { 0x3A2412 } else { 0xE9D3A0 }, false);
+        game.native_text(
+            batch,
+            &n,
+            [ox + 9.0, y + 5.0],
+            if lit { 0x3A2412 } else { 0xE9D3A0 },
+            false,
+        );
         seq_button(game, batch, ox, y, SEQ_TYPE, seq_short(kind), hot(0), false);
         if has_value {
             seq_button(game, batch, ox, y, SEQ_BIG_DOWN, "--", hot(1), false);
             seq_button(game, batch, ox, y, SEQ_DOWN, "-", hot(2), false);
             let text = seq_value_text(&step);
             let w = game.native_text_width(&text);
-            game.native_text(batch, &text, [ox + SEQ_VALUE.0 + (SEQ_VALUE.1 - w) / 2.0, y + 5.0], 0xE9D3A0, false);
+            game.native_text(
+                batch,
+                &text,
+                [ox + SEQ_VALUE.0 + (SEQ_VALUE.1 - w) / 2.0, y + 5.0],
+                0xE9D3A0,
+                false,
+            );
             seq_button(game, batch, ox, y, SEQ_UP, "+", hot(3), false);
             seq_button(game, batch, ox, y, SEQ_BIG_UP, "++", hot(4), false);
         }
         if has_speed {
-            seq_button(game, batch, ox, y, SEQ_SPEED, seq_speed_label(modi), hot(5), false);
+            seq_button(
+                game,
+                batch,
+                ox,
+                y,
+                SEQ_SPEED,
+                seq_speed_label(modi),
+                hot(5),
+                false,
+            );
         }
     }
-    centred(game, batch, hint, ox + SEQ_W / 2.0, oy + SEQ_ROW_Y + SEQ_ROWS as f32 * SEQ_ROW_H + 6.0, 0xCDBA8C);
+    centred(
+        game,
+        batch,
+        hint,
+        ox + SEQ_W / 2.0,
+        oy + SEQ_ROW_Y + SEQ_ROWS as f32 * SEQ_ROW_H + 6.0,
+        0xCDBA8C,
+    );
 }
 
 // A button of the screen, on the server: edits the instructions and stops the sequence, as the configure packet does.
@@ -19264,7 +24627,11 @@ const PISTON_POLE: &str = "create:piston_extension_pole";
 const PISTON_MAX_POLES: i32 = 64;
 
 fn pcell(pos: [i32; 3], dir: [i32; 3], k: i32) -> [i32; 3] {
-    [pos[0] + dir[0] * k, pos[1] + dir[1] * k, pos[2] + dir[2] * k]
+    [
+        pos[0] + dir[0] * k,
+        pos[1] + dir[1] * k,
+        pos[2] + dir[2] * k,
+    ]
 }
 
 fn pole_aligned(game: &Game<'_>, p: [i32; 3], axis: usize) -> bool {
@@ -19300,18 +24667,29 @@ fn piston_intact(game: &Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32) -> boo
 
 fn piston_free(game: &Game<'_>, p: [i32; 3]) -> bool {
     let n = game.native_block(p).to_string();
-    is_air(&n) || matches!(n.as_str(), "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column")
+    is_air(&n)
+        || matches!(
+            n.as_str(),
+            "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+        )
 }
+
+// While the arm glides, the blocks of the head and poles stand unseen (the piston draws them); one placed in the middle
+// of a glide must start out unseen too, or it shows for a frame and is drawn twice.
+static PISTON_NEW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn piston_put(game: &mut Game<'_>, p: [i32; 3], name: &str, props: &[(&str, &str)]) -> bool {
     let dim = game.dim.id().to_string();
-    let Some(base) = game.pack.assets.registry.default_state(name) else { return false };
+    let Some(base) = game.pack.assets.registry.default_state(name) else {
+        return false;
+    };
     game.native_set_block(&dim, p, base, 3);
     for (k, v) in props {
         game.native_set_block_property(p, k, v);
     }
     if name == PISTON_HEAD || name == PISTON_POLE {
-        game.native_set_block_property(p, "hidden", "false");
+        let hide = PISTON_NEW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        game.native_set_block_property(p, "hidden", if hide { "true" } else { "false" });
     }
     true
 }
@@ -19340,7 +24718,10 @@ fn piston_show(game: &mut Game<'_>, pos: [i32; 3], ext: i32, moving: bool) {
     } else {
         "retracted"
     };
-    let same = game.native_block_property(pos, "state").map(|v| v == want).unwrap_or(true);
+    let same = game
+        .native_block_property(pos, "state")
+        .map(|v| v == want)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "state", want);
     }
@@ -19348,7 +24729,12 @@ fn piston_show(game: &mut Game<'_>, pos: [i32; 3], ext: i32, moving: bool) {
 
 // The blocks that go with the head: from the cell in front of it, what is pushed (the line ahead, when `push`)
 // and what is glued to those. Err when something in the way cannot move or there are too many.
-fn piston_collect(game: &mut Game<'_>, start: [i32; 3], dir: [i32; 3], push: bool) -> Result<Vec<([i32; 3], String)>, ()> {
+fn piston_collect(
+    game: &mut Game<'_>,
+    start: [i32; 3],
+    dir: [i32; 3],
+    push: bool,
+) -> Result<Vec<([i32; 3], String)>, ()> {
     let boxes = glue_boxes_here(game);
     let mut found: Vec<([i32; 3], String)> = Vec::new();
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
@@ -19425,7 +24811,11 @@ fn piston_move(game: &mut Game<'_>, mut list: Vec<([i32; 3], String)>, step: [i3
         let q = add3(*p, step);
         let state = game.world.block(p[0], p[1], p[2]);
         let key = (p[0], p[1], p[2]);
-        let tag = game.world.block_entities.get(&key).map(|be| horizon_client::save::encode_block_entity(key, be, name));
+        let tag = game
+            .world
+            .block_entities
+            .get(&key)
+            .map(|be| horizon_client::save::encode_block_entity(key, be, name));
         game.world.block_entities.remove(&key);
         game.native_set_block(&dim, *p, BlockStateId(0), 3);
         game.native_set_block(&dim, q, state, 3);
@@ -19442,9 +24832,17 @@ fn piston_move(game: &mut Game<'_>, mut list: Vec<([i32; 3], String)>, step: [i3
 }
 
 // The head goes one block out: the blocks in front of it are pushed on, a pole takes the place of the old head.
-fn piston_extend(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, sticky: bool) -> bool {
+fn piston_extend(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    ext: i32,
+    sticky: bool,
+) -> bool {
     let head = pcell(pos, dir, ext + 1);
-    let Ok(list) = piston_collect(game, head, dir, true) else { return false };
+    let Ok(list) = piston_collect(game, head, dir, true) else {
+        return false;
+    };
     if !piston_move(game, list, dir) {
         return false;
     }
@@ -19452,7 +24850,15 @@ fn piston_extend(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, st
     if ext >= 1 {
         piston_put(game, pcell(pos, dir, ext), PISTON_POLE, &[("facing", face)]);
     }
-    piston_put(game, head, PISTON_HEAD, &[("facing", face), ("type", if sticky { "sticky" } else { "normal" })]);
+    piston_put(
+        game,
+        head,
+        PISTON_HEAD,
+        &[
+            ("facing", face),
+            ("type", if sticky { "sticky" } else { "normal" }),
+        ],
+    );
     // The poles are one chain that slides through the piston: what goes out in front is taken from the back (the
     // farthest pole), so the poles behind get fewer as the arm gets longer.
     let rear = piston_range(game, pos, dir);
@@ -19464,7 +24870,13 @@ fn piston_extend(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, st
 }
 
 // The head comes one block back (a sticky piston brings what is attached to it).
-fn piston_retract(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, sticky: bool) -> bool {
+fn piston_retract(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    ext: i32,
+    sticky: bool,
+) -> bool {
     let old = pcell(pos, dir, ext);
     let mut list: Vec<([i32; 3], String)> = Vec::new();
     if sticky {
@@ -19482,7 +24894,12 @@ fn piston_retract(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, s
         return false;
     }
     if ext >= 2 {
-        piston_put(game, pcell(pos, dir, ext - 1), PISTON_HEAD, &[("facing", face), ("type", kind)]);
+        piston_put(
+            game,
+            pcell(pos, dir, ext - 1),
+            PISTON_HEAD,
+            &[("facing", face), ("type", kind)],
+        );
     }
     // the pole that left the back comes home to it
     let rear = piston_range(game, pos, dir);
@@ -19501,15 +24918,32 @@ fn piston_has_pc(nbt: &Compound) -> bool {
 }
 
 fn piston_room(game: &Game<'_>, list: &[([i32; 3], String)], step: [i32; 3]) -> bool {
+    piston_room_except(game, list, step, None)
+}
+
+// `leaving` is a cell that counts as free because what stands there is about to go (the head, when blocks are pulled
+// back into the place it leaves).
+fn piston_room_except(
+    game: &Game<'_>,
+    list: &[([i32; 3], String)],
+    step: [i32; 3],
+    leaving: Option<[i32; 3]>,
+) -> bool {
     let cells: HashSet<[i32; 3]> = list.iter().map(|(p, _)| *p).collect();
     list.iter().all(|(p, _)| {
         let q = add3(*p, step);
-        cells.contains(&q) || piston_free(game, q)
+        cells.contains(&q) || Some(q) == leaving || piston_free(game, q)
     })
 }
 
 // sign: +1 the blocks are pushed on (they go from 0 to +1 as the head goes on), -1 they are pulled back (0 to -1)
-fn piston_pc_take(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, list: &[([i32; 3], String)], sign: i32) {
+fn piston_pc_take(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    list: &[([i32; 3], String)],
+    sign: i32,
+) {
     let mut moved: Vec<Moved> = Vec::new();
     for (p, name) in list {
         let mut props: Vec<(String, String)> = Vec::new();
@@ -19519,7 +24953,11 @@ fn piston_pc_take(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, list: 
                 props.push((k.to_string(), v.to_string()));
             }
         }
-        moved.push(Moved { at: [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]], name: name.clone(), props });
+        moved.push(Moved {
+            at: [p[0] - pos[0], p[1] - pos[1], p[2] - pos[2]],
+            name: name.clone(),
+            props,
+        });
     }
     let carried = carried_set(pos, &moved);
     let gl = glue_boxes_encode(&glue_take(game, pos, &carried));
@@ -19533,7 +24971,13 @@ fn piston_pc_take(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, list: 
 }
 
 // Sets them down `shift` blocks along the piston's way from where they were taken (a taken spot gives the item).
-fn piston_pc_land(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, dir: [i32; 3], shift: i32) {
+fn piston_pc_land(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    dir: [i32; 3],
+    shift: i32,
+) {
     let cb = get_text(nbt, "pcb");
     if cb.is_empty() {
         return;
@@ -19543,7 +24987,11 @@ fn piston_pc_land(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, dir: [
         Some(Tag::Compound(c)) => c.clone(),
         _ => Compound::new(),
     };
-    let at = [pos[0] + dir[0] * shift, pos[1] + dir[1] * shift, pos[2] + dir[2] * shift];
+    let at = [
+        pos[0] + dir[0] * shift,
+        pos[1] + dir[1] * shift,
+        pos[2] + dir[2] * shift,
+    ];
     bearing_place_back(game, at, 0, &cb, 0.0, &bes);
     glue_give_back(game, at, 0, &gl, 0.0);
     put_text(nbt, "pcb", "");
@@ -19575,7 +25023,13 @@ fn piston_release(game: &mut Game<'_>, pos: [i32; 3]) {
     });
 }
 
-fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, speed: f32) -> bool {
+fn piston_tick(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    me: &Node,
+    speed: f32,
+) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
     }
@@ -19629,7 +25083,11 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
         if age > 400 {
             let d = get_int(nbt, "pcd", 0);
             let shift = if d > 0 {
-                if prog >= 0.5 { 1 } else { 0 }
+                if prog >= 0.5 {
+                    1
+                } else {
+                    0
+                }
             } else if prog >= 0.5 {
                 0
             } else {
@@ -19643,6 +25101,7 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
         }
     }
     let mut moving = false;
+    PISTON_NEW_HIDDEN.store(pack_ok && rate != 0.0, std::sync::atomic::Ordering::Relaxed);
     if rate != 0.0 {
         // the whole chain of poles: those behind and those already out in front
         let range = piston_range(game, pos, dir) + ext;
@@ -19680,7 +25139,8 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
                 if sticky && pack_ok {
                     match piston_collect(game, pcell(pos, dir, ext + 1), dir, false) {
                         Ok(l) => {
-                            if piston_room(game, &l, neg(dir)) {
+                            // the first block pulled back lands where the head stands now (the head leaves first)
+                            if piston_room_except(game, &l, neg(dir), Some(pcell(pos, dir, ext))) {
                                 group = l;
                             } else {
                                 ok = false;
@@ -19737,7 +25197,11 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
         if idle >= 60 {
             let d = get_int(nbt, "pcd", 0);
             let shift = if d > 0 {
-                if prog >= 0.5 { 1 } else { 0 }
+                if prog >= 0.5 {
+                    1
+                } else {
+                    0
+                }
             } else if prog >= 0.5 {
                 0
             } else {
@@ -19749,6 +25213,7 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
             put_int(nbt, "pidle", idle);
         }
     }
+    PISTON_NEW_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
     // The head glides (drawn by the piston, the block of the head hidden) while nothing stands in its way; with a
     // block ahead that cannot go along (an older pack) it steps from block to block as before.
     let has_pc = piston_has_pc(nbt);
@@ -19769,14 +25234,33 @@ fn piston_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node
     if smooth != was_smooth || ext != ext_start {
         piston_poles_hide(game, pos, dir, ext, rear, smooth);
     }
-    let pc_off = if get_int(nbt, "pcd", 0) < 0 { prog - 1.0 } else { prog };
-    piston_platform(game, pos, dir, ext as f32 + prog, smooth, &get_text(nbt, "pcb"), pc_off);
+    let pc_off = if get_int(nbt, "pcd", 0) < 0 {
+        prog - 1.0
+    } else {
+        prog
+    };
+    piston_platform(
+        game,
+        pos,
+        dir,
+        ext as f32 + prog,
+        smooth,
+        &get_text(nbt, "pcb"),
+        pc_off,
+    );
     piston_show(game, pos, ext, moving);
     changed
 }
 
 // The poles stand (they still stop what hits them) but are not drawn while the piston draws the sliding chain.
-fn piston_poles_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32, rear: i32, hide: bool) {
+fn piston_poles_hide(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    ext: i32,
+    rear: i32,
+    hide: bool,
+) {
     let want = if hide { "true" } else { "false" };
     let mut cells: Vec<[i32; 3]> = Vec::new();
     for k in 1..=rear {
@@ -19789,7 +25273,10 @@ fn piston_poles_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32
         if game.native_block(c).to_string() != PISTON_POLE {
             continue;
         }
-        let same = game.native_block_property(c, "hidden").map(|v| v == want).unwrap_or(true);
+        let same = game
+            .native_block_property(c, "hidden")
+            .map(|v| v == want)
+            .unwrap_or(true);
         if !same {
             game.native_set_block_property(c, "hidden", want);
         }
@@ -19803,7 +25290,10 @@ fn piston_head_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32,
         return;
     }
     let want = if hide { "true" } else { "false" };
-    let same = game.native_block_property(c, "hidden").map(|v| v == want).unwrap_or(true);
+    let same = game
+        .native_block_property(c, "hidden")
+        .map(|v| v == want)
+        .unwrap_or(true);
     if !same {
         game.native_set_block_property(c, "hidden", want);
     }
@@ -19812,12 +25302,29 @@ fn piston_head_hide(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], ext: i32,
 // Solid ground for whoever stands on or leans against what the piston moves: unseen shulkers (the carrier a
 // bearing's contraption uses) follow the head plate of an upward piston and every block it carries, so what glides
 // keeps its collision.
-fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, smooth: bool, pcb: &str, off: f32) {
+fn piston_platform(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    dir: [i32; 3],
+    e: f32,
+    smooth: bool,
+    pcb: &str,
+    off: f32,
+) {
     let dim = game.dim.id().to_string();
     let mut feet: Vec<[f64; 3]> = Vec::new();
     for p in game.native_server_players() {
-        let d = [p.position[0] - f64::from(pos[0]), p.position[1] - f64::from(pos[1]), p.position[2] - f64::from(pos[2])];
-        if p.dimension == dim && p.game_mode != 3 && d[0].abs() < SUPPORT_REACH && d[1].abs() < SUPPORT_REACH && d[2].abs() < SUPPORT_REACH {
+        let d = [
+            p.position[0] - f64::from(pos[0]),
+            p.position[1] - f64::from(pos[1]),
+            p.position[2] - f64::from(pos[2]),
+        ];
+        if p.dimension == dim
+            && p.game_mode != 3
+            && d[0].abs() < SUPPORT_REACH
+            && d[1].abs() < SUPPORT_REACH
+            && d[2].abs() < SUPPORT_REACH
+        {
             feet.push(p.position);
         }
     }
@@ -19833,7 +25340,14 @@ fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, sm
                     && f[1] <= top + 1.8
             });
             if near {
-                want.push((0, [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + f64::from(e), f64::from(pos[2]) + 0.5]));
+                want.push((
+                    0,
+                    [
+                        f64::from(pos[0]) + 0.5,
+                        f64::from(pos[1]) + f64::from(e),
+                        f64::from(pos[2]) + 0.5,
+                    ],
+                ));
             }
         }
         if !pcb.is_empty() {
@@ -19859,14 +25373,21 @@ fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, sm
         }
     }
     let mut have: HashMap<usize, u32> = match PLATS.lock() {
-        Ok(g) => g.as_ref().and_then(|m| m.get(&pos).cloned()).unwrap_or_default(),
+        Ok(g) => g
+            .as_ref()
+            .and_then(|m| m.get(&pos).cloned())
+            .unwrap_or_default(),
         Err(_) => HashMap::new(),
     };
     if want.is_empty() && have.is_empty() {
         return;
     }
     let wanted: HashSet<usize> = want.iter().map(|w| w.0).collect();
-    let gone: Vec<usize> = have.keys().filter(|k| !wanted.contains(k)).copied().collect();
+    let gone: Vec<usize> = have
+        .keys()
+        .filter(|k| !wanted.contains(k))
+        .copied()
+        .collect();
     for k in gone {
         if let Some(id) = have.remove(&k) {
             game.native_remove_mob(&dim, id);
@@ -19911,7 +25432,13 @@ fn piston_platform(game: &mut Game<'_>, pos: [i32; 3], dir: [i32; 3], e: f32, sm
 // Right-clicking a piston with an empty hand: how far out it is and how far it can go.
 fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
     let (speed, ext, prog) = game
-        .native_with_mod_block_entity(pos, |e| (get_f32(&e.nbt, "speed"), get_int(&e.nbt, "pext", 0), get_f32(&e.nbt, "ppg")))
+        .native_with_mod_block_entity(pos, |e| {
+            (
+                get_f32(&e.nbt, "speed"),
+                get_int(&e.nbt, "pext", 0),
+                get_f32(&e.nbt, "ppg"),
+            )
+        })
         .unwrap_or((0.0, 0, 0.0));
     let range = piston_range(game, pos, me.front) + ext;
     let out = ext as f32 + prog;
@@ -19938,7 +25465,9 @@ fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
 fn piston_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
     piston_release(game, pos);
     platforms_clear(game, pos);
-    let dir = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string()));
+    let dir = game
+        .native_block_state_property(state, "facing")
+        .and_then(|v| parse_dir(&v.to_string()));
     if let Some(dir) = dir {
         piston_scan_clear(game, pos, dir);
     }
@@ -19946,7 +25475,12 @@ fn piston_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 
 // A head or a pole is broken: what is beyond it comes down, and the piston behind it is at rest again.
 fn piston_part_broken(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
-    let Some(dir) = game.native_block_state_property(state, "facing").and_then(|v| parse_dir(&v.to_string())) else { return };
+    let Some(dir) = game
+        .native_block_state_property(state, "facing")
+        .and_then(|v| parse_dir(&v.to_string()))
+    else {
+        return;
+    };
     let axis = axis_of(dir);
     piston_scan_clear(game, pos, dir);
     let mut arm: Vec<[i32; 3]> = Vec::new();
@@ -19956,8 +25490,14 @@ fn piston_part_broken(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
             arm.push(c);
             continue;
         }
-        let is_piston = matches!(kind_of(&game.native_block(c).to_string()), Some(Kind::Piston));
-        let same = game.native_block_property(c, "facing").and_then(|v| parse_dir(&v)) == Some(dir);
+        let is_piston = matches!(
+            kind_of(&game.native_block(c).to_string()),
+            Some(Kind::Piston)
+        );
+        let same = game
+            .native_block_property(c, "facing")
+            .and_then(|v| parse_dir(&v))
+            == Some(dir);
         if is_piston && same {
             let dim = game.dim.id().to_string();
             for a in arm {
@@ -19975,14 +25515,28 @@ fn piston_part_broken(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 
 // A pole against the back of a piston or the end of another pole takes its direction; elsewhere it stands out
 // of the side it is put on.
-fn pole_placement(level: &GameLevel<'_>, state: BlockStateId, context: &PlacementContext, answer: &mut Option<Option<BlockStateId>>) {
+fn pole_placement(
+    level: &GameLevel<'_>,
+    state: BlockStateId,
+    context: &PlacementContext,
+    answer: &mut Option<Option<BlockStateId>>,
+) {
     let normal = context.face.normal();
-    let back = BlockPos::new(context.pos.x - normal[0], context.pos.y - normal[1], context.pos.z - normal[2]);
+    let back = BlockPos::new(
+        context.pos.x - normal[0],
+        context.pos.y - normal[1],
+        context.pos.z - normal[2],
+    );
     let st = level.block_state(back);
     let bname = level.facts.get(st).name.to_string();
     let mut facing = normal;
     if matches!(kind_of(&bname), Some(Kind::Piston)) || bname == PISTON_POLE {
-        if let Some(f) = level.registry.state(st).and_then(|s| s.properties.get("facing")).and_then(|v| parse_dir(v)) {
+        if let Some(f) = level
+            .registry
+            .state(st)
+            .and_then(|s| s.properties.get("facing"))
+            .and_then(|v| parse_dir(v))
+        {
             if axis_of(f) == axis_of(normal) {
                 facing = f;
             }
@@ -19990,7 +25544,6 @@ fn pole_placement(level: &GameLevel<'_>, state: BlockStateId, context: &Placemen
     }
     *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
 }
-
 
 mod tests {
     use super::*;
@@ -20156,7 +25709,10 @@ mod tests {
 
     #[test]
     fn brass_needs_heat_and_room() {
-        let inb = vec![("minecraft:copper_ingot".to_string(), 3), ("create:zinc_ingot".to_string(), 1)];
+        let inb = vec![
+            ("minecraft:copper_ingot".to_string(), 3),
+            ("create:zinc_ingot".to_string(), 1),
+        ];
         let empty: Vec<(String, u32)> = Vec::new();
         assert!(find_mixing(&inb, &empty, ("", 0), 0).is_none());
         let r = find_mixing(&inb, &empty, ("", 0), 1).expect("brass");
@@ -20244,8 +25800,24 @@ mod tests {
     fn belt_items_survive_a_round_trip() {
         let mut c = Compound::new();
         let items = vec![
-            BeltItem { item: "minecraft:iron_ingot".to_string(), count: 3, p: 0.25, moving: false, pt: 0, pm: 0 },
-            BeltItem { item: "create:pulp".to_string(), count: 1, p: 0.75, moving: false, pt: 0, pm: 0 },
+            BeltItem {
+                item: "minecraft:iron_ingot".to_string(),
+                count: 3,
+                p: 0.25,
+                moving: false,
+                pt: 0,
+                pm: 0,
+                data: String::new(),
+            },
+            BeltItem {
+                item: "create:pulp".to_string(),
+                count: 1,
+                p: 0.75,
+                moving: false,
+                pt: 0,
+                pm: 0,
+                data: String::new(),
+            },
         ];
         belt_store(&mut c, &items);
         let back = belt_items(&c);
@@ -20260,9 +25832,27 @@ mod tests {
     #[test]
     fn belt_free_spots_keep_a_gap() {
         assert_eq!(belt_free_spot(&[]), Some(0.5));
-        let one = vec![BeltItem { item: "a".to_string(), count: 1, p: 0.5, moving: false, pt: 0, pm: 0 }];
+        let one = vec![BeltItem {
+            item: "a".to_string(),
+            count: 1,
+            p: 0.5,
+            moving: false,
+            pt: 0,
+            pm: 0,
+            data: String::new(),
+        }];
         assert_eq!(belt_free_spot(&one), Some(0.25));
-        let full: Vec<BeltItem> = (0..BELT_MAX).map(|i| BeltItem { item: "a".to_string(), count: 1, p: i as f32, moving: false, pt: 0, pm: 0 }).collect();
+        let full: Vec<BeltItem> = (0..BELT_MAX)
+            .map(|i| BeltItem {
+                item: "a".to_string(),
+                count: 1,
+                p: i as f32,
+                moving: false,
+                pt: 0,
+                pm: 0,
+                data: String::new(),
+            })
+            .collect();
         assert_eq!(belt_free_spot(&full), None);
     }
 
@@ -20289,7 +25879,10 @@ mod tests {
         assert_eq!(link(&pump, [1, 0, 0], &cog(2)), Some(-1.0));
         assert_eq!(link(&cog(2), [-1, 0, 0], &pump), Some(-1.0));
         assert_eq!(link(&pump, [0, 0, 1], &cog(2)), None);
-        assert_eq!(link(&pump, [1, 1, 0], &node(Kind::LargeCogwheel, 2)), Some(-2.0));
+        assert_eq!(
+            link(&pump, [1, 1, 0], &node(Kind::LargeCogwheel, 2)),
+            Some(-2.0)
+        );
         let valve = Node::new(Kind::Valve, valve_axis(0, true), [1, 0, 0]);
         assert!(valve.has_end([0, 1, 0]));
         assert!(!valve.has_end([1, 0, 0]));
@@ -20360,15 +25953,26 @@ mod tests {
     #[test]
     fn carried_blocks_survive_their_text() {
         let list = vec![
-            Moved { at: [0, 1, 0], name: "create:white_sail".to_string(), props: vec![("facing".to_string(), "up".to_string())] },
-            Moved { at: [-2, 0, 3], name: "minecraft:oak_planks".to_string(), props: Vec::new() },
+            Moved {
+                at: [0, 1, 0],
+                name: "create:white_sail".to_string(),
+                props: vec![("facing".to_string(), "up".to_string())],
+            },
+            Moved {
+                at: [-2, 0, 3],
+                name: "minecraft:oak_planks".to_string(),
+                props: Vec::new(),
+            },
         ];
         assert_eq!(moved_decode(&moved_encode(&list)), list);
     }
 
     #[test]
     fn turned_blocks_turn_their_facing_and_axis() {
-        let props = vec![("facing".to_string(), "east".to_string()), ("axis".to_string(), "x".to_string())];
+        let props = vec![
+            ("facing".to_string(), "east".to_string()),
+            ("axis".to_string(), "x".to_string()),
+        ];
         let out = turned_props(&props, 1, 1);
         assert_eq!(out[0].1, "north");
         assert_eq!(out[1].1, "z");
@@ -20385,7 +25989,10 @@ mod tests {
         let t = b.turned(1, 1);
         assert_eq!(t.min, [0, 1, -3]);
         assert_eq!(t.max, [2, 2, -1]);
-        assert_eq!(glue_decode(&glue_encode(&[("minecraft:overworld".to_string(), b)])), vec![("minecraft:overworld".to_string(), b)]);
+        assert_eq!(
+            glue_decode(&glue_encode(&[("minecraft:overworld".to_string(), b)])),
+            vec![("minecraft:overworld".to_string(), b)]
+        );
         assert_eq!(glue_boxes_decode(&glue_boxes_encode(&[b, t])), vec![b, t]);
     }
 
@@ -20393,10 +26000,16 @@ mod tests {
     fn a_player_over_a_turned_block_stands_on_it() {
         let blocks = [[2, 0, 0]];
         // not turned: the block is 2 east of the bearing, its top at 1
-        assert_eq!(over_top(&blocks, 0.0, [2.5 + 0.5, 1.0, 0.5], [0, 0, 0]), Some(1));
+        assert_eq!(
+            over_top(&blocks, 0.0, [2.5 + 0.5, 1.0, 0.5], [0, 0, 0]),
+            Some(1)
+        );
         assert_eq!(over_top(&blocks, 0.0, [0.5, 1.0, 0.5], [0, 0, 0]), None);
         // a quarter turn about the vertical axis carries it from east to north (negative z)
-        assert_eq!(over_top(&blocks, 90.0, [0.5, 1.0, -1.5], [0, 0, 0]), Some(1));
+        assert_eq!(
+            over_top(&blocks, 90.0, [0.5, 1.0, -1.5], [0, 0, 0]),
+            Some(1)
+        );
         // too far above, or below the top
         assert_eq!(over_top(&blocks, 0.0, [3.0, 4.0, 0.5], [0, 0, 0]), None);
         assert_eq!(over_top(&blocks, 0.0, [3.0, 0.2, 0.5], [0, 0, 0]), None);
@@ -20423,7 +26036,11 @@ mod tests {
         assert_eq!(actor_damage(0.0001), 2.0);
         assert_eq!(actor_damage(1000.0), 10.0);
         // a drill at the east side of a bearing, facing east, moving north when the contraption turns a little
-        let m = Moved { at: [3, 0, 0], name: DRILL_BLOCK.to_string(), props: vec![("facing".to_string(), "east".to_string())] };
+        let m = Moved {
+            at: [3, 0, 0],
+            name: DRILL_BLOCK.to_string(),
+            props: vec![("facing".to_string(), "east".to_string())],
+        };
         let look = actor_look(&m, [0, 64, 0], 1, 90.0, 85.0);
         assert!(look.is_some());
     }
@@ -20481,5 +26098,6185 @@ mod tests {
         assert_eq!(nearest_looking(0.0, 0.0), [0, 0, 1]);
         assert_eq!(nearest_looking(-90.0, 0.0), [1, 0, 0]);
         assert_eq!(nearest_looking(0.0, 90.0), [0, -1, 0]);
+    }
+}
+
+// ---- encased shafts and cogwheels, the speedometer and stressometer, the rotation speed controller,
+// the encased and smart fluid pipes, the creative fluid tank, the item vault and the creative crate ----
+
+const CTRL_BLOCK: &str = "create:rotation_speed_controller";
+const ENC_PIPE: &str = "create:encased_fluid_pipe";
+const SMART_PIPE: &str = "create:smart_fluid_pipe";
+const CREATIVE_TANK: &str = "create:creative_fluid_tank";
+const CREATIVE_CAP: i32 = 1_000_000;
+const VAULT_BLOCK: &str = "create:item_vault";
+const VAULT_BE: &str = "create:vault_be";
+const VAULT_SLOTS: usize = 20;
+const CRATE_BLOCK: &str = "create:creative_crate";
+const CRATE_BE: &str = "create:crate_be";
+// Create: the controller turns at 16 rpm until it is set, and is set from -256 to 256.
+const CTRL_STEPS: [i32; 18] = [
+    1, 2, 4, 8, 16, 32, 64, 128, 256, -256, -128, -64, -32, -16, -8, -4, -2, -1,
+];
+
+// The plain block and the casing of an encased shaft or cogwheel.
+fn encased_of(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "create:andesite_encased_shaft" => Some(("create:shaft", "create:andesite_casing")),
+        "create:brass_encased_shaft" => Some(("create:shaft", "create:brass_casing")),
+        "create:andesite_encased_cogwheel" => Some(("create:cogwheel", "create:andesite_casing")),
+        "create:brass_encased_cogwheel" => Some(("create:cogwheel", "create:brass_casing")),
+        "create:andesite_encased_large_cogwheel" => {
+            Some(("create:large_cogwheel", "create:andesite_casing"))
+        }
+        "create:brass_encased_large_cogwheel" => {
+            Some(("create:large_cogwheel", "create:brass_casing"))
+        }
+        _ => None,
+    }
+}
+
+// What a casing makes of the block it is used on.
+fn encase_target(name: &str, casing: &str) -> Option<&'static str> {
+    let andesite = casing == "create:andesite_casing";
+    match name {
+        "create:shaft" => Some(if andesite {
+            "create:andesite_encased_shaft"
+        } else {
+            "create:brass_encased_shaft"
+        }),
+        "create:cogwheel" => Some(if andesite {
+            "create:andesite_encased_cogwheel"
+        } else {
+            "create:brass_encased_cogwheel"
+        }),
+        "create:large_cogwheel" => Some(if andesite {
+            "create:andesite_encased_large_cogwheel"
+        } else {
+            "create:brass_encased_large_cogwheel"
+        }),
+        PIPE => Some(ENC_PIPE),
+        _ => None,
+    }
+}
+
+fn encased_cog(name: &str) -> bool {
+    matches!(
+        name,
+        "create:andesite_encased_cogwheel"
+            | "create:brass_encased_cogwheel"
+            | "create:andesite_encased_large_cogwheel"
+            | "create:brass_encased_large_cogwheel"
+    )
+}
+
+// The shaft axis of a speedometer or stressometer (DirectionalAxisKineticBlock): across its facing, the lower
+// of the two axes when axis_along_first is set.
+fn gauge_axis(front: [i32; 3], first: bool) -> usize {
+    let f = axis_of(front);
+    let mut across = (0..3).filter(|a| *a != f);
+    let low = across.next().unwrap_or(0);
+    let high = across.next().unwrap_or(0);
+    if first {
+        low
+    } else {
+        high
+    }
+}
+
+// Where the speedometer needle stands for a speed (SpeedGaugeBlockEntity.getDialTarget: medium 30, fast 100, max 256).
+fn speed_dial(speed: f32) -> f32 {
+    let s = speed.abs();
+    if s == 0.0 {
+        0.0
+    } else if s < 30.0 {
+        0.45 * (s / 30.0)
+    } else if s < 100.0 {
+        0.45 + 0.30 * ((s - 30.0) / 70.0)
+    } else {
+        0.75 + 0.375 * ((s - 100.0) / 156.0).min(1.0)
+    }
+}
+
+// Where the stressometer needle stands: the share of the capacity that is used, 1.125 when overstressed.
+fn stress_dial(load: i32, cap: i32, speed: f32) -> f32 {
+    if cap > 0 && load > cap {
+        1.125
+    } else if speed == 0.0 || cap <= 0 {
+        0.0
+    } else {
+        (load as f32 / cap as f32).clamp(0.0, 1.0)
+    }
+}
+
+// Sets a block and gives it the properties it had.
+fn encase(game: &mut Game<'_>, pos: [i32; 3], to: &str) -> bool {
+    let mut keep: Vec<(&'static str, String)> = Vec::new();
+    if to == ENC_PIPE || to == PIPE {
+        for d in DIRS.iter() {
+            let k = dir_name(*d);
+            if let Some(v) = game.native_block_property(pos, k) {
+                keep.push((k, v.to_string()));
+            }
+        }
+    } else if let Some(v) = game.native_block_property(pos, "axis") {
+        keep.push(("axis", v.to_string()));
+    }
+    let Some(st) = game.pack.assets.registry.default_state(to) else {
+        return false;
+    };
+    let dim = game.dim.id().to_string();
+    if !game.native_set_block(&dim, pos, st, 3) {
+        return false;
+    }
+    for (k, v) in keep.iter() {
+        game.native_set_block_property(pos, k, v);
+    }
+    if to.contains("cogwheel") {
+        // a shaft end of a neighbour that faces the new casing is joined with a shaft of its own
+        let axis = game
+            .native_block_property(pos, "axis")
+            .and_then(|v| parse_axis(&v.to_string()))
+            .unwrap_or(1);
+        for sgn in [1, -1] {
+            let mut d = [0; 3];
+            d[axis] = sgn;
+            let joined = match node_at(game, add3(pos, d)) {
+                Some(n) => n.has_end(neg(d)),
+                None => false,
+            };
+            if joined {
+                game.native_set_block_property(
+                    pos,
+                    if sgn > 0 { "top_shaft" } else { "bottom_shaft" },
+                    "true",
+                );
+            }
+        }
+    }
+    true
+}
+
+// A sneaking wrench takes the casing off an encased shaft, cogwheel or pipe and hands it back.
+fn decase(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
+    let (plain, casing) = match encased_of(name) {
+        Some(x) => x,
+        None if name == ENC_PIPE => (PIPE, "create:andesite_casing"),
+        None => return false,
+    };
+    if !encase(game, pos, plain) {
+        return false;
+    }
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 1.0,
+        f64::from(pos[2]) + 0.5,
+    ];
+    game.spawn_item(stack_of(casing, 1), at, [0.0, 0.1, 0.0], 10);
+    true
+}
+
+// Clicks on the new blocks. True when the click is answered here.
+fn extras_click(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    held: &Option<String>,
+    name: &str,
+    canceled: &mut bool,
+) -> bool {
+    let held_s = held.as_deref();
+    if let Some(item) = held_s {
+        if item == "create:andesite_casing" || item == "create:brass_casing" {
+            if let Some(to) = encase_target(name, item) {
+                if fresh_click(game, pos) && encase(game, pos, to) {
+                    take_held(game, 1);
+                    sfx(game, "minecraft:block.copper.place", pos, 0.6, 1.0);
+                }
+                *canceled = true;
+                return true;
+            }
+        }
+        // a shaft pushed into a metal girder
+        if item == "create:shaft" && name == "create:metal_girder" {
+            if fresh_click(game, pos) {
+                let get = |g: &Game<'_>, k: &str| {
+                    g.native_block_property(pos, k)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                };
+                let (x, z, top, bottom) = (
+                    get(game, "x"),
+                    get(game, "z"),
+                    get(game, "top"),
+                    get(game, "bottom"),
+                );
+                if x == "true" || z == "true" {
+                    let Some(st) = game
+                        .pack
+                        .assets
+                        .registry
+                        .default_state("create:metal_girder_encased_shaft")
+                    else {
+                        return true;
+                    };
+                    let dim = game.dim.id().to_string();
+                    if game.native_set_block(&dim, pos, st, 3) {
+                        game.native_set_block_property(
+                            pos,
+                            "axis",
+                            if x == "true" && z != "true" { "x" } else { "z" },
+                        );
+                        game.native_set_block_property(
+                            pos,
+                            "top",
+                            if top == "false" { "false" } else { "true" },
+                        );
+                        game.native_set_block_property(
+                            pos,
+                            "bottom",
+                            if bottom == "false" { "false" } else { "true" },
+                        );
+                        take_held(game, 1);
+                    }
+                }
+            }
+            *canceled = true;
+            return true;
+        }
+    }
+    if name == LECTERN_CTRL {
+        return lectern_click(game, pos, canceled);
+    }
+    if name == LINK_BLOCK && held_s == Some(CONTROLLER) {
+        return false;
+    }
+    if name == LINK_BLOCK {
+        return link_click(game, pos, held_s, canceled);
+    }
+    if name == ANALOG_LEVER && held_s != Some("create:wrench") {
+        if fresh_click(game, pos) {
+            let back = sneaking(game);
+            let now = game
+                .native_block_property(pos, "power")
+                .and_then(|v| v.to_string().parse::<i32>().ok())
+                .unwrap_or(0);
+            let next = (now + if back { -1 } else { 1 }).clamp(0, 15);
+            if next != now {
+                game.native_set_block_property(pos, "power", &next.to_string());
+                let dim = game.dim.id().to_string();
+                let _ = game.native_update_signal_neighbors(&dim, pos);
+            }
+            sfx(
+                game,
+                "minecraft:block.lever.click",
+                pos,
+                0.3,
+                0.5 + 0.1 * next as f32 / 15.0 * 5.0,
+            );
+        }
+        *canceled = true;
+        return true;
+    }
+    if name == "create:item_hatch" && held_s != Some("create:wrench") {
+        if fresh_click(game, pos) {
+            let open = game
+                .native_block_property(pos, "open")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            game.native_set_block_property(pos, "open", if open { "false" } else { "true" });
+            sfx(
+                game,
+                if open {
+                    "minecraft:block.iron_trapdoor.close"
+                } else {
+                    "minecraft:block.iron_trapdoor.open"
+                },
+                pos,
+                0.5,
+                1.2,
+            );
+        }
+        *canceled = true;
+        return true;
+    }
+    if held_s == Some("create:wrench") {
+        if encased_of(name).is_some() || name == ENC_PIPE {
+            if sneaking(game) {
+                if fresh_click(game, pos) && decase(game, pos, name) {
+                    sfx(game, "minecraft:block.anvil.place", pos, 0.5, 1.2);
+                }
+                *canceled = true;
+                return true;
+            }
+        }
+        // a wrench on the end of an encased cogwheel puts a shaft there or takes it away
+        if encased_cog(name) && !sneaking(game) {
+            let axis = game
+                .native_block_property(pos, "axis")
+                .and_then(|v| parse_axis(&v.to_string()))
+                .unwrap_or(1);
+            if let Some(face) = click_face(game, pos) {
+                if axis_of(face) == axis {
+                    if fresh_click(game, pos) {
+                        let key = if face[axis] > 0 {
+                            "top_shaft"
+                        } else {
+                            "bottom_shaft"
+                        };
+                        let now = game
+                            .native_block_property(pos, key)
+                            .map(|v| v == "true")
+                            .unwrap_or(false);
+                        game.native_set_block_property(
+                            pos,
+                            key,
+                            if now { "false" } else { "true" },
+                        );
+                        sfx(game, "minecraft:block.copper.hit", pos, 0.5, 1.2);
+                    }
+                    *canceled = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if name == CTRL_BLOCK && held_s.is_none() {
+        if fresh_click(game, pos) {
+            let back = sneaking(game);
+            let now = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "rpm", 16))
+                .unwrap_or(16);
+            let at = CTRL_STEPS.iter().position(|v| *v == now).unwrap_or(4);
+            let n = CTRL_STEPS.len();
+            let next = CTRL_STEPS[if back { (at + n - 1) % n } else { (at + 1) % n }];
+            let _ =
+                game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "rpm", next));
+            game.native_block_entity_sync(pos);
+            say(
+                game,
+                &("Create: rotation speed controller set to ".to_string()
+                    + &next.to_string()
+                    + " rpm"),
+            );
+        }
+        *canceled = true;
+        return true;
+    }
+    if name == CREATIVE_TANK {
+        if let Some(fl) = held_s.and_then(bucket_fluid) {
+            if fresh_click(game, pos) {
+                let fl = fl.to_string();
+                let _ = game.native_with_mod_block_entity(pos, move |e| {
+                    fluid_put(&mut e.nbt, &fl, CREATIVE_CAP)
+                });
+                game.native_block_entity_sync(pos);
+                say(
+                    game,
+                    "Create: the creative fluid tank now holds an endless supply",
+                );
+            }
+            *canceled = true;
+            return true;
+        }
+        if held_s == Some("minecraft:bucket") {
+            if fresh_click(game, pos) {
+                let fl = game
+                    .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "fl"))
+                    .unwrap_or_default();
+                if let Some(full) = fluid_bucket(fl.trim_start_matches("minecraft:")) {
+                    game.consume_held();
+                    give_item(game, pos, full);
+                }
+            }
+            *canceled = true;
+            return true;
+        }
+        if held_s.is_none() {
+            if fresh_click(game, pos) {
+                let fl = game
+                    .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "fl"))
+                    .unwrap_or_default();
+                let what = if fl.is_empty() {
+                    "empty (use a bucket on it)".to_string()
+                } else {
+                    fluid_title(&fl).to_string() + ", endless"
+                };
+                say(game, &("Create: creative fluid tank: ".to_string() + &what));
+            }
+            *canceled = true;
+            return true;
+        }
+        return false;
+    }
+    if name == CRATE_BLOCK {
+        if let Some(item) = held_s {
+            if fresh_click(game, pos) {
+                let item = item.to_string();
+                let shown = item.clone();
+                let _ = game.native_with_mod_block_entity(pos, move |e| {
+                    e.nbt.insert(
+                        JavaString::from("sup"),
+                        Tag::String(JavaString::from(item.as_str())),
+                    );
+                });
+                say(
+                    game,
+                    &("Create: the creative crate now supplies ".to_string() + &shown),
+                );
+            }
+            *canceled = true;
+            return true;
+        }
+        if sneaking(game) {
+            if fresh_click(game, pos) {
+                let _ = game.native_with_mod_block_entity(pos, |e| {
+                    e.nbt.remove(&JavaString::from("sup"));
+                    for s in e.items.iter_mut() {
+                        *s = None;
+                    }
+                });
+                say(game, "Create: the creative crate is empty again");
+            }
+            *canceled = true;
+            return true;
+        }
+        if fresh_click(game, pos) {
+            let sup = game
+                .native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "sup"))
+                .unwrap_or_default();
+            say(
+                game,
+                &("Create: creative crate supplies ".to_string()
+                    + if sup.is_empty() {
+                        "nothing (click it with an item)"
+                    } else {
+                        sup.as_str()
+                    }),
+            );
+        }
+        *canceled = true;
+        return true;
+    }
+    false
+}
+
+// The creative crate refills its slot with the item it was set to.
+fn crate_tick(entity: &mut ModBlockEntity) {
+    let sup = get_text(&entity.nbt, "sup");
+    if entity.items.is_empty() {
+        entity.items.resize(1, None);
+    }
+    if sup.is_empty() {
+        entity.items[0] = None;
+        return;
+    }
+    let full = match entity.items[0].as_ref() {
+        Some(s) => &*s.item == sup.as_str() && s.count >= 16,
+        None => false,
+    };
+    if !full {
+        entity.items[0] = Some(stack_of(&sup, 16));
+    }
+}
+
+// The creative fluid tank keeps what it holds topped up, and joins the tanks above and below it in looks.
+fn creative_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
+    let mut changed = false;
+    let fl = get_text(nbt, "fl");
+    if !fl.is_empty() && get_int(nbt, "fa", 0) < CREATIVE_CAP {
+        fluid_put(nbt, &fl, CREATIVE_CAP);
+        changed = true;
+    }
+    for (key, d) in [("top", [0, 1, 0]), ("bottom", [0, -1, 0])] {
+        let want = if game.native_block(add3(pos, d)) == CREATIVE_TANK {
+            "false"
+        } else {
+            "true"
+        };
+        let same = game
+            .native_block_property(pos, key)
+            .map(|v| v == want)
+            .unwrap_or(true);
+        if !same {
+            game.native_set_block_property(pos, key, want);
+        }
+    }
+    changed
+}
+
+// The axis a smart fluid pipe passes fluid along.
+fn smart_axis(game: &Game<'_>, p: [i32; 3]) -> Option<usize> {
+    let face = game.native_block_property(p, "face")?.to_string();
+    if face == "wall" {
+        Some(1)
+    } else {
+        game.native_block_property(p, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+            .map(axis_of)
+    }
+}
+
+// An encased shaft turns like a shaft; an encased cogwheel is a shaftless cog with a half shaft out of each end that has one.
+fn encased_cog_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    block: &str,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(a) = game.native_block_state_property(state, "axis") else {
+        return;
+    };
+    let Some(axis) = parse_axis(&a.to_string()) else {
+        return;
+    };
+    let speed = f64::from(get_f32(&entity.nbt, "speed"));
+    let large = block.contains("large");
+    let t = draw.game_time as f64 + f64::from(draw.partial);
+    let degrees = (speed * 0.3 * t) % 360.0;
+    let across: i32 = (0..3).filter(|i| *i != axis).map(|i| pos[i]).sum();
+    let mut offset = if large { 11.25 } else { 0.0 };
+    if across % 2 == 0 {
+        offset = 22.5;
+    }
+    let mut about = [0.0f32; 3];
+    about[axis] = 1.0;
+    draw.push();
+    draw.rotate_about(about, degrees as f32 + offset, [0.5, 0.5, 0.5]);
+    let part = if large {
+        "create:large_cogwheel_shaftless_part"
+    } else {
+        "create:cogwheel_shaftless_part"
+    };
+    game.native_draw_block(draw, part, &[("axis", axis_char(axis))]);
+    draw.pop();
+    for (key, sgn) in [("top_shaft", 1), ("bottom_shaft", -1)] {
+        let on = game
+            .native_block_state_property(state, key)
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false);
+        if on {
+            let mut d = [0; 3];
+            d[axis] = sgn;
+            half_shaft(game, pos, d, speed, draw);
+        }
+    }
+    if speed == 0.0 {
+        draw.keep();
+    }
+}
+
+// The needle of a gauge eases towards its target, as Create chases it (the drawing side keeps the value).
+static GAUGE_DIAL: Mutex<Option<HashMap<[i32; 3], (f32, f64)>>> = Mutex::new(None);
+
+fn gauge_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    block: &str,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(f) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
+    let Some(front) = parse_dir(&f.to_string()) else {
+        return;
+    };
+    let first = game
+        .native_block_state_property(state, "axis_along_first")
+        .map(|v| v.to_string() == "true")
+        .unwrap_or(false);
+    let axis = gauge_axis(front, first);
+    let speed = f64::from(get_f32(&entity.nbt, "speed"));
+    through_shaft(game, pos, axis, speed, draw);
+    let stress = block == "create:stressometer";
+    let target = if stress {
+        stress_dial(
+            get_int(&entity.nbt, "load", 0),
+            get_int(&entity.nbt, "cap", 0),
+            speed as f32,
+        )
+    } else {
+        speed_dial(speed as f32)
+    };
+    let now = draw.game_time as f64 + f64::from(draw.partial);
+    let mut dial = target;
+    if let Ok(mut g) = GAUGE_DIAL.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        let (value, at) = map.get(&pos).copied().unwrap_or((target, now));
+        let dt = (now - at).clamp(0.0, 20.0) as f32;
+        dial = value + (target - value) * (1.0 - 0.9f32.powf(dt));
+        map.insert(pos, (dial, now));
+    }
+    for d in [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]] {
+        // GaugeBlock.shouldRenderHeadOnFace
+        if d == neg(front) || axis_of(d) == axis || (axis == 1 && d != front) {
+            continue;
+        }
+        let nb = game.native_block(add3(pos, d)).to_string();
+        if !face_open(&nb) {
+            continue;
+        }
+        let dn = dir_name(d);
+        game.native_draw_block(
+            draw,
+            "create:gauge_head_part",
+            &[
+                ("facing", dn),
+                ("kind", if stress { "stress" } else { "speed" }),
+            ],
+        );
+        let pivot = match d {
+            [1, 0, 0] => [0.5, 0.359375, 0.359375],
+            [0, 0, 1] => [0.640625, 0.359375, 0.5],
+            [-1, 0, 0] => [0.5, 0.359375, 0.640625],
+            _ => [0.359375, 0.359375, 0.5],
+        };
+        draw.push();
+        draw.rotate_about([d[0] as f32, 0.0, d[2] as f32], 90.0 * dial, pivot);
+        game.native_draw_block(draw, "create:gauge_dial_part", &[("facing", dn)]);
+        draw.pop();
+    }
+}
+
+// The rotation speed controller: its shaft turns, and a bracket shows when a large cogwheel sits on it.
+fn ctrl_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(a) = game.native_block_state_property(state, "axis") else {
+        return;
+    };
+    let a = a.to_string();
+    let Some(axis) = parse_axis(&a) else { return };
+    let speed = f64::from(get_f32(&entity.nbt, "speed"));
+    through_shaft(game, pos, axis, speed, draw);
+    let above = game.native_block(add3(pos, [0, 1, 0])).to_string();
+    if matches!(kind_of(&above), Some(Kind::LargeCogwheel)) {
+        game.native_draw_block(
+            draw,
+            "create:speed_controller_bracket_part",
+            &[("axis", a.as_str())],
+        );
+    }
+    if speed == 0.0 {
+        draw.keep();
+    }
+}
+
+// The creative fluid tank: its fluid fills it to the top.
+fn creative_tank_submit(
+    game: &Game<'_>,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let fl = get_text(&entity.nbt, "fl");
+    if fl.is_empty() || get_int(&entity.nbt, "fa", 0) <= 0 {
+        return;
+    }
+    let has = |k: &str| {
+        game.native_block_state_property(state, k)
+            .map(|v| v.to_string() == "true")
+            .unwrap_or(false)
+    };
+    let mut ext = 0;
+    if has("bottom") {
+        ext |= 16;
+    }
+    if has("top") {
+        ext |= 32;
+    }
+    let ext = ext.to_string();
+    game.native_draw_block(
+        draw,
+        "create:fluid_level_part",
+        &[
+            ("ext", ext.as_str()),
+            ("fluid", fl.as_str()),
+            ("level", "8"),
+        ],
+    );
+}
+
+// ==== round 2: analog lever redstone, vault pooling, item hatch, gauge faces, stress readout ====
+
+const ANALOG_LEVER: &str = "create:analog_lever";
+const ANALOG_BE: &str = "create:analog_be";
+
+// Direction a lever sits against (AttachFace + facing), as a unit vector.
+fn lever_connected(face: &str, facing: Option<[i32; 3]>) -> [i32; 3] {
+    match face {
+        "floor" => [0, 1, 0],
+        "ceiling" => [0, -1, 0],
+        _ => facing.unwrap_or([0, 0, 1]),
+    }
+}
+
+// AnalogLeverBlock.getSignal / getDirectSignal. The engine hands over the face of the lever that touches the reader.
+pub fn block_signal(
+    level: &GameLevel<'_>,
+    state: BlockStateId,
+    face: Direction,
+    direct: bool,
+    signal: &mut i32,
+) {
+    let block = level.facts.get(state).name.to_string();
+    if block == LINK_BLOCK {
+        let Some(s) = level.registry.state(state) else {
+            return;
+        };
+        if s.properties
+            .get("receiver")
+            .map(|v| v.to_string())
+            .as_deref()
+            != Some("true")
+        {
+            return;
+        }
+        let power = s
+            .properties
+            .get("power")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(0, 15);
+        if !direct {
+            *signal = power;
+        } else if let Some(f) = s.properties.get("facing").and_then(|v| parse_dir(v)) {
+            *signal = if face.normal() == neg(f) { power } else { 0 };
+        }
+        return;
+    }
+    if block != ANALOG_LEVER {
+        return;
+    }
+    let Some(s) = level.registry.state(state) else {
+        return;
+    };
+    let power = s
+        .properties
+        .get("power")
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0)
+        .clamp(0, 15);
+    if !direct {
+        *signal = power;
+        return;
+    }
+    let kind = s
+        .properties
+        .get("face")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let facing = s.properties.get("facing").and_then(|v| parse_dir(v));
+    let connected = lever_connected(&kind, facing);
+    *signal = if face.normal() == neg(connected) {
+        power
+    } else {
+        0
+    };
+}
+
+pub fn is_signal_source(level: &GameLevel<'_>, state: BlockStateId, source: &mut bool) {
+    let block = level.facts.get(state).name.to_string();
+    if block == ANALOG_LEVER {
+        *source = true;
+    } else if block == LINK_BLOCK {
+        if let Some(s) = level.registry.state(state) {
+            *source = s
+                .properties
+                .get("receiver")
+                .map(|v| v.to_string())
+                .as_deref()
+                == Some("true");
+        }
+    }
+}
+
+// MC blockstate rotation: x first, then y (degrees, clockwise seen from above).
+fn mc_rot(v: [f32; 3], tx: f32, ty: f32) -> [f32; 3] {
+    let (s, c) = tx.to_radians().sin_cos();
+    let v = [v[0], v[1] * c + v[2] * s, -v[1] * s + v[2] * c];
+    let (s, c) = ty.to_radians().sin_cos();
+    [v[0] * c - v[2] * s, v[1], v[0] * s + v[2] * c]
+}
+
+// The handle swings from -45 to +45 degrees across the 16 power levels (AnalogLeverRenderer).
+fn analog_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, draw: &mut BlockEntityDraw) {
+    let Some(face) = game
+        .native_block_state_property(state, "face")
+        .map(|v| v.to_string())
+    else {
+        return;
+    };
+    let Some(facing) = game
+        .native_block_state_property(state, "facing")
+        .map(|v| v.to_string())
+    else {
+        return;
+    };
+    let power: f32 = game
+        .native_block_state_property(state, "power")
+        .and_then(|v| v.to_string().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let target = power.clamp(0.0, 15.0) / 15.0;
+    let now = draw.game_time as f64 + f64::from(draw.partial);
+    let mut shown = target;
+    if let Ok(mut g) = GAUGE_DIAL.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        let (value, at) = map.get(&pos).copied().unwrap_or((target, now));
+        let dt = (now - at).clamp(0.0, 20.0) as f32;
+        shown = value + (target - value) * (1.0 - 0.8f32.powf(dt));
+        map.insert(pos, (shown, now));
+    }
+    let (tx, ty) = match (face.as_str(), facing.as_str()) {
+        ("ceiling", "east") => (180.0, 270.0),
+        ("ceiling", "north") => (180.0, 180.0),
+        ("ceiling", "south") => (180.0, 0.0),
+        ("ceiling", "west") => (180.0, 90.0),
+        ("wall", "east") => (90.0, 90.0),
+        ("wall", "north") => (90.0, 0.0),
+        ("wall", "south") => (90.0, 180.0),
+        ("wall", "west") => (90.0, 270.0),
+        (_, "east") => (0.0, 90.0),
+        (_, "south") => (0.0, 180.0),
+        (_, "west") => (0.0, 270.0),
+        _ => (0.0, 0.0),
+    };
+    let axis = mc_rot([1.0, 0.0, 0.0], tx, ty);
+    let off = mc_rot([0.0, 0.0625 - 0.5, 0.0], tx, ty);
+    let pivot = [0.5 + off[0], 0.5 + off[1], 0.5 + off[2]];
+    draw.push();
+    draw.rotate_about(axis, 90.0 * shown, pivot);
+    game.native_draw_block(
+        draw,
+        "create:analog_lever_handle_part",
+        &[("face", face.as_str()), ("facing", facing.as_str())],
+    );
+    draw.pop();
+}
+
+// Neighbours a gauge head may be drawn against: everything that is not a full opaque block (Block.shouldRenderFace).
+fn face_open(name: &str) -> bool {
+    let n = name.rsplit(':').next().unwrap_or(name);
+    if n.ends_with("air") || n == "water" || n == "lava" {
+        return true;
+    }
+    const OPEN: &[&str] = &[
+        "glass",
+        "pane",
+        "slab",
+        "stairs",
+        "fence",
+        "wall",
+        "door",
+        "trapdoor",
+        "torch",
+        "lantern",
+        "chain",
+        "rail",
+        "carpet",
+        "button",
+        "lever",
+        "sign",
+        "grass",
+        "flower",
+        "fern",
+        "bush",
+        "sapling",
+        "vine",
+        "web",
+        "ladder",
+        "bars",
+        "shaft",
+        "cogwheel",
+        "pipe",
+        "speedometer",
+        "stressometer",
+        "chute",
+        "funnel",
+        "tunnel",
+        "belt",
+        "depot",
+        "pole",
+        "girder",
+        "candle",
+        "skull",
+        "banner",
+        "pressure_plate",
+        "bed",
+        "gauge",
+    ];
+    OPEN.iter().any(|p| n.contains(p))
+}
+
+// Overstress shows on the gauges of the dead network: a block that stands still next to an overstressed source (or next to a
+// block that learnt it) takes the source's load and capacity. Returns (hops, load, cap).
+fn over_near(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Option<(i32, i32, i32)> {
+    let mut best: Option<(i32, i32, i32)> = None;
+    for d in offsets(me) {
+        let p = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+        let Some(nb) = node_at(game, p) else { continue };
+        if link(me, d, &nb).is_none() {
+            continue;
+        }
+        let got = game.native_with_mod_block_entity(p, |e| {
+            if e.id != BE_ID {
+                return None;
+            }
+            let (over, ovh) = (get_int(&e.nbt, "over", 0), get_int(&e.nbt, "ovh", 0));
+            let (load, cap) = (get_int(&e.nbt, "load", 0), get_int(&e.nbt, "cap", 0));
+            if over == 1 {
+                Some((1, load, cap))
+            } else if ovh > 0 && ovh < 64 {
+                Some((ovh + 1, load, cap))
+            } else {
+                None
+            }
+        });
+        if let Some(Some(c)) = got {
+            if best.map_or(true, |b| c.0 < b.0) {
+                best = Some(c);
+            }
+        }
+    }
+    best
+}
+
+// Vaults that touch (same axis) even out what they hold, one stack at a time, so a block of them acts like one big chest
+// for funnels and arms: any of them still has items to give while the group has some, and has room while the group has.
+fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(4)
+        != 0
+    {
+        return;
+    }
+    if entity.items.len() < VAULT_SLOTS {
+        entity.items.resize(VAULT_SLOTS, None);
+    }
+    let axis = game
+        .native_block_property(pos, "axis")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let mine = entity.items.iter().filter(|s| s.is_some()).count();
+    if mine == 0 {
+        return;
+    }
+    for d in DIRS.iter() {
+        let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+        if game.native_block(q) != VAULT_BLOCK {
+            continue;
+        }
+        if game
+            .native_block_property(q, "axis")
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            != axis
+        {
+            continue;
+        }
+        let theirs = game
+            .native_with_mod_block_entity(q, |e| {
+                if e.items.len() < VAULT_SLOTS {
+                    e.items.resize(VAULT_SLOTS, None);
+                }
+                e.items.iter().filter(|s| s.is_some()).count()
+            })
+            .unwrap_or(VAULT_SLOTS);
+        if mine <= theirs + 1 {
+            continue;
+        }
+        let Some(from) = entity.items.iter().rposition(|s| s.is_some()) else {
+            return;
+        };
+        let Some(stack) = entity.items[from].clone() else {
+            return;
+        };
+        let had = stack.count;
+        let left = game
+            .native_with_mod_block_entity(q, move |e| {
+                let mut stack = stack;
+                for slot in e.items.iter_mut() {
+                    if let Some(have) = slot.as_mut() {
+                        if have.item == stack.item
+                            && have.damage == stack.damage
+                            && have.extra.is_none()
+                            && stack.extra.is_none()
+                            && have.count < 64
+                        {
+                            let put = (64 - have.count).min(stack.count);
+                            have.count += put;
+                            stack.count -= put;
+                            if stack.count == 0 {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                for slot in e.items.iter_mut() {
+                    if slot.is_none() {
+                        *slot = Some(stack);
+                        return 0;
+                    }
+                }
+                stack.count
+            })
+            .unwrap_or(u32::MAX);
+        if left == 0 {
+            entity.items[from] = None;
+            return;
+        }
+        if left < had {
+            if let Some(s) = entity.items[from].as_mut() {
+                s.count = left;
+            }
+            return;
+        }
+    }
+}
+
+// ==== round 3: contraption controls ====
+// In Create you right-click the controls on a moving contraption and every actor that can be switched off (drill, saw,
+// harvester) stops, or starts again. The carried blocks are not in the world here, so the click is found by looking
+// along the crosshair for a carried controls block of a bearing that is on screen.
+const CONTROLS_BLOCK: &str = "create:contraption_controls";
+const CONTROLS_REACH: f64 = 5.0;
+
+fn controls_aimed(game: &Game<'_>) -> Option<[i32; 3]> {
+    let (o, d) = game.aim()?;
+    let g = SHOWN.lock().ok()?;
+    let map = g.as_ref()?;
+    let mut best: Option<(f64, [i32; 3])> = None;
+    for (bpos, s) in map.iter() {
+        if s.fresh <= 0 {
+            continue;
+        }
+        for m in s.blocks.iter() {
+            if m.name != CONTROLS_BLOCK {
+                continue;
+            }
+            let local = [f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])];
+            let v = rot_about(local, s.axis, s.angle);
+            let c = [
+                f64::from(bpos[0]) + 0.5 + v[0],
+                f64::from(bpos[1]) + 0.5 + v[1],
+                f64::from(bpos[2]) + 0.5 + v[2],
+            ];
+            let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+            let t = rel[0] * d[0] + rel[1] * d[1] + rel[2] * d[2];
+            if t <= 0.0 || t > CONTROLS_REACH {
+                continue;
+            }
+            let off = [rel[0] - d[0] * t, rel[1] - d[1] * t, rel[2] - d[2] * t];
+            if off[0] * off[0] + off[1] * off[1] + off[2] * off[2] > 0.55 * 0.55 {
+                continue;
+            }
+            if best.map_or(true, |b| t < b.0) {
+                best = Some((t, *bpos));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
+    if !pressed || key != "key.mouse.right" || game.serving.is_none() {
+        return;
+    }
+    let Some(bpos) = controls_aimed(game) else {
+        return;
+    };
+    let now = game
+        .native_with_mod_block_entity(bpos, |e| {
+            let off = get_int(&e.nbt, "dis", 0) == 0;
+            put_int(&mut e.nbt, "dis", i32::from(off));
+            off
+        })
+        .unwrap_or(false);
+    game.native_block_entity_sync(bpos);
+    sfx(
+        game,
+        "minecraft:block.lever.click",
+        bpos,
+        0.5,
+        if now { 0.6 } else { 0.8 },
+    );
+    if let Some(me) = node_at(game, bpos) {
+        bearing_said(
+            game,
+            &me,
+            if now {
+                "actors stopped"
+            } else {
+                "actors running"
+            },
+        );
+    }
+}
+
+// ==== round 4: portable fluid interface ====
+// The interface of the world is a small tank that shows the fluid of the tanks of a contraption that docks at it: what
+// pipes put into it goes on into the carried tanks, and what they take out of it is taken from them. It keeps at most
+// PFI_SHOW of the carried fluid in itself, so there is room both to fill and to drain.
+const PFI_BLOCK: &str = "create:portable_fluid_interface";
+const PFI_CAP: i32 = 8000;
+const PFI_SHOW: i32 = 4000;
+
+struct PfiLink {
+    s: [i32; 3],
+    last: i32,
+    miss: i32,
+}
+
+static PFI_LINKS: Mutex<Option<HashMap<([i32; 3], usize), PfiLink>>> = Mutex::new(None);
+
+fn pfi_read(tag: &Tag) -> Option<(String, i32)> {
+    use horizon_client::containers::BlockEntity;
+    let (_, be) = horizon_client::save::decode_block_entity(tag)?;
+    match be {
+        BlockEntity::Mod(m) => {
+            let m = *m;
+            Some((get_text(&m.nbt, "fl"), get_int(&m.nbt, "fa", 0)))
+        }
+        _ => None,
+    }
+}
+
+fn pfi_write(tag: &Tag, name: &str, fluid: &str, amount: i32) -> Option<Tag> {
+    use horizon_client::containers::BlockEntity;
+    let (p, be) = horizon_client::save::decode_block_entity(tag)?;
+    match be {
+        BlockEntity::Mod(m) => {
+            let mut m = *m;
+            fluid_put(&mut m.nbt, fluid, amount);
+            Some(horizon_client::save::encode_block_entity(
+                p,
+                &BlockEntity::Mod(Box::new(m)),
+                name,
+            ))
+        }
+        _ => None,
+    }
+}
+
+// The tanks a contraption carries, in the order carried: place in the list, fluid, amount.
+fn pfi_tanks(bes: &Compound, list: &[Moved]) -> Vec<(usize, String, i32)> {
+    let mut out = Vec::new();
+    for (i, m) in list.iter().enumerate() {
+        if m.name != TANK {
+            continue;
+        }
+        if let Some(tag) = bes.get(&JavaString::from(i.to_string().as_str())) {
+            if let Some((f, a)) = pfi_read(tag) {
+                out.push((i, f, a));
+            }
+        }
+    }
+    out
+}
+
+fn pfi_clear(game: &mut Game<'_>, s: [i32; 3]) {
+    let _ = game.native_with_mod_block_entity(s, |e| fluid_put(&mut e.nbt, "", 0));
+    game.native_block_entity_sync(s);
+}
+
+// Makes the interface and the carried tanks equal once more. Returns whether the tanks changed.
+fn pfi_sync(game: &mut Game<'_>, link: &mut PfiLink, bes: &mut Compound, list: &[Moved]) -> bool {
+    let tanks = pfi_tanks(bes, list);
+    if tanks.is_empty() {
+        return false;
+    }
+    let Some((pf, pa)) = game.native_with_mod_block_entity(link.s, |e| {
+        (get_text(&e.nbt, "fl"), get_int(&e.nbt, "fa", 0))
+    }) else {
+        return false;
+    };
+    let before: Vec<i32> = tanks.iter().map(|t| t.2).collect();
+    let mut amounts = before.clone();
+    let mut fluid = tanks
+        .iter()
+        .find(|t| t.2 > 0)
+        .map(|t| t.1.clone())
+        .unwrap_or_default();
+    let d = pa - link.last;
+    if d > 0 && (fluid.is_empty() || fluid == pf) {
+        let mut left = d;
+        for a in amounts.iter_mut() {
+            let add = (TANK_CAP - *a).max(0).min(left);
+            *a += add;
+            left -= add;
+            if left == 0 {
+                break;
+            }
+        }
+        if left < d {
+            fluid = pf;
+        }
+    } else if d < 0 {
+        let mut left = -d;
+        for a in amounts.iter_mut().rev() {
+            let t = (*a).min(left);
+            *a -= t;
+            left -= t;
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    let total: i32 = amounts.iter().sum();
+    if total == 0 {
+        fluid.clear();
+    }
+    let show = total.min(PFI_SHOW);
+    let mut moved = false;
+    for (k, t) in tanks.iter().enumerate() {
+        let f = if amounts[k] > 0 { fluid.as_str() } else { "" };
+        if amounts[k] != before[k] || (amounts[k] > 0 && t.1 != fluid) {
+            let key = JavaString::from(t.0.to_string().as_str());
+            let name = list[t.0].name.clone();
+            let changed = bes
+                .get(&key)
+                .and_then(|tag| pfi_write(tag, &name, f, amounts[k]));
+            if let Some(tag) = changed {
+                bes.insert(key, tag);
+                moved = true;
+            }
+        }
+    }
+    let shown = fluid.clone();
+    let _ = game.native_with_mod_block_entity(link.s, move |e| fluid_put(&mut e.nbt, &shown, show));
+    if show != pa || show != link.last {
+        game.native_block_entity_sync(link.s);
+    }
+    link.last = show;
+    moved
+}
+
+// The interface of the world that a carried one meets, in the way of psi_find.
+fn pfi_find(game: &mut Game<'_>, centre: [f64; 3], face: [f64; 3]) -> Option<[i32; 3]> {
+    let mut d = [0i32; 3];
+    let mut best = 0.0f64;
+    let mut axis = 0usize;
+    for a in 0..3 {
+        if face[a].abs() > best {
+            best = face[a].abs();
+            axis = a;
+        }
+    }
+    d[axis] = if face[axis] < 0.0 { -1 } else { 1 };
+    let off = [
+        face[0] - f64::from(d[0]),
+        face[1] - f64::from(d[1]),
+        face[2] - f64::from(d[2]),
+    ];
+    if (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt() > 0.5 {
+        return None;
+    }
+    let look = [
+        centre[0] + face[0] * PSI_LOOK,
+        centre[1] + face[1] * PSI_LOOK,
+        centre[2] + face[2] * PSI_LOOK,
+    ];
+    let p = [
+        look[0].floor() as i32,
+        look[1].floor() as i32,
+        look[2].floor() as i32,
+    ];
+    for i in 0..2 {
+        let q = [p[0] + d[0] * i, p[1] + d[1] * i, p[2] + d[2] * i];
+        if game.native_block(q) != PFI_BLOCK {
+            continue;
+        }
+        let back = game
+            .native_block_property(q, "facing")
+            .and_then(|v| parse_dir(&v));
+        if back == Some(neg(d)) {
+            let dim = game.dim.id().to_string();
+            if game.native_neighbor_signal(&dim, q) > 0 {
+                return None;
+            }
+            let along = ((f64::from(q[0]) + 0.5 - centre[0]) * f64::from(d[0])
+                + (f64::from(q[1]) + 0.5 - centre[1]) * f64::from(d[1])
+                + (f64::from(q[2]) + 0.5 - centre[2]) * f64::from(d[2]))
+            .abs();
+            let gap = ((along - 1.0).clamp(0.0, 2.0) * 100.0).round() as i32;
+            let _ = game.native_with_mod_block_entity(q, move |e| put_int(&mut e.nbt, "dstq", gap));
+            return Some(q);
+        }
+    }
+    None
+}
+
+fn pfi_take(bpos: [i32; 3]) -> Vec<(usize, PfiLink)> {
+    let mut mine = Vec::new();
+    if let Ok(mut g) = PFI_LINKS.lock() {
+        if let Some(map) = g.as_mut() {
+            let keys: Vec<([i32; 3], usize)> =
+                map.keys().filter(|k| k.0 == bpos).copied().collect();
+            for k in keys {
+                if let Some(l) = map.remove(&k) {
+                    mine.push((k.1, l));
+                }
+            }
+        }
+    }
+    mine
+}
+
+// A bearing stops or is taken apart: its interfaces part.
+fn pfi_detach(game: &mut Game<'_>, bpos: [i32; 3], bes: &mut Compound) {
+    let _ = bes;
+    for (_, link) in pfi_take(bpos) {
+        pfi_clear(game, link.s);
+    }
+}
+
+// Each tick of a running bearing: the interfaces it carries look for one of the world and the fluids are made equal.
+// Returns whether fluid moved, which holds the contraption still as the item interface does.
+fn pfi_drive(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) -> bool {
+    let text = get_text(nbt, "cb");
+    let have = match PFI_LINKS.lock() {
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.keys().any(|k| k.0 == pos))
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if !text.contains(PFI_BLOCK) && !have {
+        return false;
+    }
+    let list = moved_decode(&text);
+    let ang = f64::from(get_f32(nbt, "ang"));
+    let c = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
+    let mut bes = get_bes(nbt);
+    let mut mine = pfi_take(pos);
+    let mut seen: Vec<usize> = Vec::new();
+    for (idx, m) in list.iter().enumerate() {
+        if m.name != PFI_BLOCK {
+            continue;
+        }
+        let Some(f) = m
+            .props
+            .iter()
+            .find(|(k, _)| k == "facing")
+            .and_then(|(_, v)| parse_dir(v))
+        else {
+            continue;
+        };
+        let v = rot_about(
+            [f64::from(m.at[0]), f64::from(m.at[1]), f64::from(m.at[2])],
+            me.axis,
+            ang,
+        );
+        let centre = [c[0] + v[0], c[1] + v[1], c[2] + v[2]];
+        let face = rot_about(
+            [f64::from(f[0]), f64::from(f[1]), f64::from(f[2])],
+            me.axis,
+            ang,
+        );
+        let Some(q) = pfi_find(game, centre, face) else {
+            continue;
+        };
+        seen.push(idx);
+        match mine.iter().position(|(i, _)| *i == idx) {
+            Some(at) if mine[at].1.s == q => mine[at].1.miss = 0,
+            Some(at) => {
+                let (_, old) = mine.remove(at);
+                pfi_clear(game, old.s);
+                mine.push((
+                    idx,
+                    PfiLink {
+                        s: q,
+                        last: 0,
+                        miss: 0,
+                    },
+                ));
+            }
+            None => mine.push((
+                idx,
+                PfiLink {
+                    s: q,
+                    last: 0,
+                    miss: 0,
+                },
+            )),
+        }
+    }
+    let mut keep: Vec<(usize, PfiLink)> = Vec::new();
+    let mut moved = false;
+    for (idx, mut link) in mine {
+        if !seen.contains(&idx) {
+            link.miss += 1;
+        }
+        if link.miss >= 2 {
+            pfi_clear(game, link.s);
+            continue;
+        }
+        if pfi_sync(game, &mut link, &mut bes, &list) {
+            moved = true;
+        }
+        keep.push((idx, link));
+    }
+    if let Ok(mut g) = PFI_LINKS.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        for (idx, link) in keep {
+            map.insert((pos, idx), link);
+        }
+    }
+    if moved {
+        nbt.insert(JavaString::from("bes"), Tag::Compound(bes));
+    }
+    moved
+}
+
+// ==== round 5: redstone link, and the plates and redstone of the portable fluid interface ====
+const LINK_BLOCK: &str = "create:redstone_link";
+const LINK_BE: &str = "create:link_be";
+const LINK_RANGE: i32 = 256;
+
+struct LinkEntry {
+    key: String,
+    tx: bool,
+    sig: i32,
+    at: i64,
+}
+
+static LINKS: Mutex<Option<HashMap<[i32; 3], LinkEntry>>> = Mutex::new(None);
+
+fn link_key(nbt: &Compound) -> String {
+    format!("{}|{}", get_text(nbt, "f1"), get_text(nbt, "f2"))
+}
+
+// Each link tells the network what it is; a receiver takes the strongest signal of the transmitters of its frequency
+// within range. A link that has not reported for a while is gone.
+fn link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if game.serving.is_none() && game.options.dedicated.is_none() {
+        return;
+    }
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(2) != 0 {
+        return;
+    }
+    let now = game.ticks as i64;
+    let key = link_key(&entity.nbt);
+    let receiver = game
+        .native_block_property(pos, "receiver")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    if !receiver {
+        let dim = game.dim.id().to_string();
+        let sig = game.native_neighbor_signal(&dim, pos).clamp(0, 15);
+        if let Ok(mut g) = LINKS.lock() {
+            g.get_or_insert_with(HashMap::new).insert(
+                pos,
+                LinkEntry {
+                    key,
+                    tx: true,
+                    sig,
+                    at: now,
+                },
+            );
+        }
+        let was = game
+            .native_block_property(pos, "powered")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        if was != (sig > 0) {
+            game.native_set_block_property(pos, "powered", if sig > 0 { "true" } else { "false" });
+        }
+        return;
+    }
+    let mut best = 0;
+    if let Ok(mut g) = LINKS.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        map.insert(
+            pos,
+            LinkEntry {
+                key: key.clone(),
+                tx: false,
+                sig: 0,
+                at: now,
+            },
+        );
+        if now % 200 == 0 {
+            map.retain(|_, e| now - e.at < 100);
+        }
+        for (p, e) in map.iter() {
+            if !e.tx || e.key != key || now - e.at > 10 {
+                continue;
+            }
+            if (p[0] - pos[0])
+                .abs()
+                .max((p[1] - pos[1]).abs())
+                .max((p[2] - pos[2]).abs())
+                > LINK_RANGE
+            {
+                continue;
+            }
+            best = best.max(e.sig);
+        }
+    }
+    best = best.max(ctrl_signal(&key, pos, now));
+    let cur = game
+        .native_block_property(pos, "power")
+        .and_then(|v| v.to_string().parse::<i32>().ok())
+        .unwrap_or(0);
+    if cur != best {
+        game.native_set_block_property(pos, "power", &best.to_string());
+        game.native_set_block_property(pos, "powered", if best > 0 { "true" } else { "false" });
+        let dim = game.dim.id().to_string();
+        let _ = game.native_update_signal_neighbors(&dim, pos);
+    }
+}
+
+// Right-click on a link: a wrench, or sneaking with an empty hand, switches between transmitter and receiver; an item
+// (not sneaking) sets the frequency slot it is aimed at, as a copy.
+fn link_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, canceled: &mut bool) -> bool {
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return true;
+    }
+    let sneak = sneaking(game);
+    if held == Some("create:wrench") || (sneak && held.is_none()) {
+        let receiver = game
+            .native_block_property(pos, "receiver")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        game.native_set_block_property(pos, "receiver", if receiver { "false" } else { "true" });
+        game.native_set_block_property(pos, "powered", "false");
+        game.native_set_block_property(pos, "power", "0");
+        if let Ok(mut g) = LINKS.lock() {
+            if let Some(m) = g.as_mut() {
+                m.remove(&pos);
+            }
+        }
+        let dim = game.dim.id().to_string();
+        let _ = game.native_update_signal_neighbors(&dim, pos);
+        sfx(
+            game,
+            "minecraft:block.lever.click",
+            pos,
+            0.4,
+            if receiver { 0.6 } else { 0.8 },
+        );
+        return true;
+    }
+    let Some(item) = held else { return true };
+    if sneak {
+        return true;
+    }
+    // which of the two slots is aimed at: the two sides of the face, seen along the facing
+    let facing = game
+        .native_block_property(pos, "facing")
+        .and_then(|v| parse_dir(&v.to_string()))
+        .unwrap_or([0, 1, 0]);
+    let across = if axis_of(facing) == 0 { 2 } else { 0 };
+    let slot = match aim_face_hit(game, pos) {
+        Some((_, hit)) if hit[across] >= 0.5 => "f2",
+        _ => "f1",
+    };
+    let item = item.to_string();
+    let _ = game.native_with_mod_block_entity(pos, move |e| {
+        e.nbt.insert(
+            JavaString::from(slot),
+            Tag::String(JavaString::from(item.as_str())),
+        );
+    });
+    game.native_block_entity_sync(pos);
+    sfx(game, "minecraft:entity.item_frame.add_item", pos, 0.5, 1.0);
+    true
+}
+
+// ---- portable fluid interface of the world: plates and redstone ----
+fn pfi_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    let linked = match PFI_LINKS.lock() {
+        Ok(g) => g
+            .as_ref()
+            .map(|m| m.values().any(|l| l.s == pos))
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    let want = if linked { 4 } else { 0 };
+    let ex = get_int(&entity.nbt, "exq", 0);
+    let next = if ex < want {
+        ex + 1
+    } else if ex > want {
+        ex - 1
+    } else {
+        ex
+    };
+    if next != ex {
+        put_int(&mut entity.nbt, "exq", next);
+        game.native_block_entity_sync(pos);
+    }
+}
+
+fn pfi_submit(
+    game: &Game<'_>,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(value) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
+    let f = value.to_string();
+    let Some(front) = parse_dir(&f) else { return };
+    let ex = get_int(&entity.nbt, "exq", 0);
+    let out = psi_out(ex, get_int(&entity.nbt, "dstq", 0));
+    let step = [front[0] as f32, front[1] as f32, front[2] as f32];
+    draw.push();
+    draw.translate([
+        step[0] * out * 0.5,
+        step[1] * out * 0.5,
+        step[2] * out * 0.5,
+    ]);
+    game.native_draw_block(
+        draw,
+        "create:portable_fluid_interface_middle_part",
+        &[("facing", f.as_str())],
+    );
+    draw.pop();
+    draw.push();
+    draw.translate([step[0] * out, step[1] * out, step[2] * out]);
+    game.native_draw_block(
+        draw,
+        "create:portable_fluid_interface_top_part",
+        &[("facing", f.as_str())],
+    );
+    draw.pop();
+    if ex == 0 || ex == 4 {
+        draw.keep();
+    }
+}
+
+// ==== linked controller, lectern controller, diving gear, backtank air (every value read from the Create 6.0.10 jar) ====
+const CONTROLLER: &str = "create:linked_controller";
+const LECTERN_CTRL: &str = "create:lectern_controller";
+const LECT_BE: &str = "create:lectern_be";
+const FREQ_COMPONENT: &str = "create:linked_controller_items";
+const AIR_COMPONENT: &str = "create:air";
+const TANK_AIR: i32 = 900;
+// the six buttons of the controller are the movement keys of the game (ControlsUtil.getControls)
+const KEY_NAMES: [&str; 6] = ["W", "S", "A", "D", "Space", "Left Shift"];
+
+// Registers the item components of the mod before content loads.
+pub fn component_types(types: &mut Vec<String>) {
+    for id in [
+        FREQ_COMPONENT,
+        AIR_COMPONENT,
+        FLT_ITEMS,
+        FLT_BLACKLIST,
+        FLT_RESPECT,
+        ATT_MODE,
+        ATT_LIST,
+    ] {
+        if !types.iter().any(|t| t == id) {
+            types.push(id.to_string());
+        }
+    }
+}
+
+// LinkedControllerClientHandler: MODE is IDLE, BIND or ACTIVE.
+#[derive(Clone, Default)]
+struct Ctrl {
+    active: bool,
+    bind: bool,
+    selected: [i32; 3],
+    lectern: Option<[i32; 3]>,
+    prev: [bool; 6],
+    freq: [String; 6],
+    last: i64,
+    lock: [f64; 3],
+}
+
+static CTRL: Mutex<Option<Ctrl>> = Mutex::new(None);
+// what the controller is sending: button -> (where from, frequency key, tick it was last held)
+static CTRL_TX: Mutex<Option<HashMap<usize, ([i32; 3], String, i64)>>> = Mutex::new(None);
+// the air of a backtank item that is being placed, for the block entity it is about to get
+static PENDING_AIR: Mutex<Option<(i32, i64)>> = Mutex::new(None);
+
+fn ctrl_get() -> Ctrl {
+    CTRL.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+fn ctrl_put(c: Ctrl) {
+    if let Ok(mut g) = CTRL.lock() {
+        *g = Some(c);
+    }
+}
+
+fn ctrl_tx_clear() {
+    if let Ok(mut g) = CTRL_TX.lock() {
+        if let Some(m) = g.as_mut() {
+            m.clear();
+        }
+    }
+}
+
+// onReset: back to IDLE, nothing is said (the buttons are let go, which stops the signals).
+// The six buttons are read first (ctrl_pressed), then the movement input of the game is cleared. The jump key (and a
+// sneak) of a touch button cannot be told from the controller button, so the player is only kept from rising.
+fn cancel_move(game: &mut Game<'_>, lock: [f64; 3]) {
+    use winit::keyboard::KeyCode as K;
+    // ControlsUtil.standardControls: forward, back, left, right, jump and sneak are all released while it is active
+    for key in [K::KeyW, K::KeyA, K::KeyS, K::KeyD, K::Space, K::ShiftLeft] {
+        game.keys.remove(&key);
+    }
+    game.pad.state.left = Default::default();
+    let _ = lock;
+}
+
+fn ctrl_stop(_game: &mut Game<'_>) {
+    let mut c = ctrl_get();
+    c.active = false;
+    c.bind = false;
+    c.lectern = None;
+    c.prev = [false; 6];
+    ctrl_put(c);
+    ctrl_tx_clear();
+}
+
+// The six buttons: the keys, or the stick of the touch controls.
+fn ctrl_pressed(game: &Game<'_>) -> [bool; 6] {
+    use winit::keyboard::KeyCode as K;
+    let mv = game.pad_move().unwrap_or([0.0, 0.0]);
+    let k = |c: K| game.keys.contains(&c);
+    let ph = |c: K| game.keys.contains(&c) || game.physical_keys.contains(&c);
+    [
+        ph(K::KeyW) || mv[1] > 0.5,
+        ph(K::KeyS) || mv[1] < -0.5,
+        ph(K::KeyA) || mv[0] < -0.5,
+        ph(K::KeyD) || mv[0] > 0.5,
+        k(K::Space),
+        k(K::ShiftLeft),
+    ]
+}
+
+// AllDataComponents.LINKED_CONTROLLER_ITEMS: an ItemContainerContents of twelve ghost items, button i with the items of
+// slots 2i and 2i+1 (LinkedControllerItem, LinkedControllerMenu). The runtime keeps a button as "first|second" item ids.
+fn freq_list(game: &Game<'_>, stack: &ItemStack) -> [String; 6] {
+    let mut parts: Vec<String> = vec![String::new(); 12];
+    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FREQ_COMPONENT) {
+        for t in list.iter() {
+            if let Tag::Compound(c) = t {
+                let slot = get_int(c, "slot", -1);
+                if let Some(Tag::Compound(item)) = c.get(&JavaString::from("item")) {
+                    if (0..12).contains(&slot) {
+                        parts[slot as usize] = get_text(item, "id");
+                    }
+                }
+            }
+        }
+    }
+    let mut out: [String; 6] = Default::default();
+    for (i, slot) in out.iter_mut().enumerate() {
+        if !parts[i * 2].is_empty() || !parts[i * 2 + 1].is_empty() {
+            *slot = format!("{}|{}", parts[i * 2], parts[i * 2 + 1]);
+        }
+    }
+    out
+}
+
+fn freq_store(game: &Game<'_>, stack: &mut ItemStack, f: &[String; 6]) {
+    let mut list: Vec<Tag> = Vec::new();
+    for (i, v) in f.iter().enumerate() {
+        let mut it = v.split('|');
+        for half in 0..2 {
+            let id = it.next().unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            // ItemContainerContents leaves out a count of 1
+            let mut item = Compound::new();
+            put_text(&mut item, "id", id);
+            let mut c = Compound::new();
+            put_int(&mut c, "slot", (i * 2 + half) as i32);
+            c.insert(JavaString::from("item"), Tag::Compound(item));
+            list.push(Tag::Compound(c));
+        }
+    }
+    let _ = game.native_set_component(stack, FREQ_COMPONENT, Tag::List(list));
+}
+
+// The hand with the controller: the main hand first, then the off hand (LinkedControllerClientHandler.tick).
+fn controller_hand(game: &Game<'_>) -> Option<bool> {
+    if game.held().map(|h| &*h.item == CONTROLLER).unwrap_or(false) {
+        return Some(false);
+    }
+    if game
+        .offhand
+        .as_ref()
+        .map(|h| &*h.item == CONTROLLER)
+        .unwrap_or(false)
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn hand_set_freq(game: &mut Game<'_>, off: bool, f: &[String; 6]) {
+    let cur = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(mut s) = cur else { return };
+    freq_store(game, &mut s, f);
+    if off {
+        game.offhand = Some(s);
+    } else {
+        *game.held_mut() = Some(s);
+    }
+}
+
+// The click of the controller buttons, at the block of the player (AllSoundEvents.CONTROLLER_CLICK.playAt).
+fn ctrl_click(game: &mut Game<'_>, pitch: f32) {
+    if let Some(p) = game.native_player() {
+        let at = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+        sfx(game, "create:controller_click", at, 1.0, pitch);
+    }
+}
+
+fn creative(game: &Game<'_>) -> bool {
+    game.player
+        .as_ref()
+        .map(|p| p.invulnerable)
+        .unwrap_or(false)
+}
+
+// toggle() / toggleBindMode(pos): from IDLE into ACTIVE / BIND, from any other mode back to IDLE.
+fn ctrl_toggle(game: &mut Game<'_>, bind_at: Option<[i32; 3]>) {
+    let mut c = ctrl_get();
+    c.last = game.ticks as i64;
+    if c.active || c.bind {
+        ctrl_put(c);
+        ctrl_stop(game);
+        return;
+    }
+    c.freq = match controller_hand(game) {
+        Some(false) => game.held().map(|h| freq_list(game, h)).unwrap_or_default(),
+        Some(true) => game
+            .offhand
+            .as_ref()
+            .map(|h| freq_list(game, h))
+            .unwrap_or_default(),
+        None => Default::default(),
+    };
+    c.prev = [false; 6];
+    c.lectern = None;
+    c.lock = game
+        .native_player()
+        .map(|p| [p.x, p.y, p.z])
+        .unwrap_or([0.0; 3]);
+    ctrl_tx_clear();
+    if let Some(pos) = bind_at {
+        c.bind = true;
+        c.selected = pos;
+        ctrl_put(c);
+        say(game, "Bind mode active");
+        say(
+            game,
+            &format!(
+                "Press {}, {}, {}, {}, {} or {}, to bind this frequency to the respective key",
+                KEY_NAMES[0], KEY_NAMES[1], KEY_NAMES[2], KEY_NAMES[3], KEY_NAMES[4], KEY_NAMES[5]
+            ),
+        );
+    } else {
+        c.active = true;
+        ctrl_put(c);
+    }
+}
+
+// activateInLectern: only from IDLE.
+fn ctrl_start_lectern(game: &mut Game<'_>, pos: [i32; 3], freq: [String; 6]) {
+    let mut c = ctrl_get();
+    if c.active || c.bind {
+        return;
+    }
+    c.active = true;
+    c.lectern = Some(pos);
+    c.freq = freq;
+    c.prev = [false; 6];
+    c.lock = game
+        .native_player()
+        .map(|p| [p.x, p.y, p.z])
+        .unwrap_or([0.0; 3]);
+    ctrl_put(c);
+    ctrl_tx_clear();
+}
+
+// Runs every client tick while the controller is not idle (LinkedControllerClientHandler.tick).
+fn ctrl_tick(game: &mut Game<'_>) {
+    let mut c = ctrl_get();
+    if !c.active && !c.bind {
+        return;
+    }
+    let now = game.ticks as i64;
+    let spectator = game.player.as_ref().map(|p| p.spectator).unwrap_or(false);
+    // the escape key resets it (InputConstants.isKeyDown(window, 256))
+    if spectator || game.keys.contains(&winit::keyboard::KeyCode::Escape) {
+        ctrl_stop(game);
+        return;
+    }
+    let Some(pl) = game.native_player() else {
+        return;
+    };
+    let here = [
+        pl.x.floor() as i32,
+        pl.y.floor() as i32,
+        pl.z.floor() as i32,
+    ];
+    if let Some(lp) = c.lectern {
+        if game.native_block(lp) != LECTERN_CTRL || !lectern_in_range(game, lp) {
+            ctrl_stop(game);
+            return;
+        }
+    } else if controller_hand(game).is_none() {
+        ctrl_stop(game);
+        return;
+    }
+    let pressed = ctrl_pressed(game);
+    // ControlsUtil.getControls().forEach(setDown(false)): the movement keys and the stick are let go every tick, before the
+    // player moves (the tick hook runs ahead of the movement)
+    cancel_move(game, c.lock);
+    let newly: Vec<usize> = (0..6).filter(|&i| pressed[i] && !c.prev[i]).collect();
+    let released = (0..6).any(|i| !pressed[i] && c.prev[i]);
+    if c.bind {
+        let is_link = game.native_block(c.selected).to_string() == LINK_BLOCK;
+        for i in newly.iter().copied() {
+            if is_link {
+                let key = game
+                    .native_with_mod_block_entity(c.selected, |e| link_key(&e.nbt))
+                    .unwrap_or_default();
+                if let Some(off) = controller_hand(game) {
+                    let cur = if off {
+                        game.offhand.clone()
+                    } else {
+                        game.held().cloned()
+                    };
+                    if let Some(s) = cur {
+                        let mut list = freq_list(game, &s);
+                        list[i] = key;
+                        hand_set_freq(game, off, &list);
+                        c.freq = list;
+                    }
+                }
+                say(game, &format!("Frequency bound to {}", KEY_NAMES[i]));
+            }
+        }
+        if !newly.is_empty() {
+            c.bind = false;
+        }
+    } else {
+        // LinkedControllerInputPacket: the pressed buttons are what the Redstone Links in range hear
+        let at = c.lectern.unwrap_or(here);
+        if released {
+            ctrl_click(game, 0.5);
+        }
+        if !newly.is_empty() {
+            ctrl_click(game, 0.75);
+        }
+        if let Ok(mut g) = CTRL_TX.lock() {
+            let m = g.get_or_insert_with(HashMap::new);
+            for i in 0..6 {
+                if pressed[i] && c.freq[i].len() > 1 {
+                    m.insert(i, (at, c.freq[i].clone(), now));
+                } else {
+                    m.remove(&i);
+                }
+            }
+        }
+    }
+    c.prev = pressed;
+    if !c.active && !c.bind {
+        ctrl_stop(game);
+        return;
+    }
+    ctrl_put(c);
+}
+
+// The strongest controller signal for a receiver of frequency `key` at `pos`.
+fn ctrl_signal(key: &str, pos: [i32; 3], now: i64) -> i32 {
+    let mut best = 0;
+    if let Ok(g) = CTRL_TX.lock() {
+        if let Some(m) = g.as_ref() {
+            for (p, k, at) in m.values() {
+                if k == key
+                    && now - *at <= 10
+                    && (p[0] - pos[0])
+                        .abs()
+                        .max((p[1] - pos[1]).abs())
+                        .max((p[2] - pos[2]).abs())
+                        <= LINK_RANGE
+                {
+                    best = 15;
+                }
+            }
+        }
+    }
+    best
+}
+
+// LinkedControllerItem.use: sneaking opens the frequency screen (not built), otherwise the controller toggles.
+pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
+    if &*stack.item == CONTROLLER {
+        controller_use(game, None, claimed);
+    } else if &*stack.item == FILTER {
+        // FilterItem.use: not while sneaking
+        if !sneaking(game) {
+            flt_open(game);
+            *claimed = true;
+        }
+    } else if &*stack.item == ATTR_FILTER {
+        // AttributeFilterItem.use: not while sneaking
+        if !sneaking(game) {
+            att_open(game);
+            *claimed = true;
+        }
+    } else if &*stack.item == POTATO_CANNON {
+        cannon_use(game, claimed);
+    }
+}
+
+pub fn use_item_on(
+    game: &mut Game<'_>,
+    stack: &ItemStack,
+    pos: [i32; 3],
+    _face: [i32; 3],
+    claimed: &mut bool,
+) {
+    let item = stack.item.to_string();
+    if is_backtank(&item) {
+        let air = air_of(game, stack);
+        if let Ok(mut g) = PENDING_AIR.lock() {
+            *g = Some((air, game.ticks as i64));
+        }
+        return;
+    }
+    if item == CONTROLLER {
+        let block = game.native_block(pos).to_string();
+        controller_use(game, Some((pos, block)), claimed);
+    }
+}
+
+// LinkedControllerItem.onItemUseFirst, then use().
+fn controller_use(game: &mut Game<'_>, target: Option<([i32; 3], String)>, claimed: &mut bool) {
+    let now = game.ticks as i64;
+    let sneak = sneaking(game);
+    if edit_use(game) {
+        *claimed = true;
+        return;
+    }
+    let c = ctrl_get();
+    if now - c.last < 2 {
+        *claimed = true;
+        return;
+    }
+    if let Some((pos, block)) = target.as_ref() {
+        if block == LECTERN_CTRL {
+            // the lectern controller answers itself (it is taken back, or switched on)
+            return;
+        }
+        if !sneak && block == LINK_BLOCK {
+            ctrl_toggle(game, Some(*pos));
+            *claimed = true;
+            return;
+        }
+        if !sneak && block == "minecraft:lectern" && lectern_take(game, *pos) {
+            *claimed = true;
+            return;
+        }
+    }
+    *claimed = true;
+    if sneak {
+        // the manual configuration of the six frequency slots
+        let last = EDIT_LAST.load(std::sync::atomic::Ordering::Relaxed);
+        if now - last >= 3 {
+            EDIT_LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+            fmenu_open(game);
+        }
+        return;
+    }
+    ctrl_toggle(game, None);
+}
+
+// The controller put on an empty lectern turns it into a lectern controller that keeps its frequencies
+// (LecternControllerBlock.replaceLectern; a creative player keeps the controller).
+fn lectern_take(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let has_book = game
+        .native_block_property(pos, "has_book")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    if has_book {
+        return false;
+    }
+    let Some(held) = game.held().cloned() else {
+        return false;
+    };
+    let freq = freq_list(game, &held);
+    let facing = game
+        .native_block_property(pos, "facing")
+        .map(|v| v.to_string());
+    let Some(st) = game.pack.assets.registry.default_state(LECTERN_CTRL) else {
+        return false;
+    };
+    let dim = game.dim.id().to_string();
+    if !game.native_set_block(&dim, pos, st, 3) {
+        return false;
+    }
+    if let Some(f) = facing {
+        game.native_set_block_property(pos, "facing", &f);
+    }
+    let _ = game.native_with_mod_block_entity(pos, move |e| {
+        for (i, v) in freq.iter().enumerate() {
+            put_text(&mut e.nbt, &format!("b{i}"), v);
+        }
+    });
+    game.native_block_entity_sync(pos);
+    if !creative(game) {
+        take_held(game, 1);
+    }
+    sfx(game, "create:controller_put", pos, 1.0, 1.0);
+    true
+}
+
+fn lectern_freq(game: &mut Game<'_>, pos: [i32; 3]) -> [String; 6] {
+    game.native_with_mod_block_entity(pos, |e| {
+        let mut o: [String; 6] = Default::default();
+        for (i, slot) in o.iter_mut().enumerate() {
+            *slot = get_text(&e.nbt, &format!("b{i}"));
+        }
+        o
+    })
+    .unwrap_or_default()
+}
+
+fn lectern_restore(game: &mut Game<'_>, pos: [i32; 3]) {
+    let facing = game
+        .native_block_property(pos, "facing")
+        .map(|v| v.to_string());
+    let Some(st) = game.pack.assets.registry.default_state("minecraft:lectern") else {
+        return;
+    };
+    let dim = game.dim.id().to_string();
+    if game.native_set_block(&dim, pos, st, 3) {
+        if let Some(f) = facing {
+            game.native_set_block_property(pos, "facing", &f);
+        }
+    }
+}
+
+// LecternControllerBlockEntity.playerInRange: 0.4 * the block interaction range (4.5), from the eyes to the block centre.
+fn lectern_in_range(game: &Game<'_>, pos: [i32; 3]) -> bool {
+    let Some(p) = game.player.as_ref() else {
+        return false;
+    };
+    let eye = p.position.y + f64::from(p.dimensions.eye_height);
+    let (dx, dy, dz) = (
+        p.position.x - (f64::from(pos[0]) + 0.5),
+        eye - (f64::from(pos[1]) + 0.5),
+        p.position.z - (f64::from(pos[2]) + 0.5),
+    );
+    let r = 0.4 * 4.5;
+    dx * dx + dy * dy + dz * dz < r * r
+}
+
+// LecternControllerBlock.useItemOn: sneaking takes the controller back; otherwise, in range, the player starts using it.
+fn lectern_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) -> bool {
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return true;
+    }
+    if sneaking(game) && game.held().map(|h| &*h.item == CONTROLLER).unwrap_or(false) {
+        // LecternControllerBlockEntity.swapControllers: the held controller goes in, the old one takes its place in the hand
+        let old_freq = lectern_freq(game, pos);
+        let new_freq = game.held().map(|h| freq_list(game, h)).unwrap_or_default();
+        let _ = game.native_with_mod_block_entity(pos, move |e| {
+            for (i, v) in new_freq.iter().enumerate() {
+                put_text(&mut e.nbt, &format!("b{i}"), v);
+            }
+        });
+        let mut s = stack_of(CONTROLLER, 1);
+        freq_store(game, &mut s, &old_freq);
+        *game.held_mut() = Some(s);
+        game.native_block_entity_sync(pos);
+        if ctrl_get().lectern == Some(pos) {
+            ctrl_stop(game);
+        }
+        sfx(game, "create:controller_put", pos, 1.0, 1.0);
+        return true;
+    }
+    if sneaking(game) {
+        let freq = lectern_freq(game, pos);
+        let mut s = stack_of(CONTROLLER, 1);
+        freq_store(game, &mut s, &freq);
+        let at = at_player(game, pos);
+        game.spawn_item(s, at, [0.0, 0.1, 0.0], 0);
+        if ctrl_get().lectern == Some(pos) {
+            ctrl_stop(game);
+        }
+        sfx(game, "create:controller_take", pos, 1.0, 1.0);
+        lectern_restore(game, pos);
+        return true;
+    }
+    if lectern_in_range(game, pos) {
+        let freq = lectern_freq(game, pos);
+        ctrl_start_lectern(game, pos, freq);
+    }
+    true
+}
+
+fn lectern_destroyed(game: &mut Game<'_>, pos: [i32; 3]) {
+    let freq = lectern_freq(game, pos);
+    let mut s = stack_of(CONTROLLER, 1);
+    freq_store(game, &mut s, &freq);
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
+    game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
+    if ctrl_get().lectern == Some(pos) {
+        ctrl_stop(game);
+    }
+}
+
+// ---- backtank air and diving gear ----
+fn is_backtank(item: &str) -> bool {
+    item == "create:copper_backtank" || item == "create:netherite_backtank"
+}
+
+fn is_helmet(item: &str) -> bool {
+    item == "create:copper_diving_helmet" || item == "create:netherite_diving_helmet"
+}
+
+fn air_of(game: &Game<'_>, stack: &ItemStack) -> i32 {
+    match game.native_component(stack, AIR_COMPONENT) {
+        Ok(Some(Tag::Int(v))) => *v,
+        _ => 0,
+    }
+}
+
+fn with_air(game: &Game<'_>, stack: &mut ItemStack, air: i32) {
+    let _ = game.native_set_component(stack, AIR_COMPONENT, Tag::Int(air));
+}
+
+// BacktankUtil.consumeAir: the air is lowered (never below 0) and the player is warned when it gets low or runs out.
+fn tank_consume(game: &mut Game<'_>, tank: &mut ItemStack, amount: i32) {
+    let before = air_of(game, tank);
+    let after = (before - amount).max(0).min(TANK_AIR);
+    with_air(game, tank, after);
+    if after == 0 && before > 0 {
+        say(game, "Backtank pressure depleted");
+    } else if before > TANK_AIR / 10 && after <= TANK_AIR / 10 {
+        say(game, "Backtank pressure low");
+    }
+}
+
+// BacktankBlockEntity.tick: a turning backtank takes in (speed - 100) / 20 air (1 to 5), then waits (128 - speed / 5) - 108
+// ticks (0 to 20); it takes in nothing while it is waterlogged.
+fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32) {
+    if game.native_window() {
+        return;
+    }
+    let now = game.ticks as i64;
+    if get_int(nbt, "init", 0) == 0 {
+        put_int(nbt, "init", 1);
+        let pending = PENDING_AIR.lock().ok().and_then(|mut g| g.take());
+        if let Some((air, at)) = pending {
+            if now - at <= 40 {
+                put_int(nbt, "ai", air.clamp(0, TANK_AIR));
+            }
+        }
+        game.native_block_entity_sync(pos);
+    }
+    if speed == 0.0 {
+        return;
+    }
+    if game
+        .native_block_property(pos, "waterlogged")
+        .map(|v| v == "true")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let timer = get_int(nbt, "tm", 0);
+    if timer > 0 {
+        put_int(nbt, "tm", timer - 1);
+        return;
+    }
+    let air = get_int(nbt, "ai", 0);
+    if air == TANK_AIR {
+        return;
+    }
+    let abs = speed.abs();
+    let gain = (((abs as i32) - 100) / 20).clamp(1, 5);
+    let now_air = (air + gain).min(TANK_AIR);
+    put_int(nbt, "ai", now_air);
+    if now_air == TANK_AIR {
+        game.native_block_entity_sync(pos);
+    }
+    put_int(nbt, "tm", (((128.0 - abs / 5.0) as i32) - 108).clamp(0, 20));
+}
+
+fn backtank_destroyed(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
+    let air = game
+        .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "ai", 0))
+        .unwrap_or(0);
+    let mut s = stack_of(name, 1);
+    if air > 0 {
+        with_air(game, &mut s, air);
+    }
+    let at = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
+    game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
+}
+
+// NetheriteDivingHandler: helmet, backtank (with air), leggings and boots all fire resistant make the wearer fire immune.
+static FIRE_IMMUNE: AtomicBool = AtomicBool::new(false);
+
+fn netherite_gear(item: &str) -> bool {
+    item.starts_with("create:netherite_") || item.starts_with("minecraft:netherite_")
+}
+
+// DivingHelmetItem.breatheUnderwater: with a diving helmet on, and a backtank with air on the chest, a wearer whose head is
+// under water (or, with netherite gear, in lava) breathes: the air bar is full again each tick, and the tank pays one unit
+// every 20 ticks of game time.
+pub fn inventory_tick(game: &mut Game<'_>, slot: i32, _selected: bool) {
+    fpending_apply(game, slot);
+    if slot != 103 {
+        return;
+    }
+    let helmet = game
+        .native_carried_stack(103)
+        .map(|s| s.item.to_string())
+        .unwrap_or_default();
+    let chest = game.native_carried_stack(102).map(|s| s.clone());
+    let legs = game
+        .native_carried_stack(101)
+        .map(|s| s.item.to_string())
+        .unwrap_or_default();
+    let feet = game
+        .native_carried_stack(100)
+        .map(|s| s.item.to_string())
+        .unwrap_or_default();
+    // the fire immunity of the full netherite set (the backtank must still hold air)
+    let tank_air = chest
+        .as_ref()
+        .map(|t| is_backtank(&t.item) && air_of(game, t) > 0)
+        .unwrap_or(false);
+    let immune = helmet == "create:netherite_diving_helmet"
+        && tank_air
+        && chest
+            .as_ref()
+            .map(|t| netherite_gear(&t.item))
+            .unwrap_or(false)
+        && netherite_gear(&legs)
+        && netherite_gear(&feet);
+    if immune {
+        FIRE_IMMUNE.store(true, Ordering::Relaxed);
+        if let Some(p) = game.player.as_mut() {
+            p.status.fire_resistance = true;
+            p.fire_ticks = p.fire_ticks.min(0);
+        }
+    } else if FIRE_IMMUNE.swap(false, Ordering::Relaxed) {
+        if let Some(p) = game.player.as_mut() {
+            p.status.fire_resistance = false;
+        }
+    }
+    if !is_helmet(&helmet) {
+        return;
+    }
+    let Some(p) = game.player.as_ref() else {
+        return;
+    };
+    let eye = [
+        p.position.x.floor() as i32,
+        (p.position.y + f64::from(p.dimensions.eye_height)).floor() as i32,
+        p.position.z.floor() as i32,
+    ];
+    let feet_pos = [
+        p.position.x.floor() as i32,
+        p.position.y.floor() as i32,
+        p.position.z.floor() as i32,
+    ];
+    let in_lava = game.native_block(feet_pos).to_string() == "minecraft:lava";
+    let helmet_fire_proof = netherite_gear(&helmet);
+    // a helmet that is not fire resistant gives nothing in lava
+    if !helmet_fire_proof && in_lava {
+        return;
+    }
+    let under_water = game.native_block(eye).to_string() == "minecraft:water";
+    // it only matters while the wearer could not breathe, or is in lava
+    if !under_water && !in_lava {
+        return;
+    }
+    let Some(mut tank) = chest else { return };
+    if !is_backtank(&tank.item) || air_of(game, &tank) <= 0 {
+        return;
+    }
+    // in lava, the tank used must be fire resistant too
+    if in_lava && !netherite_gear(&tank.item) {
+        return;
+    }
+    if let Some(p) = game.player.as_mut() {
+        p.air = 300;
+    }
+    if game.ticks % 20 == 0 {
+        tank_consume(game, &mut tank, 1);
+        if let Some(s) = game.native_carried_stack(102) {
+            *s = tank;
+        }
+    }
+}
+
+// LecternControllerBlock.hasAnalogOutputSignal / getAnalogOutputSignal: a lectern controller always gives 15.
+pub fn has_analog_output(level: &GameLevel<'_>, state: BlockStateId, output: &mut bool) {
+    if level.facts.get(state).name.to_string() == LECTERN_CTRL {
+        *output = true;
+    }
+}
+
+pub fn analog_output(level: &GameLevel<'_>, state: BlockStateId, output: &mut i32) {
+    if level.facts.get(state).name.to_string() == LECTERN_CTRL {
+        *output = 15;
+    }
+}
+
+// ==== potato cannon, diving boots, backtank hud and cogs (values read from the Create 6.0.10 jar) ====
+const POTATO_CANNON: &str = "create:potato_cannon";
+// PotatoCannonItem.maxUses (the config default): a shot costs maxAirWithoutEnchants / maxUses air
+const CANNON_USES: i32 = 200;
+
+struct Shot {
+    dim: String,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    ammo: usize,
+    age: i32,
+    // the suspicious stew effects of the fired stack (id, ticks)
+    stew: Vec<(String, i32)>,
+    // setStuckEntity: (mob id, offset from its feet, fall speed)
+    stuck: Option<(u32, [f64; 3], f64)>,
+    // the falling block drawn for it: 0 not tried yet, 1 drawn, -1 not possible; mark finds it again
+    vis: i8,
+    mark: i32,
+}
+
+static SHOT_MARK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+static SHOTS: Mutex<Vec<Shot>> = Mutex::new(Vec::new());
+// the tick of the last shot and its reload time (the item cooldown)
+static LAST_SHOT: Mutex<(i64, i32)> = Mutex::new((-1000, 0));
+
+fn ammo_index(item: &str) -> Option<usize> {
+    AMMO.iter().position(|a| a.items.contains(&item))
+}
+
+fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn v_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if l < 1.0e-9 {
+        [0.0; 3]
+    } else {
+        v_scale(a, 1.0 / l)
+    }
+}
+
+fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+// Vec3.xRot / yRot of Minecraft
+fn rot_x(v: [f64; 3], a: f64) -> [f64; 3] {
+    let (s, c) = a.sin_cos();
+    [v[0], v[1] * c + v[2] * s, v[2] * c - v[1] * s]
+}
+
+fn rot_y(v: [f64; 3], a: f64) -> [f64; 3] {
+    let (s, c) = a.sin_cos();
+    [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
+}
+
+// VecHelper.rotate(vec, degrees, Axis.Z)
+fn rot_z_deg(v: [f64; 3], deg: f64) -> [f64; 3] {
+    let (s, c) = (deg / 180.0 * std::f64::consts::PI).sin_cos();
+    [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
+}
+
+// VecHelper.lookAt(vec, fwd): vec in the frame whose z axis is fwd
+fn look_at(v: [f64; 3], fwd: [f64; 3]) -> [f64; 3] {
+    let fwd = v_norm(fwd);
+    let mut up = [0.0, 1.0, 0.0];
+    let dot = fwd[1];
+    if dot.abs() > 1.0 - 1.0e-3 {
+        up = [0.0, 0.0, if dot > 0.0 { 1.0 } else { -1.0 }];
+    }
+    let right = v_norm(v_cross(fwd, up));
+    let up = v_norm(v_cross(right, fwd));
+    [
+        v[0] * right[0] + v[1] * up[0] + v[2] * fwd[0],
+        v[0] * right[1] + v[1] * up[1] + v[2] * fwd[1],
+        v[0] * right[2] + v[1] * up[2] + v[2] * fwd[2],
+    ]
+}
+
+fn rnd(game: &mut Game<'_>) -> f64 {
+    // a value in 0..1 from the clock: the engine hands out no random source to mods
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let x = u64::from(t)
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(game.ticks).wrapping_mul(1442695040888963407));
+    ((x >> 33) % 1_000_000) as f64 / 1_000_000.0
+}
+
+// PotatoCannonItem.use: the first ammo is the off hand's, then the first suitable stack of the inventory. One item is
+// used up (not in creative), then a worn backtank with air pays 900 / 200 = 4 air (BacktankUtil.canAbsorbDamage; creative
+// pays nothing), else the cannon loses 1 durability. The shot flies at 2 * velocityMultiplier from the barrel.
+fn cannon_use(game: &mut Game<'_>, claimed: &mut bool) {
+    let now = game.ticks as i64;
+    let (last, reload) = LAST_SHOT.lock().map(|g| *g).unwrap_or((-1000, 0));
+    if now - last < i64::from(reload) {
+        *claimed = true;
+        return;
+    }
+    let Some((eye, look)) = game.aim() else {
+        return;
+    };
+    let mut found: Option<(usize, bool, usize)> = None;
+    if let Some(s) = game.offhand.as_ref() {
+        if let Some(a) = ammo_index(&s.item) {
+            if s.count > 0 {
+                found = Some((0, true, a));
+            }
+        }
+    }
+    if found.is_none() {
+        for (i, s) in game.inventory.iter().enumerate() {
+            if let Some(s) = s.as_ref() {
+                if let Some(a) = ammo_index(&s.item) {
+                    if s.count > 0 {
+                        found = Some((i, false, a));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some((slot, off, ai)) = found else { return };
+    let ammo = &AMMO[ai];
+    let stew: Vec<(String, i32)> = {
+        let st = if off {
+            game.offhand.as_ref()
+        } else {
+            game.inventory[slot].as_ref()
+        };
+        st.and_then(|s| s.extra.as_deref())
+            .map(|d| {
+                d.stew_effects
+                    .iter()
+                    .map(|(i, t)| (i.to_string(), *t))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let item = if off {
+        game.offhand.as_ref().map(|s| s.item.to_string())
+    } else {
+        game.inventory[slot].as_ref().map(|s| s.item.to_string())
+    }
+    .unwrap_or_default();
+    let free = creative(game);
+    if !free {
+        let cell = if off {
+            &mut game.offhand
+        } else {
+            &mut game.inventory[slot]
+        };
+        if let Some(s) = cell.as_mut() {
+            s.count = s.count.saturating_sub(1);
+            if s.count == 0 {
+                *cell = None;
+            }
+        }
+    }
+    // BacktankUtil.canAbsorbDamage(player, 200)
+    let mut paid = free;
+    if !paid {
+        if let Some(mut t) = game.armor[1].clone() {
+            if is_backtank(&t.item) && air_of(game, &t) > 0 {
+                tank_consume(game, &mut t, (TANK_AIR / CANNON_USES).max(1));
+                game.armor[1] = Some(t);
+                paid = true;
+            }
+        }
+    }
+    if !paid {
+        if let Some(h) = game.held_mut().as_mut() {
+            h.damage += 1;
+            if h.damage >= 1024 {
+                h.count = 0;
+            }
+        }
+        if game.held().map(|h| h.count == 0).unwrap_or(false) {
+            *game.held_mut() = None;
+        }
+    }
+    // ShootableGadgetItemMethods.getGunBarrelVec: the barrel is 0.75 to the right, 0.15 down, 1.5 ahead of the eyes
+    let yaw = f64::from(game.yaw) / -180.0 * std::f64::consts::PI;
+    let pitch = f64::from(game.pitch) / -180.0 * std::f64::consts::PI;
+    let turn = |v: [f64; 3]| rot_y(rot_x(v, pitch), yaw);
+    let barrel = v_add(eye, turn([-0.75, -0.15, 1.5]));
+    let correction = turn([0.05, 0.0, 0.0]);
+    let motion = v_scale(v_norm(v_add(look, correction)), 2.0 * f64::from(ammo.vel));
+    let splits = ammo.split.max(1);
+    let side = rot_z_deg([0.0, 0.1, 0.0], 360.0 * rnd(game));
+    let step = 360.0 / f64::from(splits);
+    let dim = game.dim.id().to_string();
+    for i in 0..splits {
+        let mut m = motion;
+        if splits > 1 {
+            let spread = 40.0 * (rnd(game) - 0.5);
+            let v = rot_z_deg(side, f64::from(i) * step + spread);
+            m = v_add(m, look_at(v, motion));
+        }
+        if let Ok(mut g) = SHOTS.lock() {
+            g.push(Shot {
+                dim: dim.clone(),
+                pos: barrel,
+                vel: m,
+                ammo: ai,
+                age: 0,
+                stew: stew.clone(),
+                stuck: None,
+                vis: 0,
+                mark: SHOT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            });
+        }
+    }
+    if let Ok(mut g) = LAST_SHOT.lock() {
+        *g = (now, ammo.reload);
+    }
+    // playLaunchSound: create:fwoomp at soundPitch + (random - 0.5) / 4
+    let pitch_s = ammo.pitch + ((rnd(game) as f32) - 0.5) / 4.0;
+    let _ = game.native_play_local_sound("create:fwoomp", barrel, 1.0, pitch_s, 0);
+    let _ = item;
+    *claimed = true;
+}
+
+// Where the segment from `from` along `d` first enters the box (0..1), the box inflated by `margin`.
+fn seg_box(from: [f64; 3], d: [f64; 3], min: [f64; 3], max: [f64; 3], margin: f64) -> Option<f64> {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for k in 0..3 {
+        let (lo, hi) = (min[k] - margin, max[k] + margin);
+        if d[k].abs() < 1.0e-12 {
+            if from[k] < lo || from[k] > hi {
+                return None;
+            }
+        } else {
+            let (mut a, mut b) = ((lo - from[k]) / d[k], (hi - from[k]) / d[k]);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some(t0)
+}
+
+// PotatoProjectileEntity: every tick the motion is (motion + (0, -0.05 * gravity, 0)) * drag, then the shot moves; it hits
+// the first mob whose box (grown by 0.3) it crosses, or the first block with a collision shape.
+fn potato_tick(game: &mut Game<'_>) {
+    if game.native_window() {
+        return;
+    }
+    let mut shots: Vec<Shot> = match SHOTS.lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => return,
+    };
+    if shots.is_empty() {
+        return;
+    }
+    let dim = game.dim.id().to_string();
+    let mut keep: Vec<Shot> = Vec::new();
+    'shots: for mut s in shots.drain(..) {
+        if s.dim != dim {
+            keep.push(s);
+            continue;
+        }
+        let ammo = &AMMO[s.ammo];
+        s.age += 1;
+        if s.vis == 0 {
+            shot_vis_spawn(game, &mut s);
+        }
+        // tick(): a shot stuck in a mob follows it and slides down (getStuckEntity is null once that mob is dead)
+        if let Some((eid, off, fall)) = s.stuck {
+            let ent = game
+                .mobs
+                .iter()
+                .find(|m| m.id == eid && !m.removed && m.alive())
+                .map(|m| [m.position.x, m.position.y, m.position.z]);
+            if let Some(e) = ent {
+                if s.pos[1] < e[1] - 0.1 {
+                    shot_vis_kill(game, &s);
+                    continue 'shots;
+                }
+                let fall = fall + 0.007 * ammo.grav;
+                let off = [off[0], off[1] - fall, off[2]];
+                s.stuck = Some((eid, off, fall));
+                s.pos = v_add(e, off);
+                shot_vis_move(game, &s);
+                keep.push(s);
+                continue 'shots;
+            }
+            s.stuck = None;
+            s.vel = [0.0; 3];
+        }
+        s.vel = v_scale(v_add(s.vel, [0.0, -0.05 * ammo.grav, 0.0]), ammo.drag);
+        // the first block on the way, by the exact collision shape of every block it crosses
+        let len = (s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2]).sqrt();
+        let samples = ((len / 0.25).ceil() as i32).max(1);
+        let mut block_t = 2.0f64;
+        let mut block_hit: Option<([i32; 3], Direction, [f64; 3])> = None;
+        {
+            use horizon_core::geometry::Vec3;
+            use horizon_core::position::BlockPos;
+            let start = Vec3::new(s.pos[0], s.pos[1], s.pos[2]);
+            let end = Vec3::new(
+                s.pos[0] + s.vel[0],
+                s.pos[1] + s.vel[1],
+                s.pos[2] + s.vel[2],
+            );
+            let mut seen: Vec<[i32; 3]> = Vec::new();
+            let behaviours = game.res.behaviours();
+            'cells: for k in 0..=samples {
+                let t = f64::from(k) / f64::from(samples);
+                let p = v_add(s.pos, v_scale(s.vel, t));
+                // the cell and its neighbours, so a hit on a face between two samples is not skipped
+                for (dx, dy, dz) in [
+                    (0, 0, 0),
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ] {
+                    let b = [
+                        p[0].floor() as i32 + dx,
+                        p[1].floor() as i32 + dy,
+                        p[2].floor() as i32 + dz,
+                    ];
+                    if seen.contains(&b) {
+                        continue;
+                    }
+                    seen.push(b);
+                    let state = game.world.block(b[0], b[1], b[2]);
+                    let Some(shape) = behaviours.collision_shape(state) else {
+                        continue;
+                    };
+                    if let Some(h) = shape.clip(
+                        start,
+                        end,
+                        BlockPos {
+                            x: b[0],
+                            y: b[1],
+                            z: b[2],
+                        },
+                    ) {
+                        let d = [
+                            h.location.x - s.pos[0],
+                            h.location.y - s.pos[1],
+                            h.location.z - s.pos[2],
+                        ];
+                        let l2 = s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2];
+                        let tt = if l2 > 1.0e-12 {
+                            (d[0] * s.vel[0] + d[1] * s.vel[1] + d[2] * s.vel[2]) / l2
+                        } else {
+                            0.0
+                        };
+                        let tt = tt.clamp(0.0, 1.0);
+                        if tt < block_t {
+                            block_t = tt;
+                            block_hit =
+                                Some((b, h.direction, [h.location.x, h.location.y, h.location.z]));
+                        }
+                    }
+                }
+                if block_t <= 1.0 && k > 0 {
+                    break 'cells;
+                }
+            }
+        }
+        // the first mob on the way
+        let mut hit: Option<(f64, u32)> = None;
+        for m in game.mobs.iter() {
+            if m.removed || !m.alive() {
+                continue;
+            }
+            let w = f64::from(m.width()) / 2.0;
+            let min = [m.position.x - w, m.position.y, m.position.z - w];
+            let max = [
+                m.position.x + w,
+                m.position.y + f64::from(m.height()),
+                m.position.z + w,
+            ];
+            if let Some(t) = seg_box(s.pos, s.vel, min, max, 0.3) {
+                if hit.map(|h| t < h.0).unwrap_or(true) {
+                    hit = Some((t, m.id));
+                }
+            }
+        }
+        let at_block = hit.map(|h| block_t < h.0).unwrap_or(block_t <= 1.0);
+        if let (Some((t, id)), false) = (hit, at_block) {
+            let at = v_add(s.pos, v_scale(s.vel, t));
+            let _ = game.native_play_local_sound("create:potato_hit", at, 1.0, 1.0, 0);
+            // onHitEntity: damage; a refused hit ends the shot. Then the actions of the type, then the knockback
+            let source = Damage {
+                kind: DamageKind::Thrown,
+                attacker: Some(Who::Player),
+                from: Some(s.pos),
+            };
+            let hlen = (s.vel[0] * s.vel[0] + s.vel[2] * s.vel[2]).sqrt();
+            let mut hurt = false;
+            if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
+                hurt = m.damage(ammo.damage, source);
+                if hurt {
+                    if ammo.fire > 0 {
+                        m.ignite_for_ticks(ammo.fire);
+                    }
+                    for (e, ticks, amp) in ammo.effects.iter() {
+                        m.add_effect(e, *ticks, *amp);
+                    }
+                }
+            }
+            game.last_hurt_by_player.insert(id, game.lan_acting);
+            if hurt {
+                entity_action(game, id, s.ammo, &s.stew);
+                if ammo.knock > 0.0 && hlen > 0.0 {
+                    let (nx, nz) = (s.vel[0] / hlen, s.vel[2] / hlen);
+                    if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
+                        m.knockback(f64::from(ammo.knock) * 0.6, -nx, -nz);
+                    }
+                }
+                potato_drop(game, s.ammo, at);
+                // sticky ammo clings to the mob it hit while that mob lives
+                let alive = game.mobs.iter().find(|m| m.id == id).map(|m| {
+                    (
+                        !m.removed && m.alive(),
+                        [m.position.x, m.position.y, m.position.z],
+                    )
+                });
+                if let (true, Some((true, mp))) = (potato_sticky(s.ammo), alive) {
+                    s.pos = at;
+                    s.stuck = Some((id, [at[0] - mp[0], at[1] - mp[1], at[2] - mp[2]], 0.0));
+                    s.vel = [0.0; 3];
+                    shot_vis_move(game, &s);
+                    keep.push(s);
+                    continue 'shots;
+                }
+            }
+            shot_vis_kill(game, &s);
+            continue 'shots;
+        }
+        if at_block {
+            let at = v_add(s.pos, v_scale(s.vel, block_t));
+            let _ = game.native_play_local_sound("create:potato_hit", at, 1.0, 1.0, 0);
+            if let Some((b, dir, loc)) = block_hit {
+                block_action(game, s.ammo, b, dir, loc);
+            }
+            potato_drop(game, s.ammo, at);
+            shot_vis_kill(game, &s);
+            continue 'shots;
+        }
+        s.pos = v_add(s.pos, s.vel);
+        if s.pos[1] < -128.0 || s.age > 6000 {
+            shot_vis_kill(game, &s);
+            continue;
+        }
+        shot_vis_move(game, &s);
+        keep.push(s);
+    }
+    if let Ok(mut g) = SHOTS.lock() {
+        g.extend(keep);
+    }
+}
+
+// PotatoCannonProjectileType.sticky (blaze cake, cake, the fish, pufferfish, pumpkin pie in the jar's data)
+fn potato_sticky(ammo: usize) -> bool {
+    AMMO[ammo].items.iter().any(|i| {
+        matches!(
+            *i,
+            "create:blaze_cake"
+                | "minecraft:cake"
+                | "minecraft:pufferfish"
+                | "minecraft:pumpkin_pie"
+                | "minecraft:cod"
+                | "minecraft:cooked_cod"
+                | "minecraft:salmon"
+                | "minecraft:cooked_salmon"
+                | "minecraft:tropical_fish"
+        )
+    })
+}
+
+// teleport_diameter of data/create/create/potato_projectile/type/chorus_fruit.json
+const CHORUS_DIAMETER: f64 = 20.0;
+
+static INTERNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+// effect ids come from a stack, add_effect wants 'static names
+fn intern(s: &str) -> &'static str {
+    let mut g = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = g.iter().find(|x| **x == s) {
+        return x;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    g.push(leaked);
+    leaked
+}
+
+// AllPotatoProjectileEntityHitActions: CureZombieVillager, ChorusTeleport, SuspiciousStew (FoodEffects and SetOnFire are in the table)
+fn entity_action(game: &mut Game<'_>, id: u32, ammo: usize, stew: &[(String, i32)]) {
+    let items = AMMO[ammo].items;
+    if items.contains(&"minecraft:golden_apple") {
+        let Some(i) = game.mobs.iter().position(|m| m.id == id) else {
+            return;
+        };
+        use horizon_client::mobs::{zombie_villager, Species};
+        use horizon_core::random::RandomSource;
+        if game.mobs[i].species() == Species::ZombieVillager
+            && game.mobs[i].has_effect("minecraft:weakness")
+        {
+            // mobInteract of the golden apple from Create's fake player (be12d3dc-27d3-4992-8c97-66be53fd49c5)
+            let starter = Some([
+                0xbe12_d3dcu32 as i32,
+                0x27d3_4992u32 as i32,
+                0x8c97_66beu32 as i32,
+                0x53fd_49c5u32 as i32,
+            ]);
+            let time = zombie_villager::WAIT_MIN
+                + game
+                    .world
+                    .random
+                    .next_int_bound(zombie_villager::WAIT_SPREAD)
+                    .unwrap_or(0);
+            let mut events = Vec::new();
+            zombie_villager::start_converting(&mut game.mobs[i], starter, time, &mut events);
+            let _ = game.handle_mob_events(events);
+        } else {
+            // FoodEffects with Foods.GOLDEN_APPLE
+            game.mobs[i].add_effect("minecraft:regeneration", 100, 1);
+            game.mobs[i].add_effect("minecraft:absorption", 2400, 0);
+        }
+    } else if items.contains(&"minecraft:chorus_fruit") {
+        // the teleport diameter of the type's data
+        chorus_teleport(game, id, CHORUS_DIAMETER);
+    } else if items.contains(&"minecraft:suspicious_stew") {
+        if let Some(m) = game.mobs.iter_mut().find(|m| m.id == id) {
+            for (e, ticks) in stew {
+                m.add_effect(intern(e), *ticks, 0);
+            }
+        }
+    }
+}
+
+// ChorusTeleport: up to 16 random spots in a cube of the diameter, the first the mob can stand at (the engine's enderman rules)
+fn chorus_teleport(game: &mut Game<'_>, id: u32, diameter: f64) {
+    use horizon_client::mobs::Species;
+    use horizon_core::random::RandomSource;
+    let Some(i) = game.mobs.iter().position(|m| m.id == id) else {
+        return;
+    };
+    if game.mobs[i].removed || !game.mobs[i].alive() {
+        return;
+    }
+    let height = if game.dim.id() == "minecraft:overworld" {
+        384.0
+    } else {
+        256.0
+    };
+    let mut m = game.mobs[i].clone();
+    let (ox, oy, oz) = (m.position.x, m.position.y, m.position.z);
+    let fox = m.species() == Species::Fox;
+    let mut ok = false;
+    {
+        let mut events = Vec::new();
+        let w = game.mob_world_base(&[]);
+        for _ in 0..16 {
+            let x = ox + (m.random.next_double() - 0.5) * diameter;
+            let dy =
+                m.random.next_int_bound(diameter as i32).unwrap_or(0) - (diameter / 2.0) as i32;
+            let y = (oy + f64::from(dy)).clamp(0.0, height - 1.0);
+            let z = oz + (m.random.next_double() - 0.5) * diameter;
+            if horizon_client::mobs::enderman::teleport_to(&mut m, &w, x, y, z, &mut events) {
+                ok = true;
+                break;
+            }
+        }
+    }
+    if ok {
+        let (nx, ny, nz) = (m.position.x, m.position.y, m.position.z);
+        game.mobs[i] = m;
+        let sound = if fox {
+            "minecraft:entity.fox.teleport"
+        } else {
+            "minecraft:item.chorus_fruit.teleport"
+        };
+        game.audio.play(sound, Some([ox, oy, oz]), 1.0, 1.0);
+        game.audio.play(sound, Some([nx, ny, nz]), 1.0, 1.0);
+    }
+}
+
+// AllPotatoProjectileBlockHitActions: PlantCrop (carrot, potato) and PlaceBlockOnGround (melon, pumpkin)
+fn block_action(game: &mut Game<'_>, ammo: usize, hit: [i32; 3], dir: Direction, loc: [f64; 3]) {
+    let item = AMMO[ammo].items.first().copied().unwrap_or("");
+    let (plant, name) = match item {
+        "minecraft:carrot" => (true, "minecraft:carrots"),
+        "minecraft:potato" => (true, "minecraft:potatoes"),
+        "minecraft:melon" => (false, "minecraft:melon"),
+        "minecraft:pumpkin" => (false, "minecraft:pumpkin"),
+        _ => return,
+    };
+    let n = dir.normal();
+    let p = [hit[0] + n[0], hit[1] + n[1], hit[2] + n[2]];
+    let state = game.world.block(p[0], p[1], p[2]);
+    if !game.res.behaviours().is_replaceable(state) {
+        return;
+    }
+    let Some(new_state) = game.pack.assets.registry.default_state(name) else {
+        return;
+    };
+    let dim = game.dim.clone();
+    if plant {
+        // only on top of a block, and a crop needs farmland under it
+        if dir != Direction::Up || game.native_block(hit) != "minecraft:farmland" {
+            return;
+        }
+        // CropBlock.canSurvive: light 8 or more at the crop (Level.getRawBrightness) or open sky
+        let light = game.world.light(p[0], p[1], p[2]);
+        if (light >> 4).max(light & 15) < 8 {
+            return;
+        }
+        let _ = game.native_set_block(&dim, p, new_state, 3);
+    } else if dir == Direction::Up {
+        let _ = game.native_set_block(&dim, p, new_state, 3);
+    } else {
+        let empty = |game: &Game<'_>, q: [i32; 3]| {
+            game.res
+                .behaviours()
+                .is_air(game.world.block(q[0], q[1], q[2]))
+        };
+        let mut y = loc[1] - 0.5;
+        if !empty(game, [p[0], p[1] + 1, p[2]]) {
+            y = y.min(f64::from(p[1]));
+        }
+        if !empty(game, [p[0], p[1] - 1, p[2]]) {
+            y = y.max(f64::from(p[1]));
+        }
+        use crate::game::native_falling::NativeFalling;
+        let _ = game.native_spawn_falling_block(
+            &dim,
+            new_state,
+            [f64::from(p[0]) + 0.5, y, f64::from(p[2]) + 0.5],
+            [0.0; 3],
+            NativeFalling {
+                drop_item: true,
+                hurts: false,
+            },
+        );
+    }
+}
+
+// The flying shot is drawn as a falling block of create:potato_shot_NN (a small flat item model) that never falls.
+fn shot_vis_find(game: &mut Game<'_>, mark: i32) -> Option<&mut crate::game::FallingBlock> {
+    use horizon_core::position::BlockPos;
+    let key = BlockPos::new(0, -1_000_000, mark);
+    game.falling.iter_mut().find(|f| f.start_pos == key)
+}
+
+fn shot_vis_spawn(game: &mut Game<'_>, s: &mut Shot) {
+    use crate::game::native_falling::NativeFalling;
+    use horizon_core::position::BlockPos;
+    s.vis = -1;
+    let Some(state) = game
+        .pack
+        .assets
+        .registry
+        .default_state(&format!("create:potato_shot_{:02}", s.ammo))
+    else {
+        return;
+    };
+    let dim = game.dim.clone();
+    let at = [s.pos[0], s.pos[1] - 0.375, s.pos[2]];
+    if game.native_spawn_falling_block(
+        &dim,
+        state,
+        at,
+        [0.0; 3],
+        NativeFalling {
+            drop_item: false,
+            hurts: false,
+        },
+    ) {
+        if let Some(f) = game.falling.last_mut() {
+            f.no_gravity = true;
+            f.start_pos = BlockPos::new(0, -1_000_000, s.mark);
+            s.vis = 1;
+        }
+    }
+}
+
+fn shot_vis_move(game: &mut Game<'_>, s: &Shot) {
+    if s.vis != 1 {
+        return;
+    }
+    if let Some(f) = shot_vis_find(game, s.mark) {
+        f.position = horizon_core::geometry::Vec3::new(s.pos[0], s.pos[1] - 0.375, s.pos[2]);
+        f.velocity = horizon_core::geometry::Vec3::ZERO;
+        f.age = 0;
+    }
+}
+
+fn shot_vis_kill(game: &mut Game<'_>, s: &Shot) {
+    if s.vis != 1 {
+        return;
+    }
+    if let Some(f) = shot_vis_find(game, s.mark) {
+        f.drop_item = false;
+        f.age = 601;
+    }
+}
+
+// PotatoCannonProjectileType.dropStack: a thrown stew leaves its bowl where it lands.
+fn potato_drop(game: &mut Game<'_>, ammo: usize, at: [f64; 3]) {
+    if AMMO[ammo].items.contains(&"minecraft:suspicious_stew") {
+        let s = stack_of("minecraft:bowl", 1);
+        game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
+    }
+}
+
+// DivingBootsItem.accelerateDescentUnderwater (EntityTickEvent.Pre): in water (not swimming, not flying) the wearer sinks
+// (-0.05 a tick), a jump from the bottom kicks up by 0.5, and a slow walker on the bottom is sped up by 1.3.
+fn boots_tick(game: &mut Game<'_>) {
+    let boots = game.armor[3]
+        .as_ref()
+        .map(|s| s.item.to_string())
+        .unwrap_or_default();
+    if boots != "create:copper_diving_boots" && boots != "create:netherite_diving_boots" {
+        return;
+    }
+    let sneak = sneaking(game);
+    let pressed = ctrl_pressed(game);
+    let Some(p) = game.player.as_mut() else {
+        return;
+    };
+    if !p.fluids.was_touching_water || p.swimming || p.flying {
+        return;
+    }
+    let grounded = p.ground.on_ground || p.collision.vertical;
+    let mut vy = p.velocity.y;
+    let (mut vx, mut vz) = (p.velocity.x, p.velocity.z);
+    if p.jumping && grounded {
+        vy += 0.5;
+    } else {
+        vy -= 0.05;
+    }
+    let forward = pressed[0];
+    let strafe = pressed[1] != pressed[3];
+    if (vx * vx + vz * vz).sqrt() < 0.145 && (forward || strafe) && !sneak {
+        vx *= 1.3;
+        vz *= 1.3;
+    }
+    p.velocity.x = vx;
+    p.velocity.y = vy;
+    p.velocity.z = vz;
+}
+
+// A worn backtank shows its air (BacktankAirHUD): while the helmet is on, or when it is not full.
+pub fn hud(
+    game: &mut Game<'_>,
+    batch: &mut HudBatch,
+    corners: &mut horizon_client::extras_hud::Corners,
+) {
+    edit_hud(game, batch, corners);
+    let Some(tank) = game.armor[1].clone() else {
+        return;
+    };
+    if !is_backtank(&tank.item) {
+        return;
+    }
+    let air = air_of(game, &tank);
+    let helmet = game.armor[0]
+        .as_ref()
+        .map(|s| is_helmet(&s.item))
+        .unwrap_or(false);
+    if air >= TANK_AIR && !helmet {
+        return;
+    }
+    let corner = horizon_client::extras::Corner::BottomRight;
+    if !game.native_corner_shown(corner) {
+        return;
+    }
+    let (w, h) = (64.0f32, 22.0f32);
+    let (x, y) = corners.place(corner, w, h);
+    game.native_fill(batch, [x, y, w, h], 0x78000000);
+    game.native_item(batch, &tank.item, [x + 3.0, y + 3.0], 16.0);
+    let frac = (air as f32 / TANK_AIR as f32).clamp(0.0, 1.0);
+    game.native_fill(batch, [x + 22.0, y + 8.0, 38.0, 6.0], 0xFF202020);
+    let col = if frac < 0.2 { 0xFFD03030 } else { 0xFF5AB4E6 };
+    game.native_fill(batch, [x + 22.0, y + 8.0, 38.0 * frac, 6.0], col);
+}
+
+// The cogs of a backtank turn about its vertical axis and its shaft sticks out of the back (BacktankRenderer).
+fn backtank_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    block: &str,
+    state: BlockStateId,
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    let Some(f) = game.native_block_state_property(state, "facing") else {
+        return;
+    };
+    let f = f.to_string();
+    let Some(front) = parse_dir(&f) else { return };
+    let ty = match f.as_str() {
+        "east" => 90.0,
+        "south" => 180.0,
+        "west" => 270.0,
+        _ => 0.0,
+    };
+    let speed = f64::from(get_f32(&entity.nbt, "speed"));
+    let t = draw.game_time as f64 + f64::from(draw.partial);
+    let degrees = ((speed * 0.3 * t) % 360.0) as f32;
+    let off = mc_rot([0.0, 6.5 / 16.0 - 0.5, 11.0 / 16.0 - 0.5], 0.0, ty);
+    let pivot = [0.5 + off[0], 0.5 + off[1], 0.5 + off[2]];
+    let part = if block.contains("netherite") {
+        "create:netherite_backtank_cogs_part"
+    } else {
+        "create:copper_backtank_cogs_part"
+    };
+    draw.push();
+    draw.rotate_about([0.0, 1.0, 0.0], degrees, pivot);
+    game.native_draw_block(draw, part, &[("facing", f.as_str())]);
+    draw.pop();
+    half_shaft(game, pos, neg(front), speed, draw);
+    if speed == 0.0 {
+        draw.keep();
+    }
+}
+
+struct Ammo {
+    items: &'static [&'static str],
+    damage: f32,
+    knock: f32,
+    reload: i32,
+    drag: f64,
+    vel: f32,
+    grav: f64,
+    pitch: f32,
+    split: i32,
+    fire: i32,
+    effects: &'static [(&'static str, i32, i32)],
+}
+
+// every value of data/create/create/potato_projectile/type/*.json of the jar (defaults of the codec: damage 1, knockback 1, reload 10, drag 0.99)
+const AMMO: &[Ammo] = &[
+    Ammo {
+        items: &["minecraft:apple"],
+        damage: 5.0,
+        knock: 0.5,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:baked_potato"],
+        damage: 5.0,
+        knock: 0.5,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.25,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 60,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:beetroot"],
+        damage: 2.0,
+        knock: 0.1,
+        reload: 5,
+        drag: 0.99,
+        vel: 1.6,
+        grav: 1.0,
+        pitch: 1.6,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["create:blaze_cake"],
+        damage: 15.0,
+        knock: 0.3,
+        reload: 20,
+        drag: 0.99,
+        vel: 1.1,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 240,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:cake"],
+        damage: 8.0,
+        knock: 0.1,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.1,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:carrot"],
+        damage: 4.0,
+        knock: 0.3,
+        reload: 12,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.5,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["create:chocolate_glazed_berries"],
+        damage: 4.0,
+        knock: 0.2,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.05,
+        grav: 1.0,
+        pitch: 1.25,
+        split: 3,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:chorus_fruit"],
+        damage: 3.0,
+        knock: 0.05,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.2,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:enchanted_golden_apple"],
+        damage: 1.0,
+        knock: 0.05,
+        reload: 100,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[
+            ("minecraft:regeneration", 400, 1),
+            ("minecraft:resistance", 6000, 0),
+            ("minecraft:fire_resistance", 6000, 0),
+            ("minecraft:absorption", 2400, 3),
+        ],
+    },
+    Ammo {
+        items: &[
+            "minecraft:cod",
+            "minecraft:cooked_cod",
+            "minecraft:salmon",
+            "minecraft:cooked_salmon",
+            "minecraft:tropical_fish",
+        ],
+        damage: 4.0,
+        knock: 0.6,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.3,
+        grav: 1.0,
+        pitch: 1.3,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:glistering_melon_slice"],
+        damage: 5.0,
+        knock: 0.1,
+        reload: 8,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.5,
+        split: 1,
+        fire: 0,
+        effects: &[("minecraft:glowing", 100, 0)],
+    },
+    Ammo {
+        items: &["minecraft:glow_berries"],
+        damage: 2.0,
+        knock: 0.05,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.05,
+        grav: 1.0,
+        pitch: 1.2,
+        split: 2,
+        fire: 0,
+        effects: &[("minecraft:glowing", 200, 0)],
+    },
+    Ammo {
+        items: &["minecraft:golden_apple"],
+        damage: 1.0,
+        knock: 0.05,
+        reload: 100,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:golden_carrot"],
+        damage: 12.0,
+        knock: 0.5,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.5,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["create:honeyed_apple"],
+        damage: 6.0,
+        knock: 0.1,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.35,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[("minecraft:slowness", 160, 1)],
+    },
+    Ammo {
+        items: &["minecraft:melon"],
+        damage: 8.0,
+        knock: 2.0,
+        reload: 20,
+        drag: 0.99,
+        vel: 0.95,
+        grav: 1.0,
+        pitch: 0.9,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:melon_slice"],
+        damage: 3.0,
+        knock: 0.1,
+        reload: 8,
+        drag: 0.99,
+        vel: 1.45,
+        grav: 1.0,
+        pitch: 1.5,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:poisonous_potato"],
+        damage: 5.0,
+        knock: 0.05,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.25,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 0,
+        effects: &[("minecraft:poison", 160, 0)],
+    },
+    Ammo {
+        items: &["minecraft:potato"],
+        damage: 5.0,
+        knock: 1.5,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.25,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:pufferfish"],
+        damage: 4.0,
+        knock: 0.4,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.1,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[
+            ("minecraft:poison", 1200, 1),
+            ("minecraft:hunger", 300, 2),
+            ("minecraft:nausea", 300, 0),
+        ],
+    },
+    Ammo {
+        items: &["minecraft:pumpkin"],
+        damage: 6.0,
+        knock: 2.0,
+        reload: 15,
+        drag: 0.99,
+        vel: 0.95,
+        grav: 1.0,
+        pitch: 0.9,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:pumpkin_pie"],
+        damage: 7.0,
+        knock: 0.05,
+        reload: 15,
+        drag: 0.99,
+        vel: 1.1,
+        grav: 1.0,
+        pitch: 1.1,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:suspicious_stew"],
+        damage: 3.0,
+        knock: 0.2,
+        reload: 40,
+        drag: 0.99,
+        vel: 0.8,
+        grav: 1.0,
+        pitch: 1.0,
+        split: 1,
+        fire: 0,
+        effects: &[],
+    },
+    Ammo {
+        items: &["minecraft:sweet_berries"],
+        damage: 3.0,
+        knock: 0.1,
+        reload: 10,
+        drag: 0.99,
+        vel: 1.05,
+        grav: 1.0,
+        pitch: 1.25,
+        split: 3,
+        fire: 0,
+        effects: &[],
+    },
+];
+
+// ---- the six frequency slots of the Linked Controller ----
+// The jar opens LinkedControllerMenu (twelve ghost slots, a pair of items for each button). The engine has no screen that an
+// item can open for the local player, so the same twelve slots are edited on the HUD: A/D pick the button, W/S the first or
+// second item, use puts the item of the other hand there (an empty hand clears it), sneak + use is done.
+#[derive(Clone, Default)]
+struct Edit {
+    sel: usize,
+    prev: [bool; 4],
+    lock: [f64; 3],
+}
+
+static EDIT: Mutex<Option<Edit>> = Mutex::new(None);
+static EDIT_LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-100);
+
+fn edit_get() -> Option<Edit> {
+    EDIT.lock().ok().and_then(|g| g.clone())
+}
+
+fn edit_put(e: Option<Edit>) {
+    if let Ok(mut g) = EDIT.lock() {
+        *g = e;
+    }
+}
+
+fn edit_start(game: &mut Game<'_>) {
+    if controller_hand(game).is_none() {
+        return;
+    }
+    let c = ctrl_get();
+    if c.active || c.bind {
+        ctrl_stop(game);
+    }
+    let lock = game
+        .player
+        .as_ref()
+        .map(|p| [p.position.x, p.position.y, p.position.z])
+        .unwrap_or_default();
+    let p = ctrl_pressed(game);
+    edit_put(Some(Edit {
+        sel: 0,
+        prev: [p[0], p[1], p[2], p[3]],
+        lock,
+    }));
+    say(game, "Controller frequencies: A/D pick the button, W/S the first or second item, use sets it from your other hand (empty hand clears), sneak + use is done");
+}
+
+// A use while editing: true when it was taken (sneak + use leaves, use sets the slot).
+fn edit_use(game: &mut Game<'_>) -> bool {
+    let Some(e) = edit_get() else { return false };
+    let now = game.ticks as i64;
+    if now - EDIT_LAST.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+        return true;
+    }
+    EDIT_LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+    if sneaking(game) {
+        edit_put(None);
+        return true;
+    }
+    let Some(off) = controller_hand(game) else {
+        edit_put(None);
+        return true;
+    };
+    let source = if off {
+        game.held().map(|s| s.item.to_string())
+    } else {
+        game.offhand.as_ref().map(|s| s.item.to_string())
+    };
+    let cur = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(stack) = cur else { return true };
+    let mut list = freq_list(game, &stack);
+    let (b, h) = (e.sel / 2, e.sel % 2);
+    let mut parts: Vec<String> = list[b].split('|').map(String::from).collect();
+    while parts.len() < 2 {
+        parts.push(String::new());
+    }
+    parts[h] = source.filter(|s| s != CONTROLLER).unwrap_or_default();
+    list[b] = if parts[0].is_empty() && parts[1].is_empty() {
+        String::new()
+    } else {
+        format!("{}|{}", parts[0], parts[1])
+    };
+    hand_set_freq(game, off, &list);
+    true
+}
+
+fn edit_tick(game: &mut Game<'_>) {
+    let Some(mut e) = edit_get() else { return };
+    let spectator = game.player.as_ref().map(|p| p.spectator).unwrap_or(false);
+    if spectator
+        || game.keys.contains(&winit::keyboard::KeyCode::Escape)
+        || controller_hand(game).is_none()
+    {
+        edit_put(None);
+        return;
+    }
+    let k = ctrl_pressed(game);
+    cancel_move(game, e.lock);
+    let now = [k[0], k[1], k[2], k[3]];
+    let (mut b, mut h) = (e.sel / 2, e.sel % 2);
+    if now[1] && !e.prev[1] {
+        b = (b + 5) % 6;
+    }
+    if now[3] && !e.prev[3] {
+        b = (b + 1) % 6;
+    }
+    if now[0] && !e.prev[0] {
+        h = 0;
+    }
+    if now[2] && !e.prev[2] {
+        h = 1;
+    }
+    e.sel = b * 2 + h;
+    e.prev = now;
+    edit_put(Some(e));
+}
+
+fn edit_hud(
+    game: &mut Game<'_>,
+    batch: &mut HudBatch,
+    corners: &mut horizon_client::extras_hud::Corners,
+) {
+    let Some(e) = edit_get() else { return };
+    let Some(off) = controller_hand(game) else {
+        return;
+    };
+    let cur = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(stack) = cur else { return };
+    let list = freq_list(game, &stack);
+    let corner = horizon_client::extras::Corner::TopLeft;
+    if !game.native_corner_shown(corner) {
+        return;
+    }
+    let (w, h) = (170.0f32, 20.0 + 6.0 * 22.0 + 22.0);
+    let (x, y) = corners.place(corner, w, h);
+    game.native_fill(batch, [x, y, w, h], 0xB0000000);
+    game.native_text(
+        batch,
+        "Controller frequencies",
+        [x + 4.0, y + 4.0],
+        0xFFFFFF,
+        true,
+    );
+    for b in 0..6 {
+        let ry = y + 16.0 + b as f32 * 22.0;
+        game.native_text(batch, KEY_NAMES[b], [x + 4.0, ry + 6.0], 0xE0E0E0, true);
+        let parts: Vec<&str> = list[b].split('|').collect();
+        for half in 0..2 {
+            let sx = x + 66.0 + half as f32 * 44.0;
+            if e.sel == b * 2 + half {
+                game.native_fill(batch, [sx - 2.0, ry - 2.0, 22.0, 22.0], 0xFFE0C040);
+            }
+            game.native_fill(batch, [sx, ry, 18.0, 18.0], 0xFF3A3A3A);
+            if let Some(item) = parts.get(half).filter(|s| !s.is_empty()) {
+                game.native_item(batch, item, [sx + 1.0, ry + 1.0], 16.0);
+            }
+        }
+    }
+    game.native_text(
+        batch,
+        "A/D button, W/S item, use: set",
+        [x + 4.0, y + h - 18.0],
+        0xC0C0C0,
+        true,
+    );
+    game.native_text(
+        batch,
+        "sneak + use: done",
+        [x + 4.0, y + h - 9.0],
+        0xC0C0C0,
+        true,
+    );
+}
+
+// ---- the frequency screen of the Linked Controller ----
+// LinkedControllerMenu: twelve ghost slots, button i with the slots 2i and 2i+1. It is a server menu of the engine (a chest
+// menu a mod fills, no click moves anything): the first items of the six buttons in the top row, the second items under them.
+// A click on an item of your inventory picks it, a click on a slot puts the picked item there (nothing picked clears it).
+struct FMenu {
+    uuid: u128,
+    window: i32,
+    freq: [String; 6],
+    picked: Option<String>,
+    // the real screen of the engine's item menus (native_open_item_menu), not the chest-style fallback
+    live: bool,
+}
+
+static FMENU: Mutex<Option<FMenu>> = Mutex::new(None);
+// (player, inventory slot of the controller, its frequencies): written to the stack by the player's next inventory tick
+static FPENDING: Mutex<Vec<(u128, i32, [String; 6])>> = Mutex::new(Vec::new());
+static FMENU_SLOT: Mutex<Vec<(u128, i32)>> = Mutex::new(Vec::new());
+
+fn fmenu_items(f: &[String; 6]) -> Vec<Option<ItemStack>> {
+    let mut items: Vec<Option<ItemStack>> = vec![None; 18];
+    for (b, v) in f.iter().enumerate() {
+        for (half, id) in v.split('|').take(2).enumerate() {
+            if !id.is_empty() {
+                items[half * 9 + 1 + b] = Some(ItemStack {
+                    item: id.into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                });
+            }
+        }
+    }
+    items
+}
+
+fn fmenu_open(game: &mut Game<'_>) {
+    let Some(off) = controller_hand(game) else {
+        return;
+    };
+    let c = ctrl_get();
+    if c.active || c.bind {
+        ctrl_stop(game);
+    }
+    // a player the engine's server knows (a guest, or the host acting through the server); otherwise the HUD editor
+    let Some(player) = game.native_acting_player() else {
+        edit_start(game);
+        return;
+    };
+    let slot = if off { -106 } else { game.selected as i32 };
+    let stack = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(stack) = stack else { return };
+    let freq = freq_list(game, &stack);
+    // the real screen: Create's own background, twelve ghost slots, your inventory under it (needs the engine's item menus)
+    let ghosts: Vec<usize> = (0..12).collect();
+    if let Some(window) = game.native_open_item_menu(
+        player.uuid,
+        FMENU_ID,
+        horizon_client::text::Text::literal("Linked Controller"),
+        fmenu_live_items(&freq),
+        ghosts,
+        Vec::new(),
+    ) {
+        if let Ok(mut s) = FMENU_SLOT.lock() {
+            s.retain(|(u, _)| *u != player.uuid);
+            s.push((player.uuid, slot));
+        }
+        if let Ok(mut m) = FMENU.lock() {
+            *m = Some(FMenu {
+                uuid: player.uuid,
+                window,
+                freq,
+                picked: None,
+                live: true,
+            });
+        }
+        return;
+    }
+    let items = fmenu_items(&freq);
+    if let Some(window) = game.native_open_menu(
+        player.uuid,
+        2,
+        horizon_client::text::Text::literal("Linked Controller"),
+        items,
+    ) {
+        if let Ok(mut s) = FMENU_SLOT.lock() {
+            s.retain(|(u, _)| *u != player.uuid);
+            s.push((player.uuid, slot));
+        }
+        if let Ok(mut m) = FMENU.lock() {
+            *m = Some(FMenu {
+                uuid: player.uuid,
+                window,
+                freq,
+                picked: None,
+                live: false,
+            });
+        }
+    } else {
+        // no server menu for this player (not a guest of the engine's server): the HUD editor
+        edit_start(game);
+    }
+}
+
+pub fn menu_clicked(
+    game: &mut Game<'_>,
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    button: i32,
+    mode: i32,
+) {
+    if flt_clicked(game, uuid, window, slot, button, mode)
+        || att_clicked(game, uuid, window, slot, button, mode)
+    {
+        return;
+    }
+    let mut guard = match FMENU.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let Some(m) = guard.as_mut() else { return };
+    if m.uuid != uuid || m.window != window {
+        return;
+    }
+    if m.live && mode == -1 {
+        // a button of the screen (the engine sends it as mode -1): 0 reset, 1 confirm
+        if button == 0 {
+            m.freq = Default::default();
+            drop(guard);
+            game.native_set_menu_items(uuid, vec![None; 12]);
+            let at = FMENU_SLOT
+                .lock()
+                .ok()
+                .and_then(|s| s.iter().find(|(u, _)| *u == uuid).map(|(_, i)| *i));
+            if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
+                p.retain(|(u, s, _)| !(*u == uuid && *s == at));
+                p.push((uuid, at, Default::default()));
+            }
+        } else if button == 1 {
+            drop(guard);
+            game.native_close_menu(uuid);
+        }
+        return;
+    }
+    if m.live {
+        // a ghost slot changed (the engine already copied or cleared it): read the twelve and keep them for the stack
+        if !(0..12).contains(&slot) {
+            return;
+        }
+        let items = game.native_menu_items(uuid);
+        let id_at = |i: usize| -> String {
+            items
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .map(|s| s.item.to_string())
+                .unwrap_or_default()
+        };
+        let mut freq: [String; 6] = Default::default();
+        for b in 0..6 {
+            let (a, c) = (id_at(2 * b), id_at(2 * b + 1));
+            freq[b] = if a.is_empty() && c.is_empty() {
+                String::new()
+            } else {
+                format!("{a}|{c}")
+            };
+        }
+        m.freq = freq.clone();
+        drop(guard);
+        let at = FMENU_SLOT
+            .lock()
+            .ok()
+            .and_then(|s| s.iter().find(|(u, _)| *u == uuid).map(|(_, i)| *i));
+        if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
+            p.retain(|(u, s, _)| !(*u == uuid && *s == at));
+            p.push((uuid, at, freq));
+        }
+        return;
+    }
+    if (0..18).contains(&slot) {
+        let (row, col) = ((slot / 9) as usize, (slot % 9) as usize);
+        if !(1..=6).contains(&col) {
+            return;
+        }
+        let b = col - 1;
+        let mut parts: Vec<String> = m.freq[b].split('|').map(String::from).collect();
+        while parts.len() < 2 {
+            parts.push(String::new());
+        }
+        // a ghost slot: the picked item is copied into it, with nothing picked the slot is cleared
+        parts[row] = m.picked.clone().unwrap_or_default();
+        m.freq[b] = if parts[0].is_empty() && parts[1].is_empty() {
+            String::new()
+        } else {
+            format!("{}|{}", parts[0], parts[1])
+        };
+        let items = fmenu_items(&m.freq);
+        let freq = m.freq.clone();
+        drop(guard);
+        game.native_set_menu_items(uuid, items);
+        let at = FMENU_SLOT
+            .lock()
+            .ok()
+            .and_then(|s| s.iter().find(|(u, _)| *u == uuid).map(|(_, i)| *i));
+        if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
+            p.retain(|(u, s, _)| !(*u == uuid && *s == at));
+            p.push((uuid, at, freq));
+        }
+    } else if let Some(i) = crate::game::native_menus::native_menu_inventory_slot(18, slot) {
+        m.picked = game
+            .native_player_stacks(uuid)
+            .and_then(|s| s.get(i).cloned().flatten())
+            .map(|s| s.item.to_string());
+    }
+}
+
+pub fn menu_closed(_game: &mut Game<'_>, uuid: u128, window: i32) {
+    flt_closed(uuid, window);
+    att_closed(uuid, window);
+    if let Ok(mut m) = FMENU.lock() {
+        if m.as_ref()
+            .is_some_and(|x| x.uuid == uuid && x.window == window)
+        {
+            *m = None;
+        }
+    }
+}
+
+// The player's next inventory tick writes the new frequencies into the controller stack (the menu hooks have no player's
+// stack swapped in).
+fn fpending_apply(game: &mut Game<'_>, slot: i32) {
+    flt_apply(game, slot);
+    att_apply(game, slot);
+    let Ok(mut p) = FPENDING.lock() else { return };
+    if p.is_empty() {
+        return;
+    }
+    let Some(pl) = game.native_acting_player() else {
+        return;
+    };
+    let Some(i) = p.iter().position(|(u, s, _)| *u == pl.uuid && *s == slot) else {
+        return;
+    };
+    let (_, _, f) = p.remove(i);
+    drop(p);
+    let snapshot = game
+        .native_carried_stack(slot)
+        .filter(|s| &*s.item == CONTROLLER)
+        .map(|s| s.clone());
+    if let Some(mut st) = snapshot {
+        freq_store(game, &mut st, &f);
+        if let Some(s) = game.native_carried_stack(slot) {
+            *s = st;
+        }
+    }
+}
+
+// ---- the real frequency screen: LinkedControllerMenu / LinkedControllerScreen ----
+// Menu type create:linked_controller (12 slots, all ghosts). Slots: addSlots, x = 12 then +24 per column and +11 more after
+// the fourth, y = 34 + 18 * row, slot 2 * column + row; the player's inventory at (8, 131). Screen: AllGuiTextures.LINKED_CONTROLLER
+// (curiosities_2, 179 x 109) and PLAYER_INVENTORY (player_inventory, 176 x 108) under it at y 109 + 4, the title at (15, 4) in 0x592424.
+const FMENU_ID: &str = "create:linked_controller";
+
+fn fmenu_live_items(f: &[String; 6]) -> Vec<Option<ItemStack>> {
+    let mut items: Vec<Option<ItemStack>> = vec![None; 12];
+    for (b, v) in f.iter().enumerate() {
+        for (half, id) in v.split('|').take(2).enumerate() {
+            if !id.is_empty() {
+                items[2 * b + half] = Some(ItemStack {
+                    item: id.into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                });
+            }
+        }
+    }
+    items
+}
+
+fn fmenu_screen(block: &str, screen: &mut Option<NativeScreen>) -> bool {
+    if block != FMENU_ID {
+        return false;
+    }
+    let mut slots = Vec::new();
+    for col in 0..6 {
+        let x = 12.0 + 24.0 * col as f32 + if col >= 4 { 11.0 } else { 0.0 };
+        for row in 0..2 {
+            slots.push(Some([x, 34.0 + 18.0 * row as f32]));
+        }
+    }
+    *screen = Some(NativeScreen {
+        width: 179.0,
+        height: 221.0,
+        slots,
+        inventory_y: 131.0,
+        inventory_x: 8.0,
+        own_labels: true,
+        ..Default::default()
+    });
+    true
+}
+
+fn fmenu_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let [ox, oy] = origin;
+    // the controller, big, behind the panel on the right edge (Java: GuiGameElement at (width - 4, height - 56), scale 5)
+    game.native_item(batch, CONTROLLER, [ox + 175.0, oy + 53.0], 80.0);
+    game.native_sprite(
+        batch,
+        "create:gui/curiosities_2",
+        [0.0, 0.0, 179.0, 109.0],
+        [ox, oy, 179.0, 109.0],
+    );
+    game.native_sprite(
+        batch,
+        "create:gui/player_inventory",
+        [0.0, 0.0, 176.0, 108.0],
+        [ox + 1.0, oy + 113.0, 176.0, 108.0],
+    );
+    let title = game
+        .native_screen_title()
+        .unwrap_or_else(|| "Linked Controller".to_string());
+    game.native_text(batch, &title, [ox + 15.0, oy + 4.0], 0x592424, false);
+    // the two IconButtons (18 x 18) at (width - 62, height - 24) and (width - 33, height - 24): trash = reset, confirm = close
+    let cur = game.native_cursor();
+    for (x, icon) in [(117.0_f32, [16.0_f32, 0.0_f32]), (146.0, [0.0, 16.0])] {
+        let (bx, by) = (ox + x, oy + 85.0);
+        let hover = cur[0] >= bx && cur[0] < bx + 18.0 && cur[1] >= by && cur[1] < by + 18.0;
+        let u = if hover { 18.0 } else { 0.0 };
+        game.native_sprite(
+            batch,
+            "create:gui/widgets",
+            [u, 0.0, 18.0, 18.0],
+            [bx, by, 18.0, 18.0],
+        );
+        game.native_sprite(
+            batch,
+            "create:gui/icons",
+            [icon[0], icon[1], 16.0, 16.0],
+            [bx + 1.0, by + 1.0, 16.0, 16.0],
+        );
+    }
+}
+
+fn fmenu_hit(at: [f32; 2]) -> Option<i32> {
+    let inside = |x: f32| at[0] >= x && at[0] < x + 18.0 && at[1] >= 85.0 && at[1] < 103.0;
+    if inside(117.0) {
+        Some(0)
+    } else if inside(146.0) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+// A filled ghost slot's tooltip gets "Keybind: <key>, Freq. #n" in gold (LinkedControllerScreen.getTooltipFromContainerItem:
+// slots 0 to 11 (game slots 300 to 311), the key of ControlsUtil.standardControls[slot / 2], the frequency 1 + slot % 2).
+pub fn tooltip(
+    game: &Game<'_>,
+    stack: &ItemStack,
+    lines: &mut Vec<(horizon_client::text::Text, u32)>,
+) {
+    if &*stack.item == FILTER {
+        flt_tooltip(game, stack, lines);
+        return;
+    }
+    if &*stack.item == ATTR_FILTER {
+        att_tooltip(game, stack, lines);
+        return;
+    }
+    if !game.native_screen_shown()
+        || game.native_screen_title().as_deref() != Some("Linked Controller")
+    {
+        return;
+    }
+    let Some(slot) = game.inventory_target().0 else {
+        return;
+    };
+    if !(300..312).contains(&slot) {
+        return;
+    }
+    let i = slot - 300;
+    let key = ["W", "S", "A", "D", "Space", "Left Shift"][i / 2];
+    lines.push((
+        horizon_client::text::Text::literal(format!("Keybind: {key}, Freq. #{}", 1 + i % 2)),
+        0xFFAA00FF,
+    ));
+}
+
+// ==== List Filter (create:filter): FilterItem, ListFilterItem, FilterMenu, FilterScreen (read from the Create 6.0.10 jar) ====
+// Data: filter_items (an ItemContainerContents of up to 18 ghost items, slot = column + 9 * row), filter_items_blacklist and
+// filter_items_respect_nbt (booleans). Menu: 18 ghost slots at (23 + 18 * column, 25 + 18 * row), the player's inventory at (38, 121).
+// Screen: AllGuiTextures.FILTER (filters, 214 x 99), the inventory under it at y 99 + 4, x centred. Buttons (18 x 18) at y 75:
+// deny-list 18, allow-list 36, respect data 60, ignore data 78, reset (width - 62) and confirm (width - 33).
+const FILTER: &str = "create:filter";
+const FLT_MENU_ID: &str = "create:filter";
+const FLT_ITEMS: &str = "create:filter_items";
+const FLT_BLACKLIST: &str = "create:filter_items_blacklist";
+const FLT_RESPECT: &str = "create:filter_items_respect_nbt";
+
+struct FltUi {
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    items: Vec<String>,
+    // the ghost stacks with their data (what "respect data" compares)
+    stacks: Vec<Option<ItemStack>>,
+    blacklist: bool,
+    respect: bool,
+}
+
+static FLT: Mutex<Option<FltUi>> = Mutex::new(None);
+// (player, inventory slot of the filter, items, blacklist, respect data): written to the stack by the player's next inventory tick
+static FLT_PENDING: Mutex<Vec<(u128, i32, Vec<String>, Vec<Option<ItemStack>>, bool, bool)>> =
+    Mutex::new(Vec::new());
+// the buttons: (x, id the engine sends, icon in icons.png)
+const FLT_BUTTONS: [(f32, i32, [f32; 2]); 6] = [
+    (152.0, 0, [16.0, 0.0]),
+    (181.0, 1, [0.0, 16.0]),
+    (18.0, 2, [128.0, 0.0]),
+    (36.0, 3, [144.0, 0.0]),
+    (60.0, 4, [208.0, 0.0]),
+    (78.0, 5, [224.0, 0.0]),
+];
+
+fn flt_read(game: &Game<'_>, stack: &ItemStack) -> (Vec<String>, bool, bool) {
+    let mut items = vec![String::new(); 18];
+    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FLT_ITEMS) {
+        for t in list.iter() {
+            if let Tag::Compound(c) = t {
+                let slot = get_int(c, "slot", -1);
+                if let Some(Tag::Compound(item)) = c.get(&JavaString::from("item")) {
+                    if (0..18).contains(&slot) {
+                        items[slot as usize] = get_text(item, "id");
+                    }
+                }
+            }
+        }
+    }
+    let flag =
+        |id: &str| matches!(game.native_component(stack, id), Ok(Some(Tag::Byte(b))) if *b != 0);
+    (items, flag(FLT_BLACKLIST), flag(FLT_RESPECT))
+}
+
+// the filter's ghost items with their data (ItemContainerContents holds full stacks)
+fn flt_read_stacks(game: &Game<'_>, stack: &ItemStack) -> Vec<Option<ItemStack>> {
+    let mut out: Vec<Option<ItemStack>> = vec![None; 18];
+    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FLT_ITEMS) {
+        for t in list.iter() {
+            if let Tag::Compound(c) = t {
+                let slot = get_int(c, "slot", -1);
+                if let Some(item) = c.get(&JavaString::from("item")) {
+                    if (0..18).contains(&slot) {
+                        out[slot as usize] =
+                            horizon_client::save::item_from_nbt(item).map(|mut s| {
+                                s.count = 1;
+                                s
+                            });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// AbstractFilterMenu.saveData and FilterMenu.saveData
+fn flt_store(
+    game: &Game<'_>,
+    stack: &mut ItemStack,
+    items: &[String],
+    stacks: &[Option<ItemStack>],
+    black: bool,
+    respect: bool,
+) {
+    let any = items.iter().any(|i| !i.is_empty());
+    if any {
+        let mut list: Vec<Tag> = Vec::new();
+        for (i, id) in items.iter().enumerate() {
+            if id.is_empty() {
+                continue;
+            }
+            let item = match stacks.get(i).and_then(|s| s.as_ref()) {
+                Some(st) => match horizon_client::save::item_to_nbt(st) {
+                    Tag::Compound(c) => c,
+                    _ => {
+                        let mut c = Compound::new();
+                        put_text(&mut c, "id", id);
+                        c
+                    }
+                },
+                None => {
+                    let mut c = Compound::new();
+                    put_text(&mut c, "id", id);
+                    c
+                }
+            };
+            let mut c = Compound::new();
+            put_int(&mut c, "slot", i as i32);
+            c.insert(JavaString::from("item"), Tag::Compound(item));
+            list.push(Tag::Compound(c));
+        }
+        let _ = game.native_set_component(stack, FLT_ITEMS, Tag::List(list));
+    } else {
+        let _ = game.native_remove_component(stack, FLT_ITEMS);
+    }
+    let _ = game.native_set_component(stack, FLT_RESPECT, Tag::Byte(respect as i8));
+    let _ = game.native_set_component(stack, FLT_BLACKLIST, Tag::Byte(black as i8));
+    if !respect && !black && !any {
+        let _ = game.native_remove_component(stack, FLT_RESPECT);
+        let _ = game.native_remove_component(stack, FLT_BLACKLIST);
+    }
+}
+
+// ListFilterItem.use: opens the filter's menu
+fn flt_open(game: &mut Game<'_>) {
+    let Some(player) = game.native_acting_player() else {
+        return;
+    };
+    let main = game.held().map(|h| &*h.item == FILTER).unwrap_or(false);
+    let off = !main
+        && game
+            .offhand
+            .as_ref()
+            .map(|h| &*h.item == FILTER)
+            .unwrap_or(false);
+    if !main && !off {
+        return;
+    }
+    let slot = if off { -106 } else { game.selected as i32 };
+    let stack = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(stack) = stack else { return };
+    let (items, blacklist, respect) = flt_read(game, &stack);
+    let stacks = flt_read_stacks(game, &stack);
+    let live: Vec<Option<ItemStack>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            if id.is_empty() {
+                return None;
+            }
+            stacks.get(i).cloned().flatten().or_else(|| {
+                Some(ItemStack {
+                    item: id.as_str().into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                })
+            })
+        })
+        .collect();
+    if let Some(window) = game.native_open_item_menu(
+        player.uuid,
+        FLT_MENU_ID,
+        horizon_client::text::Text::literal("List Filter"),
+        live,
+        (0..18).collect(),
+        Vec::new(),
+    ) {
+        if let Ok(mut f) = FLT.lock() {
+            *f = Some(FltUi {
+                uuid: player.uuid,
+                window,
+                slot,
+                items,
+                stacks,
+                blacklist,
+                respect,
+            });
+        }
+        // the option buttons' green state travels as the menu's data slots, so a LAN client sees it too
+        game.native_set_menu_data(player.uuid, vec![i32::from(blacklist), i32::from(respect)]);
+    }
+}
+
+fn flt_queue(ui: &FltUi) {
+    if let Ok(mut p) = FLT_PENDING.lock() {
+        p.retain(|(u, s, ..)| !(*u == ui.uuid && *s == ui.slot));
+        p.push((
+            ui.uuid,
+            ui.slot,
+            ui.items.clone(),
+            ui.stacks.clone(),
+            ui.blacklist,
+            ui.respect,
+        ));
+    }
+}
+
+// a ghost slot changed or a button was pressed (the engine sends buttons as mode -1): true when the menu is the filter's
+fn flt_clicked(
+    game: &mut Game<'_>,
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    button: i32,
+    mode: i32,
+) -> bool {
+    let mut guard = match FLT.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let Some(ui) = guard.as_mut() else {
+        return false;
+    };
+    if ui.uuid != uuid || ui.window != window {
+        return false;
+    }
+    if mode == -1 {
+        match button {
+            0 => {
+                ui.items = vec![String::new(); 18];
+                ui.stacks = vec![None; 18];
+                flt_queue(ui);
+                drop(guard);
+                game.native_set_menu_items(uuid, vec![None; 18]);
+            }
+            1 => {
+                drop(guard);
+                game.native_close_menu(uuid);
+            }
+            2..=5 => {
+                if button < 4 {
+                    ui.blacklist = button == 2;
+                } else {
+                    ui.respect = button == 4;
+                }
+                flt_queue(ui);
+                let data = vec![i32::from(ui.blacklist), i32::from(ui.respect)];
+                drop(guard);
+                game.native_set_menu_data(uuid, data);
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if (0..18).contains(&slot) {
+        let items = game.native_menu_items(uuid);
+        ui.items = (0..18)
+            .map(|i| {
+                items
+                    .get(i)
+                    .and_then(|s| s.as_ref())
+                    .map(|s| s.item.to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        ui.stacks = (0..18)
+            .map(|i| {
+                items.get(i).cloned().flatten().map(|mut s| {
+                    s.count = 1;
+                    s
+                })
+            })
+            .collect();
+        flt_queue(ui);
+    }
+    true
+}
+
+fn flt_closed(uuid: u128, window: i32) {
+    if let Ok(mut f) = FLT.lock() {
+        if f.as_ref()
+            .is_some_and(|x| x.uuid == uuid && x.window == window)
+        {
+            *f = None;
+        }
+    }
+}
+
+// the player's next inventory tick writes the filter into its stack (the menu hooks have no player's stack swapped in)
+fn flt_apply(game: &mut Game<'_>, slot: i32) {
+    let Ok(mut p) = FLT_PENDING.lock() else {
+        return;
+    };
+    if p.is_empty() {
+        return;
+    }
+    let Some(pl) = game.native_acting_player() else {
+        return;
+    };
+    let Some(i) = p.iter().position(|(u, s, ..)| *u == pl.uuid && *s == slot) else {
+        return;
+    };
+    let (_, _, items, stacks, black, respect) = p.remove(i);
+    drop(p);
+    let snapshot = game
+        .native_carried_stack(slot)
+        .filter(|s| &*s.item == FILTER)
+        .map(|s| s.clone());
+    if let Some(mut st) = snapshot {
+        flt_store(game, &mut st, &items, &stacks, black, respect);
+        if let Some(s) = game.native_carried_stack(slot) {
+            *s = st;
+        }
+    }
+}
+
+fn flt_screen(block: &str, screen: &mut Option<NativeScreen>) -> bool {
+    if block != FLT_MENU_ID {
+        return false;
+    }
+    let mut slots = Vec::new();
+    for row in 0..2 {
+        for col in 0..9 {
+            slots.push(Some([23.0 + 18.0 * col as f32, 25.0 + 18.0 * row as f32]));
+        }
+    }
+    *screen = Some(NativeScreen {
+        width: 214.0,
+        height: 211.0,
+        slots,
+        inventory_y: 121.0,
+        inventory_x: 38.0,
+        own_labels: true,
+        // Java's filter screen sits at (-11, +5) from the centre (the item icon hangs off the right edge)
+        offset: [-11.0, 5.0],
+    });
+    true
+}
+
+fn flt_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], data: &[i32]) {
+    let [ox, oy] = origin;
+    // the filter, big, behind the panel on the right edge (Java: at (width + 8, height - 52), scale 4)
+    game.native_item(batch, FILTER, [ox + 222.0, oy + 47.0], 64.0);
+    game.native_sprite(
+        batch,
+        "create:gui/filters",
+        [0.0, 0.0, 214.0, 99.0],
+        [ox, oy, 214.0, 99.0],
+    );
+    game.native_sprite(
+        batch,
+        "create:gui/player_inventory",
+        [0.0, 0.0, 176.0, 108.0],
+        [ox + 30.0, oy + 103.0, 176.0, 108.0],
+    );
+    let title = game
+        .native_screen_title()
+        .unwrap_or_else(|| "List Filter".to_string());
+    let w = game.native_text_width(&title);
+    game.native_text(
+        batch,
+        &title,
+        [ox + (214.0 - 8.0) / 2.0 - w / 2.0, oy + 4.0],
+        0x303030,
+        false,
+    );
+    let black = data.first().is_some_and(|&v| v != 0);
+    let respect = data.get(1).is_some_and(|&v| v != 0);
+    let cur = game.native_cursor();
+    for (x, id, icon) in FLT_BUTTONS {
+        let (bx, by) = (ox + x, oy + 75.0);
+        let hover = cur[0] >= bx && cur[0] < bx + 18.0 && cur[1] >= by && cur[1] < by + 18.0;
+        let green = match id {
+            2 => black,
+            3 => !black,
+            4 => respect,
+            5 => !respect,
+            _ => false,
+        };
+        let u = if hover {
+            18.0
+        } else if green {
+            72.0
+        } else {
+            0.0
+        };
+        game.native_sprite(
+            batch,
+            "create:gui/widgets",
+            [u, 0.0, 18.0, 18.0],
+            [bx, by, 18.0, 18.0],
+        );
+        game.native_sprite(
+            batch,
+            "create:gui/icons",
+            [icon[0], icon[1], 16.0, 16.0],
+            [bx + 1.0, by + 1.0, 16.0, 16.0],
+        );
+    }
+}
+
+fn flt_hit(at: [f32; 2]) -> Option<i32> {
+    FLT_BUTTONS
+        .iter()
+        .find(|(x, _, _)| at[0] >= *x && at[0] < *x + 18.0 && at[1] >= 75.0 && at[1] < 93.0)
+        .map(|(_, id, _)| *id)
+}
+
+// the four option buttons' tooltips (AbstractFilterScreen.handleTooltips: the title, then the description)
+pub fn screen_tooltip(block: &str, at: [f32; 2], lines: &mut Vec<String>) {
+    if block == ATT_MENU_ID {
+        att_screen_tooltip(block, at, lines);
+        return;
+    }
+    if block != FLT_MENU_ID {
+        return;
+    }
+    let (title, text) = match flt_hit(at) {
+        Some(2) => (
+            "Deny-List",
+            "Items pass if they do NOT match any of the above. An empty Deny-List accepts everything.",
+        ),
+        Some(3) => (
+            "Allow-List",
+            "Items pass if they match any of the above. An empty Allow-List rejects everything.",
+        ),
+        Some(4) => (
+            "Respect Data",
+            "Items only match if their durability, enchantments, and other attributes match as well.",
+        ),
+        Some(5) => ("Ignore Data", "Items match regardless of their attributes."),
+        _ => return,
+    };
+    lines.push(format!("§f{title}"));
+    let mut row = String::new();
+    for word in text.split(' ') {
+        if !row.is_empty() && row.len() + word.len() + 1 > 34 {
+            lines.push(format!("§7{row}"));
+            row.clear();
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        lines.push(format!("§7{row}"));
+    }
+}
+
+// ListFilterItem.getExtraTooltip: the mode, then up to four item names
+fn flt_tooltip(
+    game: &Game<'_>,
+    stack: &ItemStack,
+    lines: &mut Vec<(horizon_client::text::Text, u32)>,
+) {
+    let (items, black, _) = flt_read(game, stack);
+    if items.iter().all(|i| i.is_empty()) {
+        return;
+    }
+    let text = |s: String| horizon_client::text::Text::literal(s);
+    lines.push((
+        text(if black { "Deny-List" } else { "Allow-List" }.to_string()),
+        0xFFAA00FF,
+    ));
+    let mut shown = 0;
+    for id in &items {
+        if shown > 3 {
+            lines.push((text("- ...".to_string()), 0x555555FF));
+            break;
+        }
+        if id.is_empty() {
+            continue;
+        }
+        lines.push((
+            text(format!("- {}", game.item_display_name(id).plain())),
+            0xAAAAAAFF,
+        ));
+        shown += 1;
+    }
+}
+
+// ---- filters in the machines: a brass funnel, brass tunnel, smart chute or deployer keeps its filter as a text. An item is the
+// item's id; a List Filter is "create:filter#<deny><respect>|id,id,..." (FilterItemStack.ListFilterItemStack: one of the items
+// matches -> allowed unless it is a deny-list; none does -> allowed only if it is a deny-list; an empty allow-list takes nothing).
+// The machines carry items as ids only, so "respect data" compares ids like "ignore data" does.
+fn filter_ok(filter: &str, item: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if item.contains('@') {
+        return filter_ok_stack(filter, &stack_of(item, 1));
+    }
+    if let Some(rest) = filter.strip_prefix("create:attribute_filter#") {
+        return att_test(rest, &stack_of(item, 1));
+    }
+    if let Some(rest) = filter.strip_prefix("create:filter#") {
+        let mut parts = rest.splitn(3, '|');
+        let flags = parts.next().unwrap_or("");
+        let ids = parts.next().unwrap_or("");
+        let black = flags.starts_with('1');
+        let hit = ids.split(',').any(|i| !i.is_empty() && i == item);
+        return hit != black;
+    }
+    filter == item
+}
+
+fn flt_data_hex(stacks: &[Option<ItemStack>]) -> String {
+    let list: Vec<Tag> = stacks
+        .iter()
+        .flatten()
+        .map(horizon_client::save::item_to_nbt)
+        .collect();
+    match horizon_world::nbt::write_network(&Tag::List(list), horizon_world::nbt::Limits::default())
+    {
+        Ok(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        Err(_) => String::new(),
+    }
+}
+
+fn flt_data_decode(hex: &str) -> Vec<ItemStack> {
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .filter_map(|i| {
+            hex.get(2 * i..2 * i + 2)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect();
+    match horizon_world::nbt::read_network(&bytes, horizon_world::nbt::Limits::default()) {
+        Ok((Tag::List(list), _)) => list
+            .iter()
+            .filter_map(horizon_client::save::item_from_nbt)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+// filter_ok for a machine that holds the whole stack: "respect data" then compares the stack's data too
+// (FilterItem.testDirect: isSameItemSameComponents)
+fn filter_ok_stack(filter: &str, stack: &ItemStack) -> bool {
+    let name = stack.item.to_string();
+    if let Some(rest) = filter.strip_prefix("create:attribute_filter#") {
+        return att_test(rest, stack);
+    }
+    let Some(rest) = filter.strip_prefix("create:filter#") else {
+        return filter_ok(filter, &name);
+    };
+    let mut parts = rest.splitn(3, '|');
+    let flags = parts.next().unwrap_or("");
+    let _ids = parts.next();
+    let hex = parts.next().unwrap_or("");
+    if flags.as_bytes().get(1) != Some(&b'1') || hex.is_empty() {
+        return filter_ok(filter, &name);
+    }
+    let black = flags.starts_with('1');
+    let hit = flt_data_decode(hex)
+        .iter()
+        .any(|g| g.item == stack.item && g.damage == stack.damage && g.extra == stack.extra);
+    hit != black
+}
+
+// the text a machine keeps when `item` (the held stack) is put in its filter box
+fn held_filter(game: &Game<'_>, item: &str) -> String {
+    if item == ATTR_FILTER {
+        if let Some(stack) = game.held() {
+            return att_filter_string(game, stack);
+        }
+    }
+    if item == FILTER {
+        if let Some(stack) = game.held() {
+            let (items, black, respect) = flt_read(game, stack);
+            let ids: Vec<String> = items.into_iter().filter(|i| !i.is_empty()).collect();
+            // "respect data": the ghosts' data goes along as hex of their NBT, for the machines that hold whole stacks
+            let data = if respect {
+                let held: Vec<Option<ItemStack>> = flt_read_stacks(game, stack);
+                flt_data_hex(&held)
+            } else {
+                String::new()
+            };
+            return format!(
+                "create:filter#{}{}|{}|{}",
+                black as u8,
+                respect as u8,
+                ids.join(","),
+                data
+            );
+        }
+    }
+    item.to_string()
+}
+
+// the item shown in the box
+fn filter_icon(filter: &str) -> &str {
+    filter.split('#').next().unwrap_or(filter)
+}
+// the Create 6.0.10 texts (en_us.json create.item_attributes.*), %1$s is the attribute's value
+fn attr_text(kind: &str, inverted: bool) -> &'static str {
+    match (kind, inverted) {
+        ("placeable", false) => "is placeable",
+        ("placeable", true) => "is not placeable",
+        ("consumable", false) => "can be eaten",
+        ("consumable", true) => "cannot be eaten",
+        ("fluid_container", false) => "can store fluids",
+        ("fluid_container", true) => "cannot store fluids",
+        ("enchanted", false) => "is enchanted",
+        ("enchanted", true) => "is unenchanted",
+        ("max_enchanted", false) => "is enchanted at max level",
+        ("max_enchanted", true) => "is not enchanted at max level",
+        ("renamed", false) => "has a custom name",
+        ("renamed", true) => "does not have a custom name",
+        ("damaged", false) => "is damaged",
+        ("damaged", true) => "is not damaged",
+        ("badly_damaged", false) => "is heavily damaged",
+        ("badly_damaged", true) => "is not heavily damaged",
+        ("not_stackable", false) => "cannot stack",
+        ("not_stackable", true) => "can be stacked",
+        ("equipable", false) => "can be equipped",
+        ("equipable", true) => "cannot be equipped",
+        ("furnace_fuel", false) => "is furnace fuel",
+        ("furnace_fuel", true) => "is not furnace fuel",
+        ("washable", false) => "can be Washed",
+        ("washable", true) => "cannot be Washed",
+        ("hauntable", false) => "can be Haunted",
+        ("hauntable", true) => "cannot be Haunted",
+        ("crushable", false) => "can be Crushed",
+        ("crushable", true) => "cannot be Crushed",
+        ("smeltable", false) => "can be Smelted",
+        ("smeltable", true) => "cannot be Smelted",
+        ("smokable", false) => "can be Smoked",
+        ("smokable", true) => "cannot be Smoked",
+        ("blastable", false) => "can be Smelted in a Blast Furnace",
+        ("blastable", true) => "cannot be Smelted in a Blast Furnace",
+        ("compostable", false) => "can be composted",
+        ("compostable", true) => "cannot be composted",
+        ("in_tag", false) => "is tagged %1$s",
+        ("in_tag", true) => "is not tagged %1$s",
+        ("added_by", false) => "was added by %1$s",
+        ("added_by", true) => "was not added by %1$s",
+        ("has_enchant", false) => "is enchanted with %1$s",
+        ("has_enchant", true) => "is not enchanted with %1$s",
+        ("has_color", false) => "is dyed %1$s",
+        ("has_color", true) => "is not dyed %1$s",
+        ("has_name", false) => "has the custom name %1$s",
+        ("has_name", true) => "does not have the custom name %1$s",
+        ("in_item_group", false) => "is in group '%1$s'",
+        ("in_item_group", true) => "is not in group '%1$s'",
+        ("shulker_level", false) => "is shulker %1$s",
+        ("shulker_level", true) => "is shulker not %1$s",
+        ("has_fluid", false) => "contains %1$s",
+        ("has_fluid", true) => "does not contain %1$s",
+        ("book_author", false) => "was authored by %1$s",
+        ("book_author", true) => "was not authored by %1$s",
+        ("book_copy_original", false) => "is an original",
+        ("book_copy_original", true) => "is not an original",
+        ("book_copy_first", false) => "is a first-generation copy",
+        ("book_copy_first", true) => "is not a first-generation copy",
+        ("book_copy_second", false) => "is a second-generation copy",
+        ("book_copy_second", true) => "is not a second-generation copy",
+        ("book_copy_tattered", false) => "is a tattered mess",
+        ("book_copy_tattered", true) => "is not a tattered mess",
+        _ => "",
+    }
+}
+
+// ==== Attribute Filter (create:attribute_filter): AttributeFilterItem, AttributeFilterMenu, AttributeFilterScreen, ====
+// ==== FilterItemStack.AttributeFilterItemStack and AllItemAttributeTypes (read from the Create 6.0.10 jar) ====
+// Data: attribute_filter_whitelist_mode (here a byte: 0 allow any, 1 allow all, 2 deny) and attribute_filter_matched_attributes
+// (a list of {kind, param, inv}). Menu: the reference item at (16, 27), the list's display at (16, 62), the player's inventory at
+// (51, 107). Screen: AllGuiTextures.ATTRIBUTE_FILTER (filters.png 0,99 241 x 85), the inventory image at (43, 89), the attribute
+// chooser at (39, 26) 137 x 18 (a click on its left half goes back, on its right half forward: the scroll input is not here),
+// add (182, 26), add inverted (200, 26), the three list modes at y 61: 38, 56, 74, reset (179, 61) and confirm (208, 61).
+const ATTR_FILTER: &str = "create:attribute_filter";
+const ATT_MENU_ID: &str = "create:attribute_filter";
+const ATT_MODE: &str = "create:attribute_filter_whitelist_mode";
+const ATT_LIST: &str = "create:attribute_filter_matched_attributes";
+const ATT_DATA_SLOTS: usize = 40;
+
+#[derive(Clone, Debug, PartialEq)]
+struct AttrEntry {
+    kind: String,
+    param: String,
+    inverted: bool,
+}
+
+struct ItemFacts {
+    // the fluid an IFluidHandlerItem holds (minecraft:empty for an empty bucket), None for items without one
+    fluid: Option<&'static str>,
+    flags: u32,
+    max_damage: u32,
+    max_stack: u32,
+    tags: Vec<String>,
+}
+
+// a creative tab (CreativeModeTab.Type.CATEGORY): the items with their default components, and the stacks with others
+struct TabFacts {
+    id: String,
+    title: String,
+    plain: std::collections::HashSet<String>,
+    other: Vec<ItemStack>,
+}
+
+struct AttrEnv {
+    items: HashMap<String, ItemFacts>,
+    ench_max: HashMap<String, u32>,
+    tabs: Vec<TabFacts>,
+    // what the facts were built from: when it changes the facts are built again
+    sig: u64,
+}
+
+// the facts about every item (recipes, tags, item properties), built once with the game; the machines read them without it
+static ATTR_ENV: Mutex<Option<Arc<AttrEnv>>> = Mutex::new(None);
+static ATTR_WANT: AtomicBool = AtomicBool::new(false);
+static ATTR_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const ATTR_SINGLES: [(&str, u32); 18] = [
+    ("placeable", 1),
+    ("consumable", 2),
+    ("fluid_container", 4),
+    ("enchanted", 0),
+    ("max_enchanted", 0),
+    ("renamed", 0),
+    ("damaged", 0),
+    ("badly_damaged", 0),
+    ("not_stackable", 0),
+    ("equipable", 8),
+    ("furnace_fuel", 16),
+    ("washable", 32),
+    ("hauntable", 64),
+    ("crushable", 128),
+    ("smeltable", 256),
+    ("smokable", 512),
+    ("blastable", 1024),
+    ("compostable", 2048),
+];
+
+fn attr_build(game: &Game<'_>) -> AttrEnv {
+    let mut tags_of: HashMap<String, Vec<String>> = HashMap::new();
+    for (tag, set) in &game.items().item_tags {
+        for id in set {
+            tags_of.entry(id.clone()).or_default().push(tag.clone());
+        }
+    }
+    let mut items = HashMap::new();
+    for (id, info) in &game.items().items {
+        let st = stack_of(id, 1);
+        let name: &str = id;
+        let mut flags = 0u32;
+        if info.block.is_some() {
+            flags |= 1;
+        }
+        if info.food.is_some() {
+            flags |= 2;
+        }
+        // IFluidHandlerItem: NeoForge's bucket wrapper (the empty, water, lava and milk buckets)
+        let fluid = attr_fluid_of(name);
+        if fluid.is_some() {
+            flags |= 4;
+        }
+        if info
+            .equip_slot
+            .as_deref()
+            .is_some_and(|s| s != "mainhand" && s != "offhand")
+        {
+            flags |= 8;
+        }
+        if info.fuel.is_some() {
+            flags |= 16;
+        }
+        if custom_rec(game, "create:splashing", name)
+            .or_else(|| fan_builtin("create:splashing", name))
+            .is_some()
+        {
+            flags |= 32;
+        }
+        if custom_rec(game, "create:haunting", name)
+            .or_else(|| fan_builtin("create:haunting", name))
+            .is_some()
+        {
+            flags |= 64;
+        }
+        if recipe_for(game, "create:crushing", name).is_some()
+            || recipe_for(game, "create:milling", name).is_some()
+        {
+            flags |= 128;
+        }
+        if game.recipes().cook("smelting", &st).is_some() {
+            flags |= 256;
+        }
+        if game.recipes().cook("smoking", &st).is_some() {
+            flags |= 512;
+        }
+        if game.recipes().cook("blasting", &st).is_some() {
+            flags |= 1024;
+        }
+        if info.compostable.is_some() {
+            flags |= 2048;
+        }
+        let mut tags = tags_of.remove(name).unwrap_or_default();
+        tags.sort();
+        items.insert(
+            name.to_string(),
+            ItemFacts {
+                fluid,
+                flags,
+                max_damage: info.max_damage,
+                max_stack: info.max_stack,
+                tags,
+            },
+        );
+    }
+    let mut ench_max = HashMap::new();
+    for e in &game.stations().enchantments.list {
+        ench_max.insert(e.id.to_string(), e.max_level);
+    }
+    let mut tabs = Vec::new();
+    for t in &game.creative_screen.tabs {
+        if t.search || t.inventory || t.hotbar {
+            continue;
+        }
+        let mut plain = std::collections::HashSet::new();
+        let mut other = Vec::new();
+        for st in &t.items {
+            if st.extra.is_none() && st.damage == 0 {
+                plain.insert(st.item.to_string());
+            } else {
+                other.push(st.clone());
+            }
+        }
+        tabs.push(TabFacts {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            plain,
+            other,
+        });
+    }
+    AttrEnv {
+        items,
+        ench_max,
+        tabs,
+        sig: attr_sig(game),
+    }
+}
+
+// the fluid of an item with an IFluidHandlerItem (Fluids.EMPTY for the empty bucket)
+fn attr_fluid_of(id: &str) -> Option<&'static str> {
+    if id == "minecraft:bucket" {
+        return Some("minecraft:empty");
+    }
+    match bucket_fluid(id)? {
+        "water" => Some("minecraft:water"),
+        "lava" => Some("minecraft:lava"),
+        "milk" => Some("neoforge:milk"),
+        _ => None,
+    }
+}
+
+// what the facts depend on: the items, the tags, the recipes, the enchantments and the creative tabs
+fn attr_sig(game: &Game<'_>) -> u64 {
+    let it = game.items();
+    let mut s = it.items.len() as u64 * 1_000_003 + it.item_tags.len() as u64;
+    for set in it.item_tags.values() {
+        s = s.wrapping_add(set.len() as u64);
+    }
+    let r = game.recipes();
+    s = s
+        .wrapping_mul(31)
+        .wrapping_add((r.crafting.len() + r.cooking.len()) as u64);
+    for v in r.custom.values() {
+        s = s.wrapping_add(v.len() as u64);
+    }
+    s = s
+        .wrapping_mul(31)
+        .wrapping_add(game.stations().enchantments.list.len() as u64);
+    s = s
+        .wrapping_mul(31)
+        .wrapping_add(game.creative_screen.tabs.len() as u64);
+    for t in &game.creative_screen.tabs {
+        s = s.wrapping_add(t.items.len() as u64);
+    }
+    s
+}
+
+// the facts, built again when what they depend on changed
+fn attr_refresh(game: &Game<'_>) -> Arc<AttrEnv> {
+    let sig = attr_sig(game);
+    if let Ok(mut g) = ATTR_ENV.lock() {
+        if let Some(e) = g.as_ref() {
+            if e.sig == sig {
+                return e.clone();
+            }
+        }
+        let e = Arc::new(attr_build(game));
+        *g = Some(e.clone());
+        return e;
+    }
+    Arc::new(attr_build(game))
+}
+
+fn attr_env(game: &Game<'_>) -> Arc<AttrEnv> {
+    attr_refresh(game)
+}
+
+// run at the start of every machine tick: built at once when missing, checked for changes about every 200 calls
+fn attr_ensure(game: &Game<'_>) {
+    let missing = ATTR_ENV.lock().map(|g| g.is_none()).unwrap_or(false);
+    let n = ATTR_TICKS.fetch_add(1, Ordering::Relaxed);
+    if !missing && n % 200 != 0 {
+        return;
+    }
+    if game.items().items.is_empty() {
+        return;
+    }
+    ATTR_WANT.store(false, Ordering::Relaxed);
+    let _ = attr_refresh(game);
+}
+
+const DYE_RGB: [(&str, u32); 16] = [
+    ("white", 0xF0F0F0),
+    ("orange", 0xEB8844),
+    ("magenta", 0xC354CD),
+    ("light_blue", 0x6689D3),
+    ("yellow", 0xDECF2A),
+    ("lime", 0x41CD34),
+    ("pink", 0xD88198),
+    ("gray", 0x434343),
+    ("light_gray", 0xABABAB),
+    ("cyan", 0x287697),
+    ("purple", 0x7B2FBE),
+    ("blue", 0x253192),
+    ("brown", 0x51301A),
+    ("green", 0x3B511A),
+    ("red", 0xB3312C),
+    ("black", 0x1E1B1B),
+];
+
+// ColorAttribute.findMatchingDyeColors: the colour of a dye (DyeColor.getColor), else the colours of a firework rocket's
+// explosions (DyeColor.byFireworkColor) and every colour the item's id starts with
+fn attr_colors(f: &ItemFacts, id: &str, stack: &ItemStack) -> Vec<&'static str> {
+    let base = id.split(':').nth(1).unwrap_or(id);
+    for (d, _) in DYE_RGB {
+        if (id.starts_with("minecraft:") && base == format!("{d}_dye"))
+            || f.tags.iter().any(|t| t == &format!("c:dyes/{d}"))
+        {
+            return vec![d];
+        }
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    if base == "firework_rocket" {
+        if let Some((_, explosions)) = stack.data().and_then(|d| d.fireworks.as_ref()) {
+            for e in explosions {
+                for c in e.colors.iter().chain(e.fade.iter()) {
+                    if let Some((d, _)) = DYE_RGB.iter().find(|(_, rgb)| rgb == c) {
+                        if !out.contains(d) {
+                            out.push(*d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (d, _) in DYE_RGB {
+        if base.starts_with(&format!("{d}_")) && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+// ShulkerLevels.canApply: the one level of a shulker box's contents, None for other items and for loot boxes
+fn attr_shulker(env: &AttrEnv, stack: &ItemStack) -> Option<&'static str> {
+    let id: &str = &stack.item;
+    if !id
+        .rsplit(':')
+        .next()
+        .is_some_and(|b| b.ends_with("shulker_box"))
+    {
+        return None;
+    }
+    let data = stack.data();
+    let Some(d) = data else {
+        return Some("empty");
+    };
+    if d.other("minecraft:container_loot").is_some() {
+        return None;
+    }
+    // the slots of the container: up to the last one holding something
+    let slots = d
+        .container
+        .iter()
+        .filter(|(_, s)| s.count > 0)
+        .map(|(i, _)| *i as usize + 1)
+        .max()
+        .unwrap_or(0);
+    if slots == 0 {
+        return Some("empty");
+    }
+    if slots < 27 {
+        return Some("partial");
+    }
+    let full = (0..27u8).all(|i| {
+        d.container.iter().any(|(j, s)| {
+            *j == i && s.count > 0 && s.count == env.items.get(&*s.item).map_or(64, |f| f.max_stack)
+        })
+    });
+    Some(if full { "full" } else { "partial" })
+}
+
+// InItemGroupAttribute.tabContainsItem
+fn attr_tab_has(t: &TabFacts, stack: &ItemStack) -> bool {
+    t.plain.contains(&*stack.item.to_string())
+        || t.other.iter().any(|o| o.same_item_same_components(stack))
+}
+
+// WrittenBookContent's author and generation
+fn attr_book(stack: &ItemStack) -> Option<(&str, u8)> {
+    stack
+        .data()
+        .and_then(|d| d.written.as_ref())
+        .map(|w| (w.author.as_str(), w.generation))
+}
+
+fn attr_single(env: &AttrEnv, f: &ItemFacts, stack: &ItemStack, kind: &str) -> bool {
+    let bit = ATTR_SINGLES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or(0, |(_, b)| *b);
+    if bit != 0 {
+        return f.flags & bit != 0;
+    }
+    let damaged = f.max_damage > 0 && stack.damage > 0;
+    match kind {
+        "enchanted" => !stack.enchantments().is_empty(),
+        "max_enchanted" => stack
+            .enchantments()
+            .iter()
+            .any(|(e, l)| env.ench_max.get(&**e).is_some_and(|m| l >= m)),
+        "renamed" => stack.custom_name().is_some(),
+        "damaged" => damaged,
+        "badly_damaged" => damaged && stack.damage as f32 / f.max_damage as f32 > 0.75,
+        "not_stackable" => f.max_stack <= 1 || damaged,
+        _ => false,
+    }
+}
+
+// ItemAttribute.appliesTo
+fn attr_applies(env: &AttrEnv, stack: &ItemStack, kind: &str, param: &str) -> bool {
+    let id = stack.item.to_string();
+    let Some(f) = env.items.get(&id) else {
+        return false;
+    };
+    match kind {
+        "in_tag" => f.tags.iter().any(|t| t == param),
+        "added_by" => id.split(':').next() == Some(param),
+        "has_enchant" => stack.enchantments().iter().any(|(e, _)| &**e == param),
+        "has_color" => attr_colors(f, &id, stack).contains(&param),
+        "in_item_group" => env
+            .tabs
+            .iter()
+            .any(|t| t.id == param && attr_tab_has(t, stack)),
+        "shulker_level" => attr_shulker(env, stack) == Some(param),
+        "has_fluid" => f.fluid == Some(param),
+        "book_author" => attr_book(stack).is_some_and(|(a, _)| a == param),
+        "book_copy" => attr_book(stack).is_some_and(|(_, g)| g.to_string() == param),
+        "has_name" => stack.custom_name().as_deref() == Some(param),
+        _ => attr_single(env, f, stack, kind),
+    }
+}
+
+// ItemAttribute.getAllAttributes of every type, in registration order
+fn attr_all(env: &AttrEnv, stack: &ItemStack) -> Vec<(String, String)> {
+    let id = stack.item.to_string();
+    let mut out = Vec::new();
+    let Some(f) = env.items.get(&id) else {
+        return out;
+    };
+    for (kind, _) in ATTR_SINGLES {
+        if attr_single(env, f, stack, kind) {
+            out.push((kind.to_string(), String::new()));
+        }
+    }
+    for t in &f.tags {
+        out.push(("in_tag".to_string(), t.clone()));
+    }
+    for t in &env.tabs {
+        if attr_tab_has(t, stack) {
+            out.push(("in_item_group".to_string(), t.id.clone()));
+        }
+    }
+    out.push((
+        "added_by".to_string(),
+        id.split(':').next().unwrap_or("minecraft").to_string(),
+    ));
+    for (e, _) in stack.enchantments() {
+        out.push(("has_enchant".to_string(), e.to_string()));
+    }
+    if let Some(l) = attr_shulker(env, stack) {
+        out.push(("shulker_level".to_string(), l.to_string()));
+    }
+    for c in attr_colors(f, &id, stack) {
+        out.push(("has_color".to_string(), c.to_string()));
+    }
+    if let Some(fl) = f.fluid {
+        out.push(("has_fluid".to_string(), fl.to_string()));
+    }
+    if let Some(n) = stack.custom_name() {
+        out.push(("has_name".to_string(), n));
+    }
+    if let Some((a, g)) = attr_book(stack) {
+        if !a.is_empty() {
+            out.push(("book_author".to_string(), a.to_string()));
+        }
+        out.push(("book_copy".to_string(), g.to_string()));
+    }
+    out
+}
+
+fn attr_pretty(s: &str) -> String {
+    let base = s.split(':').next_back().unwrap_or(s);
+    base.split(['_', '/'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// the title of a creative tab, from the facts
+fn attr_group_title(id: &str) -> String {
+    ATTR_ENV
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .and_then(|e| e.tabs.iter().find(|t| t.id == id).map(|t| t.title.clone()))
+        })
+        .unwrap_or_else(|| attr_pretty(id))
+}
+
+// ItemAttribute.format
+fn attr_format(kind: &str, param: &str, inverted: bool) -> String {
+    let key = match kind {
+        "book_copy" => match param {
+            "0" => "book_copy_original",
+            "1" => "book_copy_first",
+            "2" => "book_copy_second",
+            _ => "book_copy_tattered",
+        },
+        k => k,
+    };
+    let text = attr_text(key, inverted);
+    let value = match kind {
+        "in_tag" => format!("#{param}"),
+        "in_item_group" => attr_group_title(param),
+        "shulker_level" => match param {
+            "empty" => "empty".to_string(),
+            "partial" => "partially filled".to_string(),
+            _ => "full".to_string(),
+        },
+        "has_fluid" if param == "minecraft:empty" => "Air".to_string(),
+        "added_by" | "has_enchant" | "has_color" | "has_fluid" => attr_pretty(param),
+        _ => param.to_string(),
+    };
+    text.replace("%1$s", &value)
+}
+
+// AttributeFilterItemStack.test: every attribute is a match or not (its `inverted` flips that), then the mode decides
+fn attr_eval(env: &AttrEnv, mode: u8, entries: &[AttrEntry], stack: &ItemStack) -> bool {
+    if entries.is_empty() {
+        return true;
+    }
+    for e in entries {
+        let matched = attr_applies(env, stack, &e.kind, &e.param) != e.inverted;
+        if matched {
+            match mode {
+                0 => return true,
+                1 => {}
+                _ => return false,
+            }
+        } else if mode == 1 {
+            return false;
+        }
+    }
+    mode != 0
+}
+
+fn att_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "Allow-List (All)",
+        2 => "Deny-List",
+        _ => "Allow-List (Any)",
+    }
+}
+
+fn att_read(game: &Game<'_>, stack: &ItemStack) -> (u8, Vec<AttrEntry>) {
+    let mode = match game.native_component(stack, ATT_MODE) {
+        Ok(Some(Tag::Byte(b))) => (*b).clamp(0, 2) as u8,
+        _ => 0,
+    };
+    let mut entries = Vec::new();
+    if let Ok(Some(Tag::List(list))) = game.native_component(stack, ATT_LIST) {
+        for t in list.iter() {
+            if let Tag::Compound(c) = t {
+                let kind = get_text(c, "kind");
+                if kind.is_empty() {
+                    continue;
+                }
+                entries.push(AttrEntry {
+                    kind,
+                    param: get_text(c, "param"),
+                    inverted: matches!(c.get(&JavaString::from("inv")), Some(Tag::Byte(b)) if *b != 0),
+                });
+            }
+        }
+    }
+    (mode, entries)
+}
+
+// AttributeFilterMenu.saveData
+fn att_store(game: &Game<'_>, stack: &mut ItemStack, mode: u8, entries: &[AttrEntry]) {
+    if entries.is_empty() && mode == 0 {
+        let _ = game.native_remove_component(stack, ATT_LIST);
+        let _ = game.native_remove_component(stack, ATT_MODE);
+        return;
+    }
+    let list: Vec<Tag> = entries
+        .iter()
+        .map(|e| {
+            let mut c = Compound::new();
+            put_text(&mut c, "kind", &e.kind);
+            put_text(&mut c, "param", &e.param);
+            c.insert(JavaString::from("inv"), Tag::Byte(e.inverted as i8));
+            Tag::Compound(c)
+        })
+        .collect();
+    let _ = game.native_set_component(stack, ATT_LIST, Tag::List(list));
+    let _ = game.native_set_component(stack, ATT_MODE, Tag::Byte(mode as i8));
+}
+
+// ---- the live menu
+#[derive(Clone)]
+struct AttUi {
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    mode: u8,
+    entries: Vec<AttrEntry>,
+    sel: usize,
+    options: Vec<(String, String)>,
+}
+
+static ATT: Mutex<Option<AttUi>> = Mutex::new(None);
+// (player, inventory slot of the filter, mode, attributes): written to the stack by the player's next inventory tick
+static ATT_PENDING: Mutex<Vec<(u128, i32, u8, Vec<AttrEntry>)>> = Mutex::new(Vec::new());
+
+fn att_queue(ui: &AttUi) {
+    if let Ok(mut p) = ATT_PENDING.lock() {
+        p.retain(|(u, s, ..)| !(*u == ui.uuid && *s == ui.slot));
+        p.push((ui.uuid, ui.slot, ui.mode, ui.entries.clone()));
+    }
+}
+
+// what the menu shows: the display slot (the filter with its list, so the tooltip can read it) and the data slots:
+// mode, number of attributes, label kind (0 an attribute, 1 no reference item, 2 no attributes), label length, label chars
+fn att_sync(game: &mut Game<'_>, ui: &mut AttUi) {
+    let env = attr_env(game);
+    let items = game.native_menu_items(ui.uuid);
+    let reference = items.first().cloned().flatten();
+    ui.options = reference
+        .as_ref()
+        .map(|r| attr_all(&env, r))
+        .unwrap_or_default();
+    if ui.sel >= ui.options.len() {
+        ui.sel = 0;
+    }
+    let (state, label) = match (&reference, ui.options.get(ui.sel)) {
+        (None, _) => (1, "Add Reference Item".to_string()),
+        (Some(_), None) => (2, "No attributes".to_string()),
+        (Some(_), Some((k, p))) => (0, attr_format(k, p, false)),
+    };
+    let mut display = stack_of(ATTR_FILTER, (ui.entries.len() as u32).clamp(1, 64));
+    att_store(game, &mut display, ui.mode, &ui.entries);
+    game.native_set_menu_items(ui.uuid, vec![reference, Some(display)]);
+    let chars: Vec<u16> = label.encode_utf16().take(ATT_DATA_SLOTS - 4).collect();
+    let mut data = vec![
+        ui.mode as i32,
+        ui.entries.len() as i32,
+        state,
+        chars.len() as i32,
+    ];
+    data.extend(chars.iter().map(|&c| c as i32));
+    game.native_set_menu_data(ui.uuid, data);
+}
+
+// AttributeFilterItem.use: opens the filter's menu
+fn att_open(game: &mut Game<'_>) {
+    let Some(player) = game.native_acting_player() else {
+        return;
+    };
+    let main = game
+        .held()
+        .map(|h| &*h.item == ATTR_FILTER)
+        .unwrap_or(false);
+    let off = !main
+        && game
+            .offhand
+            .as_ref()
+            .map(|h| &*h.item == ATTR_FILTER)
+            .unwrap_or(false);
+    if !main && !off {
+        return;
+    }
+    let slot = if off { -106 } else { game.selected as i32 };
+    let stack = if off {
+        game.offhand.clone()
+    } else {
+        game.held().cloned()
+    };
+    let Some(stack) = stack else { return };
+    let (mode, entries) = att_read(game, &stack);
+    if let Some(window) = game.native_open_item_menu(
+        player.uuid,
+        ATT_MENU_ID,
+        horizon_client::text::Text::literal("Attribute Filter"),
+        vec![None, None],
+        vec![0, 1],
+        Vec::new(),
+    ) {
+        let mut ui = AttUi {
+            uuid: player.uuid,
+            window,
+            slot,
+            mode,
+            entries,
+            sel: 0,
+            options: Vec::new(),
+        };
+        att_sync(game, &mut ui);
+        if let Ok(mut a) = ATT.lock() {
+            *a = Some(ui);
+        }
+    }
+}
+
+// a slot changed or a button was pressed (the engine sends buttons as mode -1): true when the menu is the attribute filter's
+fn att_clicked(
+    game: &mut Game<'_>,
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    button: i32,
+    mode: i32,
+) -> bool {
+    let mut ui = {
+        let Ok(guard) = ATT.lock() else {
+            return false;
+        };
+        match guard.as_ref() {
+            Some(u) if u.uuid == uuid && u.window == window => u.clone(),
+            _ => return false,
+        }
+    };
+    if mode == -1 {
+        match button {
+            0 => ui.entries.clear(),
+            1 => {
+                game.native_close_menu(uuid);
+                return true;
+            }
+            2..=4 => ui.mode = (button - 2) as u8,
+            5 | 6 => {
+                if let Some((k, p)) = ui.options.get(ui.sel).cloned() {
+                    ui.entries.push(AttrEntry {
+                        kind: k,
+                        param: p,
+                        inverted: button == 6,
+                    });
+                }
+            }
+            10 => {
+                if !ui.options.is_empty() {
+                    ui.sel = (ui.sel + ui.options.len() - 1) % ui.options.len();
+                }
+            }
+            11 => {
+                if !ui.options.is_empty() {
+                    ui.sel = (ui.sel + 1) % ui.options.len();
+                }
+            }
+            // the wheel: the selection moves by one and stops at the ends (ScrollInput clamps)
+            12 => ui.sel = ui.sel.saturating_sub(1),
+            13 => {
+                if !ui.options.is_empty() {
+                    ui.sel = (ui.sel + 1).min(ui.options.len() - 1);
+                }
+            }
+            _ => return true,
+        }
+    } else if slot == 0 {
+        // a new reference item: the chooser starts again
+        ui.sel = 0;
+    } else if slot != 1 {
+        return true;
+    }
+    att_queue(&ui);
+    att_sync(game, &mut ui);
+    if let Ok(mut a) = ATT.lock() {
+        if a.as_ref()
+            .is_some_and(|x| x.uuid == uuid && x.window == window)
+        {
+            *a = Some(ui);
+        }
+    }
+    true
+}
+
+fn att_closed(uuid: u128, window: i32) {
+    if let Ok(mut a) = ATT.lock() {
+        if a.as_ref()
+            .is_some_and(|x| x.uuid == uuid && x.window == window)
+        {
+            *a = None;
+        }
+    }
+}
+
+// the player's next inventory tick writes the filter into its stack
+fn att_apply(game: &mut Game<'_>, slot: i32) {
+    att_scroll_apply(game);
+    let Ok(mut p) = ATT_PENDING.lock() else {
+        return;
+    };
+    if p.is_empty() {
+        return;
+    }
+    let Some(pl) = game.native_acting_player() else {
+        return;
+    };
+    let Some(i) = p.iter().position(|(u, s, ..)| *u == pl.uuid && *s == slot) else {
+        return;
+    };
+    let (_, _, mode, entries) = p.remove(i);
+    drop(p);
+    let snapshot = game
+        .native_carried_stack(slot)
+        .filter(|s| &*s.item == ATTR_FILTER)
+        .map(|s| s.clone());
+    if let Some(mut st) = snapshot {
+        att_store(game, &mut st, mode, &entries);
+        if let Some(s) = game.native_carried_stack(slot) {
+            *s = st;
+        }
+    }
+}
+
+// ---- the screen
+const ATT_BUTTONS: [(f32, f32, i32, [f32; 2]); 7] = [
+    (179.0, 61.0, 0, [16.0, 0.0]),
+    (208.0, 61.0, 1, [0.0, 16.0]),
+    (38.0, 61.0, 2, [160.0, 0.0]),
+    (56.0, 61.0, 3, [176.0, 0.0]),
+    (74.0, 61.0, 4, [192.0, 0.0]),
+    (182.0, 26.0, 5, [0.0, 0.0]),
+    (200.0, 26.0, 6, [112.0, 64.0]),
+];
+
+fn att_screen(block: &str, screen: &mut Option<NativeScreen>) -> bool {
+    if block != ATT_MENU_ID {
+        return false;
+    }
+    *screen = Some(NativeScreen {
+        width: 241.0,
+        height: 197.0,
+        slots: vec![Some([16.0, 27.0]), Some([16.0, 62.0])],
+        inventory_y: 107.0,
+        inventory_x: 51.0,
+        own_labels: true,
+        // AttributeFilterScreen: the window offset (-11, 7)
+        offset: [-11.0, 7.0],
+    });
+    true
+}
+
+fn att_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], data: &[i32]) {
+    let [ox, oy] = origin;
+    game.native_item(batch, ATTR_FILTER, [ox + 249.0, oy + 33.0], 64.0);
+    game.native_sprite(
+        batch,
+        "create:gui/filters",
+        [0.0, 99.0, 241.0, 85.0],
+        [ox, oy, 241.0, 85.0],
+    );
+    game.native_sprite(
+        batch,
+        "create:gui/player_inventory",
+        [0.0, 0.0, 176.0, 108.0],
+        [ox + 43.0, oy + 89.0, 176.0, 108.0],
+    );
+    let title = game
+        .native_screen_title()
+        .unwrap_or_else(|| "Attribute Filter".to_string());
+    let w = game.native_text_width(&title);
+    game.native_text(
+        batch,
+        &title,
+        [ox + (241.0 - 8.0) / 2.0 - w / 2.0, oy + 4.0],
+        0x592424,
+        false,
+    );
+    let mode = data.first().copied().unwrap_or(0);
+    let cur = game.native_cursor();
+    for (x, y, id, icon) in ATT_BUTTONS {
+        let (bx, by) = (ox + x, oy + y);
+        let hover = cur[0] >= bx && cur[0] < bx + 18.0 && cur[1] >= by && cur[1] < by + 18.0;
+        let green = (2..=4).contains(&id) && mode == id - 2;
+        let u = if hover {
+            18.0
+        } else if green {
+            72.0
+        } else {
+            0.0
+        };
+        game.native_sprite(
+            batch,
+            "create:gui/widgets",
+            [u, 0.0, 18.0, 18.0],
+            [bx, by, 18.0, 18.0],
+        );
+        game.native_sprite(
+            batch,
+            "create:gui/icons",
+            [icon[0], icon[1], 16.0, 16.0],
+            [bx + 1.0, by + 1.0, 16.0, 16.0],
+        );
+    }
+    // the chooser's label (the attribute the add buttons would take)
+    let n = (data.get(3).copied().unwrap_or(0).max(0) as usize).min(ATT_DATA_SLOTS - 4);
+    let units: Vec<u16> = (0..n)
+        .map(|i| data.get(4 + i).copied().unwrap_or(0) as u16)
+        .collect();
+    let label = String::from_utf16_lossy(&units);
+    let colour = if data.get(2).copied().unwrap_or(0) == 0 {
+        0xF3EBDE
+    } else {
+        0x9F9F9F
+    };
+    game.native_text(batch, &label, [ox + 43.0, oy + 31.0], colour, true);
+}
+
+// The chooser on a touch screen: a press on it is held back, and what the finger did decides on lift. A tap is
+// the click of the half it began on; a swipe (left or up forward, right or down back, one step per 24 px) moves the
+// selection by the wheel's buttons (12 back, 13 forward). A press with no window to send to (no connection of
+// its own) is left alone.
+static ATT_SWIPE: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+fn att_window(game: &Game<'_>) -> Option<i32> {
+    game.remote
+        .as_ref()
+        .and_then(|r| r.menu.as_ref())
+        .map(|(w, _)| *w)
+}
+
+fn att_button(game: &Game<'_>, container: i32, button: i32) {
+    game.send(
+        horizon_protocol::packets::play::Serverbound::ContainerButtonClick(
+            horizon_protocol::packets::play::ContainerButtonClick { container, button },
+        ),
+    );
+}
+
+fn att_in_chooser(screen: &NativeScreenView<'_>) -> bool {
+    let x = screen.mouse[0] - screen.rect[0];
+    let y = screen.mouse[1] - screen.rect[1];
+    x >= 39.0 && x < 176.0 && y >= 26.0 && y < 44.0
+}
+
+fn att_swipe_press(game: &Game<'_>, screen: &NativeScreenView<'_>) -> bool {
+    if screen.menu != Some(ATT_MENU_ID) || att_window(game).is_none() || !att_in_chooser(screen) {
+        return false;
+    }
+    if let Ok(mut s) = ATT_SWIPE.lock() {
+        *s = Some(screen.mouse);
+    }
+    true
+}
+
+fn att_swipe_release(game: &Game<'_>, screen: &NativeScreenView<'_>) -> bool {
+    let Some(start) = ATT_SWIPE.lock().ok().and_then(|mut s| s.take()) else {
+        return false;
+    };
+    if screen.menu != Some(ATT_MENU_ID) {
+        return true;
+    }
+    let Some(container) = att_window(game) else {
+        return true;
+    };
+    let dx = screen.mouse[0] - start[0];
+    let dy = screen.mouse[1] - start[1];
+    let (along, forward) = if dx.abs() >= dy.abs() {
+        (dx.abs(), dx < 0.0)
+    } else {
+        (dy.abs(), dy < 0.0)
+    };
+    if along < 4.0 {
+        // a tap: the click of the half it began on
+        let half = start[0] - screen.rect[0] < 107.5;
+        att_button(game, container, if half { 10 } else { 11 });
+        return true;
+    }
+    let steps = ((along / 24.0).round() as i32).clamp(1, 8);
+    for _ in 0..steps {
+        att_button(game, container, if forward { 13 } else { 12 });
+    }
+    true
+}
+
+fn att_hit(at: [f32; 2]) -> Option<i32> {
+    if let Some((_, _, id, _)) = ATT_BUTTONS
+        .iter()
+        .find(|(x, y, _, _)| at[0] >= *x && at[0] < *x + 18.0 && at[1] >= *y && at[1] < *y + 18.0)
+    {
+        return Some(*id);
+    }
+    if at[0] >= 39.0 && at[0] < 176.0 && at[1] >= 26.0 && at[1] < 44.0 {
+        return Some(if at[0] < 107.5 { 10 } else { 11 });
+    }
+    None
+}
+
+fn att_wrap(lines: &mut Vec<String>, title: &str, text: &str) {
+    lines.push(format!("§f{title}"));
+    let mut row = String::new();
+    for word in text.split(' ') {
+        if !row.is_empty() && row.len() + word.len() + 1 > 34 {
+            lines.push(format!("§7{row}"));
+            row.clear();
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        lines.push(format!("§7{row}"));
+    }
+}
+
+// the buttons' tooltips (AttributeFilterScreen: the lang entries gui.attribute_filter.*)
+pub fn att_screen_tooltip(block: &str, at: [f32; 2], lines: &mut Vec<String>) {
+    if block != ATT_MENU_ID {
+        return;
+    }
+    match att_hit(at) {
+        Some(2) => att_wrap(
+            lines,
+            "Allow-List (Any)",
+            "Items pass if they have any of the selected attributes.",
+        ),
+        Some(3) => att_wrap(
+            lines,
+            "Allow-List (All)",
+            "Items pass only if they have ALL of the selected attributes.",
+        ),
+        Some(4) => att_wrap(
+            lines,
+            "Deny-List",
+            "Items pass if they do NOT have any of the selected attributes.",
+        ),
+        Some(5) => lines.push("§fAdd attribute to List".to_string()),
+        Some(6) => lines.push("§fAdd opposite attribute to List".to_string()),
+        _ => {}
+    }
+}
+
+// AttributeFilterItem.makeSummary: the mode, then up to four attributes
+fn att_tooltip(
+    game: &Game<'_>,
+    stack: &ItemStack,
+    lines: &mut Vec<(horizon_client::text::Text, u32)>,
+) {
+    let (mode, entries) = att_read(game, stack);
+    if entries.is_empty() {
+        return;
+    }
+    let text = |s: String| horizon_client::text::Text::literal(s);
+    lines.push((text(att_mode_name(mode).to_string()), 0xFFAA00FF));
+    for (i, e) in entries.iter().enumerate() {
+        if i > 3 {
+            lines.push((text("- ...".to_string()), 0x555555FF));
+            break;
+        }
+        lines.push((
+            text(format!("- {}", attr_format(&e.kind, &e.param, e.inverted))),
+            0xAAAAAAFF,
+        ));
+    }
+}
+
+// ---- in the machines: the filter is kept as "create:attribute_filter#<mode>|kind<RS>param<RS>inverted<US>..."
+const ATT_RS: char = '\u{1e}';
+const ATT_US: char = '\u{1f}';
+
+fn att_filter_string(game: &Game<'_>, stack: &ItemStack) -> String {
+    let (mode, entries) = att_read(game, stack);
+    let body: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{}{ATT_RS}{}{ATT_RS}{}", e.kind, e.param, e.inverted as u8))
+        .collect();
+    format!("{ATTR_FILTER}#{mode}|{}", body.join(&ATT_US.to_string()))
+}
+
+fn att_test(rest: &str, stack: &ItemStack) -> bool {
+    let (mode, body) = rest.split_once('|').unwrap_or((rest, ""));
+    let entries: Vec<AttrEntry> = body
+        .split(ATT_US)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut p = s.splitn(3, ATT_RS);
+            AttrEntry {
+                kind: p.next().unwrap_or("").to_string(),
+                param: p.next().unwrap_or("").to_string(),
+                inverted: p.next() == Some("1"),
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        return true;
+    }
+    let env = ATTR_ENV.lock().ok().and_then(|g| g.clone());
+    match env {
+        Some(env) => attr_eval(&env, mode.parse().unwrap_or(0), &entries, stack),
+        None => {
+            // the facts are built on the next tick; nothing passes meanwhile
+            ATTR_WANT.store(true, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+// ---- the wheel over the attribute chooser (ScrollInput.mouseScrolled: the selection moves by the wheel's sign, clamped)
+static ATT_SCROLL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn mouse_scrolled(
+    game: &Game<'_>,
+    screen: &NativeScreenView<'_>,
+    scroll: [f64; 2],
+    canceled: &mut bool,
+) {
+    if screen.menu != Some(ATT_MENU_ID) {
+        return;
+    }
+    let x = screen.mouse[0] - screen.rect[0];
+    let y = screen.mouse[1] - screen.rect[1];
+    if x < 39.0 || x >= 176.0 || y < 26.0 || y >= 44.0 {
+        return;
+    }
+    let step = if scroll[1] > 0.0 {
+        1
+    } else if scroll[1] < 0.0 {
+        -1
+    } else {
+        0
+    };
+    *canceled = true;
+    if step == 0 {
+        return;
+    }
+    // the open menu's window: the wheel goes to the server as a button of the screen (12 back, 13 forward), as a
+    // press does, so a guest of a LAN host scrolls the host's chooser too
+    let window = game
+        .remote
+        .as_ref()
+        .and_then(|r| r.menu.as_ref())
+        .map(|(w, _)| *w);
+    match window {
+        Some(container) => game.send(
+            horizon_protocol::packets::play::Serverbound::ContainerButtonClick(
+                horizon_protocol::packets::play::ContainerButtonClick {
+                    container,
+                    button: if step > 0 { 13 } else { 12 },
+                },
+            ),
+        ),
+        None => {
+            ATT_SCROLL.fetch_add(step, Ordering::Relaxed);
+        }
+    }
+}
+
+// applied by the player's next inventory tick
+fn att_scroll_apply(game: &mut Game<'_>) {
+    let d = ATT_SCROLL.swap(0, Ordering::Relaxed);
+    if d == 0 {
+        return;
+    }
+    let Some(mut ui) = ATT.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    if ui.options.is_empty() {
+        return;
+    }
+    let last = ui.options.len() as i32 - 1;
+    ui.sel = (ui.sel as i32 + d).clamp(0, last) as usize;
+    att_sync(game, &mut ui);
+    if let Ok(mut a) = ATT.lock() {
+        if a.as_ref()
+            .is_some_and(|x| x.uuid == ui.uuid && x.window == ui.window)
+        {
+            *a = Some(ui);
+        }
+    }
+}
+
+// ---- data on belts ("respect data" of a List Filter on belts and tunnels)
+// the stack's data as hex NBT, empty for a plain stack (or one whose data is too big for the belt's text)
+fn belt_data(stack: &ItemStack) -> String {
+    if stack.extra.is_none() && stack.damage == 0 {
+        return String::new();
+    }
+    let mut one = stack.clone();
+    one.count = 1;
+    let hex = flt_data_hex(&[Some(one)]);
+    if hex.len() > 30000 {
+        String::new()
+    } else {
+        hex
+    }
+}
+
+// the stack a belt item stands for
+fn belt_stack(b: &BeltItem, count: u32) -> ItemStack {
+    if !b.data.is_empty() {
+        if let Some(mut s) = flt_data_decode(&b.data).into_iter().next() {
+            if *s.item == *b.item {
+                s.count = count;
+                return s;
+            }
+        }
+    }
+    stack_of(&b.item, count)
+}
+
+fn belt_filter_ok(filter: &str, b: &BeltItem) -> bool {
+    if b.data.is_empty() {
+        filter_ok(filter, &b.item)
+    } else {
+        filter_ok_stack(filter, &belt_stack(b, 1))
+    }
+}
+
+// the id without the data an id-only store carries with it
+fn base_id(s: &str) -> &str {
+    s.split('@').next().unwrap_or(s)
+}
+
+// the id an id-only store keeps for a stack: the id alone, or "id@<hex data>" when the stack has data
+fn cid(stack: &ItemStack) -> String {
+    let mut data = belt_data(stack);
+    if data.len() > 6000 {
+        data.clear();
+    }
+    if data.is_empty() {
+        stack.item.to_string()
+    } else {
+        format!("{}@{}", stack.item, data)
+    }
+}
+
+fn belt_cid(b: &BeltItem) -> String {
+    if b.data.is_empty() {
+        b.item.clone()
+    } else {
+        format!("{}@{}", b.item, b.data)
+    }
+}
+
+// Player.getEnchantedDamage for the stack a deployer holds: `base` through its damage effects (sharpness, smite, bane)
+fn dep_enchanted_damage(
+    game: &mut Game<'_>,
+    weapon: Option<&ItemStack>,
+    target: &str,
+    base: f32,
+) -> f32 {
+    let Some(w) = weapon else {
+        return base;
+    };
+    let ctx = horizon_client::enchant::EffectContext {
+        this: Some(target),
+        attacker: Some("minecraft:player"),
+        direct_attacker: Some("minecraft:player"),
+        is_direct: true,
+        damage_type: Some("minecraft:player_attack"),
+        items: Some(game.res.items()),
+        ..Default::default()
+    };
+    let mut random = game.world.random.clone();
+    let out = game.res.stations().enchantments.modify_value(
+        Some(w),
+        "minecraft:damage",
+        &ctx,
+        &mut random,
+        base,
+    );
+    game.world.random = random;
+    out
+}
+
+// ItemStack.postHurtEnemy: the weapon component's item_damage_per_attack (a sword 1, a pickaxe, axe, shovel or hoe 2)
+fn dep_hit_wear(game: &Game<'_>, item: &str) -> u32 {
+    game.res
+        .items()
+        .get(item)
+        .and_then(|i| i.weapon_damage)
+        .unwrap_or(0)
+}
+
+// ItemStack.mineBlock: the tool component's damage_per_block, for a block that does not break at once
+// (shears: for any block but fire)
+fn dep_mine_wear(game: &Game<'_>, item: &str, block: &str, hardness: f32) -> u32 {
+    let Some(per) = game
+        .res
+        .items()
+        .get(item)
+        .and_then(|i| i.tool_damage_per_block)
+    else {
+        return 0;
+    };
+    let wears = if item == "minecraft:shears" {
+        !game.items().block_in_tag("minecraft:fire", block)
+    } else {
+        hardness != 0.0
+    };
+    if wears {
+        per
+    } else {
+        0
+    }
+}
+
+// ItemStack.hurtAndBreak on what the deployer holds: unbreaking thins the wear, a tool that wears out is gone
+fn dep_wear(game: &mut Game<'_>, nbt: &mut Compound, amount: u32) {
+    let Some((h, c)) = dep_held(nbt) else {
+        return;
+    };
+    let max = dep_max_damage(game, &h);
+    if max == 0 || amount == 0 {
+        return;
+    }
+    let stack = dep_data_stack(nbt, &h, c);
+    let loss = game.durability_loss(&stack, amount);
+    if loss == 0 {
+        return;
+    }
+    let dmg = dep_dmg(nbt);
+    if dmg + loss >= max {
+        if c <= 1 {
+            dep_set(nbt, None, 0);
+        } else {
+            dep_set(nbt, Some((h, c - 1)), 0);
+        }
+    } else {
+        dep_set(nbt, Some((h, c)), dmg + loss);
     }
 }
