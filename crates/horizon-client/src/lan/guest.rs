@@ -225,6 +225,16 @@ pub struct Guest {
     pub ender_items: Vec<Option<ItemStack>>,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
+    /// The slots of a native mod's item menu (`open_native_mod_menu`) that
+    /// are ghosts: a click copies the cursor's item into one (count 1), or
+    /// clears it, and the cursor stays as it was (`GhostItemSlot`).
+    pub native_ghosts: Vec<usize>,
+    /// The slots of that menu that hold real items: they take part in clicks
+    /// like a chest's, and the mod reads them after each change.
+    pub native_free: Vec<usize>,
+    /// The data slots of a native mod's open menu (`set_native_data`), sent
+    /// to the client as `ContainerSetData` when one changes.
+    pub native_data: Vec<i32>,
     pub health: f32,
     /// The saved `AbsorptionAmount`, until the player's first body on the
     /// server takes it (the body holds the live amount).
@@ -401,6 +411,9 @@ impl Guest {
             craft_result: None,
             ender_items: vec![None; 27],
             native_menu: Vec::new(),
+            native_ghosts: Vec::new(),
+            native_free: Vec::new(),
+            native_data: Vec::new(),
             health: 20.0,
             saved_absorption: None,
             food: 20,

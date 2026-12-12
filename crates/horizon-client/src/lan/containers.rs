@@ -306,6 +306,9 @@ impl Hub {
         items.resize(size, None);
         let g = &mut self.guests[i];
         g.native_menu = items.clone();
+        g.native_ghosts.clear();
+        g.native_free.clear();
+        g.native_data.clear();
         g.next_window = g.next_window % 100 + 1;
         let window = g.next_window;
         g.send(&C::OpenScreen(play::OpenScreen {
@@ -329,6 +332,75 @@ impl Hub {
         });
         self.send_menu_content(i, items);
         Some(window)
+    }
+
+    /// Opens a content mod's menu type `menu` (`data/<mod>/horizon/menu/`)
+    /// for a guest, as a menu its mod's screen shows (`native_screen` keyed by
+    /// the menu's id), over the guest's inventory. `items` are its container
+    /// slots (padded to the type's); `ghosts` are slots a click only copies
+    /// the cursor's item into, or clears, and `free` are slots that hold real
+    /// items; every other slot is not in the menu. A click on a ghost or a
+    /// free slot is a [`NativeMenuEvent::Click`], so the mod reads what the
+    /// slots hold (`Guest::native_menu`) while the menu is open. The window's
+    /// id, or None for an unknown guest or menu type.
+    pub fn open_native_mod_menu(
+        &mut self,
+        conn: u32,
+        menu: &str,
+        title: Tag,
+        mut items: Vec<Option<ItemStack>>,
+        ghosts: Vec<usize>,
+        free: Vec<usize>,
+    ) -> Option<i32> {
+        let kind = self
+            .sync
+            .builtin
+            .get("minecraft:menu")
+            .and_then(|m| m.id(menu))?;
+        let mod_type = crate::containers::mod_menu_type(menu)?;
+        let i = self.guests.iter().position(|g| g.conn == conn)?;
+        self.close_container_at(i);
+        let size = mod_type.slots;
+        items.resize(size, None);
+        let hidden = (0..size).filter(|s| !free.contains(s)).collect();
+        let g = &mut self.guests[i];
+        g.native_menu = items.clone();
+        g.native_ghosts = ghosts;
+        g.native_free = free;
+        g.native_data.clear();
+        g.next_window = g.next_window % 100 + 1;
+        let window = g.next_window;
+        g.send(&C::OpenScreen(play::OpenScreen {
+            container: window,
+            menu: kind,
+            title,
+        }));
+        g.menu = Some(Menu {
+            window,
+            kind,
+            pos: None,
+            slots: Slots::Native,
+            size,
+            state: 0,
+            sent: Vec::new(),
+            drag: None,
+            sent_data: Vec::new(),
+            hidden,
+            results: Vec::new(),
+            data_slots: Some(mod_type.data_slots),
+        });
+        self.send_menu_content(i, items);
+        Some(window)
+    }
+
+    /// Sets the data slots of a guest's open native menu; the changed ones go
+    /// out with the tick's container sync.
+    pub fn set_native_data(&mut self, conn: u32, data: Vec<i32>) {
+        if let Some(g) = self.guest_mut(conn)
+            && g.menu.as_ref().is_some_and(|m| m.slots == Slots::Native)
+        {
+            g.native_data = data;
+        }
     }
 
     /// Replaces what a guest's open native menu shows; the changed slots go
@@ -435,6 +507,9 @@ impl Hub {
             }));
             if menu.slots == Slots::Native {
                 g.native_menu.clear();
+                g.native_ghosts.clear();
+                g.native_free.clear();
+                g.native_data.clear();
                 let (uuid, window) = (g.uuid, menu.window);
                 self.native_menu_events
                     .push(NativeMenuEvent::Closed { uuid, window });
@@ -460,6 +535,9 @@ impl Hub {
             let native = g.menu.take().is_some_and(|m| m.slots == Slots::Native);
             if native {
                 g.native_menu.clear();
+                g.native_ghosts.clear();
+                g.native_free.clear();
+                g.native_data.clear();
                 let uuid = g.uuid;
                 self.native_menu_events
                     .push(NativeMenuEvent::Closed { uuid, window });
@@ -517,11 +595,48 @@ impl Hub {
         }
         // A native mod's menu: the click is the mod's to answer, and the
         // whole menu and the cursor go back as they were.
-        if in_menu && self.guests[i].menu.as_ref().map(|m| m.slots) == Some(Slots::Native) {
+        let native =
+            in_menu && self.guests[i].menu.as_ref().map(|m| m.slots) == Some(Slots::Native);
+        // A mod's item menu (`open_native_mod_menu`) has the player's own
+        // slots, the cursor and its free slots work as in any menu; only a
+        // click on one of its ghost slots, or on a slot the menu does not
+        // have, is the mod's alone.
+        let live = native
+            && (!self.guests[i].native_ghosts.is_empty() || !self.guests[i].native_free.is_empty());
+        let menu_size = self.guests[i].menu.as_ref().map_or(0, |m| m.size);
+        let own_click = native
+            && (!live
+                || (0..menu_size as i32).contains(&i32::from(p.slot))
+                    && !self.guests[i]
+                        .native_free
+                        .contains(&usize::from(p.slot as u16)));
+        if own_click {
+            let slot = i32::from(p.slot);
+            if live
+                && self.guests[i]
+                    .native_ghosts
+                    .contains(&usize::from(p.slot as u16))
+            {
+                // GhostItemSlot: a pickup puts a copy of one of the cursor's
+                // item there (nothing carried clears it), a throw clears it;
+                // the cursor never changes.
+                let g = &mut self.guests[i];
+                let set = match p.input {
+                    0 => Some(g.carried.clone().map(|mut c| {
+                        c.count = 1;
+                        c
+                    })),
+                    4 => Some(None),
+                    _ => None,
+                };
+                if let (Some(set), Some(cell)) = (set, g.native_menu.get_mut(slot as usize)) {
+                    *cell = set;
+                }
+            }
             self.native_menu_events.push(NativeMenuEvent::Click {
                 uuid: self.guests[i].uuid,
                 window: p.container,
-                slot: i32::from(p.slot),
+                slot,
                 button: i32::from(p.button),
                 mode: p.input,
             });
@@ -598,6 +713,16 @@ impl Hub {
             self.guests[i].drag = drag;
         }
         self.answer_click(i, p, world, &changed);
+        if live {
+            // A free slot or the inventory changed: the mod reads the slots.
+            self.native_menu_events.push(NativeMenuEvent::Click {
+                uuid: self.guests[i].uuid,
+                window: p.container,
+                slot: i32::from(p.slot),
+                button: i32::from(p.button),
+                mode: p.input,
+            });
+        }
         drops
     }
 
@@ -780,12 +905,16 @@ impl Hub {
         let Some(m) = g.menu.as_mut() else {
             return;
         };
-        let Slots::Block(pos) = m.slots else {
-            return;
+        let native = m.slots == Slots::Native;
+        let block = match m.slots {
+            Slots::Block(pos) => world.block_entities.get(&pos),
+            _ if native => None,
+            _ => return,
         };
         // AbstractFurnaceBlockEntity.dataAccess, BrewingStandBlockEntity.dataAccess,
-        // CrafterBlockEntity.containerData.
-        let data = match world.block_entities.get(&pos) {
+        // CrafterBlockEntity.containerData; a native mod's menu: what it set.
+        let data = match block {
+            _ if native => g.native_data.clone(),
             Some(BlockEntity::Furnace(f)) => vec![
                 f.lit_remaining,
                 f.lit_total,

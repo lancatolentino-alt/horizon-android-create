@@ -152,7 +152,13 @@ impl Slots {
             return;
         }
         if self == Slots::Native {
-            // Only the mod changes what it shows.
+            // Only the mod changes what it shows, but for the free slots of
+            // its item menu, which a click edits like a chest's.
+            for i in guest.native_free.clone() {
+                if let (Some(cell), Some(item)) = (guest.native_menu.get_mut(i), items.get(i)) {
+                    *cell = item.clone();
+                }
+            }
             return;
         }
         let mut rest = items.into_iter();
