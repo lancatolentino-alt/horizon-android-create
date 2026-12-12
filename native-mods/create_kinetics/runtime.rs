@@ -28647,13 +28647,13 @@ fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-// Vec3.xRot / yRot of Minecraft
-fn rot_x(v: [f64; 3], a: f64) -> [f64; 3] {
+// Vec3.xRot / yRot of Minecraft (radians)
+fn rot_x_rad(v: [f64; 3], a: f64) -> [f64; 3] {
     let (s, c) = a.sin_cos();
     [v[0], v[1] * c + v[2] * s, v[2] * c - v[1] * s]
 }
 
-fn rot_y(v: [f64; 3], a: f64) -> [f64; 3] {
+fn rot_y_rad(v: [f64; 3], a: f64) -> [f64; 3] {
     let (s, c) = a.sin_cos();
     [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
 }
@@ -28788,7 +28788,7 @@ fn cannon_use(game: &mut Game<'_>, claimed: &mut bool) {
     // ShootableGadgetItemMethods.getGunBarrelVec: the barrel is 0.75 to the right, 0.15 down, 1.5 ahead of the eyes
     let yaw = f64::from(game.yaw) / -180.0 * std::f64::consts::PI;
     let pitch = f64::from(game.pitch) / -180.0 * std::f64::consts::PI;
-    let turn = |v: [f64; 3]| rot_y(rot_x(v, pitch), yaw);
+    let turn = |v: [f64; 3]| rot_y_rad(rot_x_rad(v, pitch), yaw);
     let barrel = v_add(eye, turn([-0.75, -0.15, 1.5]));
     let correction = turn([0.05, 0.0, 0.0]);
     let motion = v_scale(v_norm(v_add(look, correction)), 2.0 * f64::from(ammo.vel));
@@ -29213,7 +29213,7 @@ fn block_action(game: &mut Game<'_>, ammo: usize, hit: [i32; 3], dir: Direction,
     let Some(new_state) = game.pack.assets.registry.default_state(name) else {
         return;
     };
-    let dim = game.dim.clone();
+    let dim = game.dim.id().to_string();
     if plant {
         // only on top of a block, and a crop needs farmland under it
         if dir != Direction::Up || game.native_block(hit) != "minecraft:farmland" {
@@ -29255,7 +29255,7 @@ fn block_action(game: &mut Game<'_>, ammo: usize, hit: [i32; 3], dir: Direction,
 }
 
 // The flying shot is drawn as a falling block of create:potato_shot_NN (a small flat item model) that never falls.
-fn shot_vis_find(game: &mut Game<'_>, mark: i32) -> Option<&mut crate::game::FallingBlock> {
+fn shot_vis_find<'a>(game: &'a mut Game<'_>, mark: i32) -> Option<&'a mut crate::game::FallingBlock> {
     use horizon_core::position::BlockPos;
     let key = BlockPos::new(0, -1_000_000, mark);
     game.falling.iter_mut().find(|f| f.start_pos == key)
@@ -29273,7 +29273,7 @@ fn shot_vis_spawn(game: &mut Game<'_>, s: &mut Shot) {
     else {
         return;
     };
-    let dim = game.dim.clone();
+    let dim = game.dim.id().to_string();
     let at = [s.pos[0], s.pos[1] - 0.375, s.pos[2]];
     if game.native_spawn_falling_block(
         &dim,
