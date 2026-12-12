@@ -17298,7 +17298,27 @@ pub fn submit(
         node.first = first;
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
         through_shaft(game, pos, node.chain_axis(), speed, draw);
-        let smooth = get_int(&entity.nbt, "psm", 0) == 1;
+        let mut smooth = get_int(&entity.nbt, "psm", 0) == 1;
+        if smooth {
+            // The gliding head replaces the block of the head, which stands unseen. Where that block is not there (or
+            // is not hidden), nothing is drawn: a head drawn on its own is a loose plate that is not part of anything.
+            let ext_now = get_int(&entity.nbt, "pext", 0);
+            if ext_now >= 1 {
+                let hc = [
+                    pos[0] + front[0] * ext_now,
+                    pos[1] + front[1] * ext_now,
+                    pos[2] + front[2] * ext_now,
+                ];
+                let hidden_head = game.native_block(hc).to_string() == PISTON_HEAD
+                    && game
+                        .native_block_property(hc, "hidden")
+                        .map(|v| v == "true")
+                        .unwrap_or(false);
+                if !hidden_head {
+                    smooth = false;
+                }
+            }
+        }
         if smooth {
             // the head glides: it is drawn here, between the whole blocks, with the pole that follows it
             let ext = get_int(&entity.nbt, "pext", 0);
@@ -17371,8 +17391,20 @@ pub fn submit(
                     draw.pop();
                 }
             }
-        } else if speed == 0.0 {
-            draw.keep();
+            if let Ok(mut g) = PISTON_DREW.lock() {
+                g.get_or_insert_with(HashSet::new).insert(pos);
+            }
+        } else {
+            // `keep` would leave the last picture on show, and the last picture of a glide is the head and poles
+            // in mid-air: a loose plate that cannot be touched. After a glide a fresh picture is made instead.
+            let drew = PISTON_DREW
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|m| m.remove(&pos)))
+                .unwrap_or(false);
+            if speed == 0.0 && !drew {
+                draw.keep();
+            }
         }
         return;
     }
@@ -24674,6 +24706,9 @@ fn piston_free(game: &Game<'_>, p: [i32; 3]) -> bool {
             "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
         )
 }
+
+// The pistons whose last picture had the gliding head and poles in it.
+static PISTON_DREW: Mutex<Option<HashSet<[i32; 3]>>> = Mutex::new(None);
 
 // While the arm glides, the blocks of the head and poles stand unseen (the piston draws them); one placed in the middle
 // of a glide must start out unseen too, or it shows for a frame and is drawn twice.

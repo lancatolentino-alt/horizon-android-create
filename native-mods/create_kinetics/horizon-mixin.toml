@@ -391,16 +391,3 @@ bindings = [
   { name = "at", ty = "[f32; 2]", value = "at" },
   { name = "lines", ty = "&mut Vec<String>", value = "&mut *lines" },
 ]
-
-[[injection]]
-id = "screen-mouse-scrolled"
-hook = "screen_mouse_scrolled_pre"
-hook_version = 1
-kind = "HEAD"
-helper = "mouse_scrolled.rs"
-bindings = [
-  { name = "game", ty = "&crate::game::Game<'_>", value = "&*self" },
-  { name = "screen", ty = "&crate::game::native_hooks::NativeScreenView<'_>", value = "screen" },
-  { name = "scroll", ty = "[f64; 2]", value = "scroll" },
-  { name = "canceled", ty = "&mut bool", value = "&mut *canceled" },
-]
