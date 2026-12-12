@@ -403,6 +403,27 @@ impl Game<'_> {
         window: i32,
         id: i32,
     ) {
+        // A mod's item menu (`native_open_item_menu`): a button of its screen
+        // goes to the mod as a `menu_clicked` with mode -1 and the button's id.
+        let item_menu = host.hub.guest(conn).and_then(|g| {
+            let open = g.menu.as_ref().is_some_and(|m| {
+                m.window == window && m.slots == horizon_client::lan::menu::Slots::Native
+            });
+            (open && (!g.native_ghosts.is_empty() || !g.native_free.is_empty()) && !g.spectator())
+                .then_some(g.uuid)
+        });
+        if let Some(uuid) = item_menu {
+            host.hub
+                .native_menu_events
+                .push(horizon_client::lan::menu::NativeMenuEvent::Click {
+                    uuid,
+                    window,
+                    slot: -1,
+                    button: id,
+                    mode: -1,
+                });
+            return;
+        }
         // A mod container's menu: its mod's buttons (`native_menu_button`),
         // as handleContainerButtonClick checks them: the open menu, not a
         // spectator, still valid.

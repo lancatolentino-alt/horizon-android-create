@@ -814,6 +814,9 @@ pub struct NativeScreen {
     /// The mod draws the title and the "Inventory" label itself
     /// (`native_screen_draw`); Horizon leaves them out.
     pub own_labels: bool,
+    /// Where the screen sits from the centred position, in gui pixels
+    /// (Create's list filter screen is moved by (-11, +5)); 0 for none.
+    pub offset: [f32; 2],
 }
 
 /// The open screen, for the screen hooks (`native_screen_render_post`, the
@@ -3978,30 +3981,35 @@ impl Game<'_> {
         menu: &str,
     ) {
         self.mod_screen = None;
-        let Some(t) = target else {
-            return;
-        };
-        let block = self
-            .res
-            .facts()
-            .get(self.world.block(t.0, t.1, t.2))
-            .name
-            .to_string();
-        if block.starts_with("minecraft:") {
-            return;
-        }
-        // Only when this is the menu the clicked block opens: `target` outlives the
-        // use that set it, so another menu opened later (a command's, another
-        // mod's) would otherwise get the last clicked machine's screen. Asked
-        // here, as the window's world has no mod containers.
-        let mut container = None;
-        self.native_block_entity_container(&block, &mut container);
-        let opens = container.and_then(|c| mod_menu(c.menu.as_deref()?).map(|(m, _)| m));
-        if opens != Some(menu) {
-            return;
-        }
         let mut screen = None;
-        self.native_screen(&block, &mut screen);
+        let mut block = String::new();
+        if let Some(t) = target {
+            let name = self
+                .res
+                .facts()
+                .get(self.world.block(t.0, t.1, t.2))
+                .name
+                .to_string();
+            // Only when this is the menu the clicked block opens: `target` outlives the
+            // use that set it, so another menu opened later (a command's, another
+            // mod's) would otherwise get the last clicked machine's screen. Asked
+            // here, as the window's world has no mod containers.
+            if !name.starts_with("minecraft:") {
+                let mut container = None;
+                self.native_block_entity_container(&name, &mut container);
+                let opens = container.and_then(|c| mod_menu(c.menu.as_deref()?).map(|(m, _)| m));
+                if opens == Some(menu) {
+                    self.native_screen(&name, &mut screen);
+                    block = name;
+                }
+            }
+        }
+        // A mod's menu type no block opened (an item's, `native_open_item_menu`):
+        // the mod lays its screen out by the menu's own id.
+        if screen.is_none() && horizon_client::containers::mod_menu_type(menu).is_some() {
+            self.native_screen(menu, &mut screen);
+            block = menu.to_owned();
+        }
         if let Some(screen) = screen {
             self.mod_screen = Some(OpenNativeScreen {
                 key,
@@ -4072,6 +4080,11 @@ impl Game<'_> {
     /// The open mod screen's inventory's left column.
     pub(super) fn native_screen_inventory_x(&self) -> Option<f32> {
         self.shown_native_screen().map(|s| s.screen.inventory_x)
+    }
+    /// The open mod screen's offset from the centred position.
+    pub(super) fn native_screen_offset(&self) -> [f32; 2] {
+        self.shown_native_screen()
+            .map_or([0.0, 0.0], |s| s.screen.offset)
     }
     /// The open mod screen's width.
     pub(super) fn native_screen_width(&self) -> Option<f32> {

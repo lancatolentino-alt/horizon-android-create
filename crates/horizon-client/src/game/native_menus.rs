@@ -138,6 +138,46 @@ impl Game<'_> {
         self.lan = Some(host);
         window
     }
+    /// Opens the content mod menu type `menu` for the player as its mod's
+    /// screen shows it (the `screen` hook, keyed by `menu`), in place of the
+    /// menu they had open: `items` are its container slots, `ghosts` the slots
+    /// a click copies the cursor's item into (or clears, the cursor staying
+    /// as it is) and `free` the slots that hold real items; no other slot is
+    /// in the menu. A click on a ghost or free slot, and every click that
+    /// moves an item in a menu with free slots, is a `menu_clicked`: read the
+    /// slots then with `native_menu_items`. The window's id, or None for a
+    /// player not here or a menu type the game does not have.
+    pub(super) fn native_open_item_menu(
+        &mut self,
+        uuid: u128,
+        menu: &str,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        ghosts: Vec<usize>,
+        free: Vec<usize>,
+    ) -> Option<i32> {
+        let conn = self.native_conn(uuid)?;
+        let mut host = self.lan.take()?;
+        self.guest_close_all(&mut host, conn);
+        let window = host.hub.open_native_mod_menu(
+            conn,
+            menu,
+            component_nbt(&title.component()),
+            items,
+            ghosts,
+            free,
+        );
+        self.lan = Some(host);
+        window
+    }
+    /// What the player's open native menu holds in its container slots
+    /// (ghosts and free slots); empty when none is open.
+    pub(super) fn native_menu_items(&self, uuid: u128) -> Vec<Option<ItemStack>> {
+        self.lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.placed && g.uuid == uuid))
+            .map_or_else(Vec::new, |g| g.native_menu.clone())
+    }
     /// Replaces what the player's open native menu shows; sent with the
     /// tick's container sync.
     pub(super) fn native_set_menu_items(&mut self, uuid: u128, items: Vec<Option<ItemStack>>) {
@@ -145,6 +185,15 @@ impl Game<'_> {
             && let Some(host) = self.lan.as_mut()
         {
             host.hub.set_native_menu(conn, items);
+        }
+    }
+    /// Sets the data slots of the player's open native menu (a mod menu type's
+    /// `data_slots`); the client reads them as the screen's `data`.
+    pub(super) fn native_set_menu_data(&mut self, uuid: u128, data: Vec<i32>) {
+        if let Some(conn) = self.native_conn(uuid)
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.set_native_data(conn, data);
         }
     }
     /// Closes the player's native menu (a `native_menu_closed` follows).

@@ -571,6 +571,24 @@ impl Game<'_> {
             }
             return Ok(());
         }
+        // ScreenEvent.MouseButtonPressed.Pre / MouseButtonReleased.Pre for a click the touch controls (virtual mouse,
+        // custom buttons) make on an inventory screen: the window's own mouse events fire them, and this click is not
+        // one, so a native mod's screen would never hear of it. A cancelled one goes no further.
+        if matches!(button, MouseButton::Left | MouseButton::Right)
+            && !self.pad_synthetic_input()
+            && let Some(screen) = self.screen_view_now()
+        {
+            let (code, modifiers) = (glfw_button(button), glfw_modifiers(self.modifiers));
+            let mut canceled = false;
+            if down {
+                self.native_screen_mouse_button_pressed_pre(&screen, code, modifiers, &mut canceled);
+            } else {
+                self.native_screen_mouse_button_released_pre(&screen, code, modifiers, &mut canceled);
+            }
+            if canceled {
+                return Ok(());
+            }
+        }
         if let Some(key) = self
             .settings
             .keys
