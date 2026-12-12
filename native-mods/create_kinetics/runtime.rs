@@ -13105,6 +13105,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     if !game.native_window() {
         return;
     }
+    att_swipe_tick(game);
     fx_tick(game);
     fan_client(game);
     glue_fx(game);
@@ -31865,11 +31866,19 @@ fn att_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], data: &[i32
     game.native_text(batch, &label, [ox + 43.0, oy + 31.0], colour, true);
 }
 
-// The chooser on a touch screen: a press on it is held back, and what the finger did decides on lift. A tap is
-// the click of the half it began on; a swipe (left or up forward, right or down back, one step per 24 px) moves the
-// selection by the wheel's buttons (12 back, 13 forward). A press with no window to send to (no connection of
-// its own) is left alone.
-static ATT_SWIPE: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+// The chooser on a touch screen: a press on it is held back, and what the finger does decides. A swipe (left or up
+// forward, right or down back) moves the selection by the wheel's buttons (12 back, 13 forward), one step for every
+// 24 px of travel and live while the finger drags (the client tick follows the pointer). A press that never travels
+// 4 px is a tap: on lift it is the click of the half it began on, with the button's sound. A press with no window to
+// send to (no connection of its own) is left alone.
+struct AttSwipe {
+    start: [f32; 2],
+    window: i32,
+    axis: u8, // 0 not decided, 1 across, 2 down
+    anchor: f32,
+}
+static ATT_SWIPE: Mutex<Option<AttSwipe>> = Mutex::new(None);
+static ATT_CLICK_SOUND: AtomicBool = AtomicBool::new(false);
 
 fn att_window(game: &Game<'_>) -> Option<i32> {
     game.remote
@@ -31892,44 +31901,83 @@ fn att_in_chooser(screen: &NativeScreenView<'_>) -> bool {
     x >= 39.0 && x < 176.0 && y >= 26.0 && y < 44.0
 }
 
+// the steps the pointer's travel since the last one is worth
+fn att_swipe_follow(game: &Game<'_>, sw: &mut AttSwipe, at: [f32; 2]) {
+    let d = [at[0] - sw.start[0], at[1] - sw.start[1]];
+    if sw.axis == 0 {
+        if d[0].abs().max(d[1].abs()) < 4.0 {
+            return;
+        }
+        sw.axis = if d[0].abs() >= d[1].abs() { 1 } else { 2 };
+        sw.anchor = 0.0;
+    }
+    let pos = if sw.axis == 1 { d[0] } else { d[1] };
+    let mut steps = 0;
+    while pos - sw.anchor >= 24.0 && steps < 8 {
+        sw.anchor += 24.0;
+        att_button(game, sw.window, 12);
+        steps += 1;
+    }
+    while sw.anchor - pos >= 24.0 && steps < 8 {
+        sw.anchor -= 24.0;
+        att_button(game, sw.window, 13);
+        steps += 1;
+    }
+}
+
 fn att_swipe_press(game: &Game<'_>, screen: &NativeScreenView<'_>) -> bool {
-    if screen.menu != Some(ATT_MENU_ID) || att_window(game).is_none() || !att_in_chooser(screen) {
+    if screen.menu != Some(ATT_MENU_ID) || !att_in_chooser(screen) {
         return false;
     }
+    let Some(window) = att_window(game) else {
+        return false;
+    };
     if let Ok(mut s) = ATT_SWIPE.lock() {
-        *s = Some(screen.mouse);
+        *s = Some(AttSwipe {
+            start: screen.mouse,
+            window,
+            axis: 0,
+            anchor: 0.0,
+        });
     }
     true
 }
 
 fn att_swipe_release(game: &Game<'_>, screen: &NativeScreenView<'_>) -> bool {
-    let Some(start) = ATT_SWIPE.lock().ok().and_then(|mut s| s.take()) else {
+    let Some(mut sw) = ATT_SWIPE.lock().ok().and_then(|mut s| s.take()) else {
         return false;
     };
-    if screen.menu != Some(ATT_MENU_ID) {
+    if screen.menu != Some(ATT_MENU_ID) || att_window(game) != Some(sw.window) {
         return true;
     }
-    let Some(container) = att_window(game) else {
-        return true;
-    };
-    let dx = screen.mouse[0] - start[0];
-    let dy = screen.mouse[1] - start[1];
-    let (along, forward) = if dx.abs() >= dy.abs() {
-        (dx.abs(), dx < 0.0)
-    } else {
-        (dy.abs(), dy < 0.0)
-    };
-    if along < 4.0 {
+    att_swipe_follow(game, &mut sw, screen.mouse);
+    if sw.axis == 0 {
         // a tap: the click of the half it began on
-        let half = start[0] - screen.rect[0] < 107.5;
-        att_button(game, container, if half { 10 } else { 11 });
-        return true;
-    }
-    let steps = ((along / 24.0).round() as i32).clamp(1, 8);
-    for _ in 0..steps {
-        att_button(game, container, if forward { 13 } else { 12 });
+        let half = sw.start[0] - screen.rect[0] < 107.5;
+        att_button(game, sw.window, if half { 10 } else { 11 });
+        ATT_CLICK_SOUND.store(true, Ordering::Relaxed);
     }
     true
+}
+
+// every client tick: a finger still down on the chooser moves the selection as it travels; a press whose menu has
+// gone is dropped
+fn att_swipe_tick(game: &mut Game<'_>) {
+    if ATT_CLICK_SOUND.swap(false, Ordering::Relaxed) {
+        game.audio.play_button_click();
+    }
+    let Ok(mut guard) = ATT_SWIPE.lock() else {
+        return;
+    };
+    let Some(sw) = guard.as_mut() else {
+        return;
+    };
+    if att_window(game) != Some(sw.window) {
+        *guard = None;
+        return;
+    }
+    let at = [game.cursor.0, game.cursor.1];
+    att_swipe_follow(game, sw, at);
 }
 
 fn att_hit(at: [f32; 2]) -> Option<i32> {
