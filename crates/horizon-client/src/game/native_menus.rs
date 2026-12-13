@@ -157,7 +157,7 @@ impl Game<'_> {
         free: Vec<usize>,
     ) -> Option<i32> {
         // The player at this keyboard is no guest of the hub: their own screen.
-        if self.native_is_host_player(uuid) {
+        if self.native_conn(uuid).is_none() && self.native_is_host_player(uuid) {
             return self.host_open_item_menu(uuid, menu, title, items, ghosts, free);
         }
         let conn = self.native_conn(uuid)?;

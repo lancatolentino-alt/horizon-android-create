@@ -64,9 +64,10 @@ impl Game<'_> {
             pitch: p.pitch,
         })
     }
-    /// Whether `uuid` is the player at this keyboard and not a guest.
+    /// Whether `uuid` is the player at this keyboard: any player in single
+    /// player (there is no hub), the host's own in a LAN world.
     pub(super) fn native_is_host_player(&self, uuid: u128) -> bool {
-        uuid == self.native_host_uuid() && self.lan_acting.is_none()
+        self.lan.is_none() || uuid == self.native_host_uuid()
     }
     /// `native_open_item_menu` for the host's own player: its window id, or
     /// None for a menu type the game does not have or one with no screen.
