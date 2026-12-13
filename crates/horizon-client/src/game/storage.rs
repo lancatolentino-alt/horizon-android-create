@@ -285,9 +285,11 @@ impl Game<'_> {
         let Some(eye) = self.eye_position() else {
             return;
         };
-        if self
-            .container
-            .is_none_or(|k| k.1 == super::minecarts::CART_KEY_Y)
+        // (a native mod's item menu on the host's screen has a stand-in key far from everything: it stays open)
+        if self.host_menu.is_some()
+            || self
+                .container
+                .is_none_or(|k| k.1 == super::minecarts::CART_KEY_Y)
         {
             return;
         }
