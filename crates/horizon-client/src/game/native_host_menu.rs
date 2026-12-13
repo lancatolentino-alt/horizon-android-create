@@ -109,6 +109,7 @@ impl Game<'_> {
             self.capture(true);
             return None;
         }
+        log::info!("create: host item menu {menu} opened (window {window})");
         self.host_menu = Some(HostItemMenu {
             uuid,
             window,
@@ -175,6 +176,7 @@ impl Game<'_> {
         let Some(m) = self.host_menu.take() else {
             return;
         };
+        log::info!("create: host item menu closed");
         let held: Vec<ItemStack> = match self.world.block_entities.get_mut(&HOST_MENU_KEY) {
             Some(BlockEntity::Mod(b)) => m
                 .free
