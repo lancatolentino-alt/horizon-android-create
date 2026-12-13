@@ -15583,6 +15583,19 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         *tag = Some(c);
         return;
     }
+    if entity.id == LINK_BE {
+        // the two frequency items show on the client (an explicit empty drops an old one)
+        let mut c = Compound::new();
+        for key in ["f1", "f2"] {
+            let text = get_text(&entity.nbt, key);
+            c.insert(
+                JavaString::from(key),
+                Tag::String(JavaString::from(text.as_str())),
+            );
+        }
+        *tag = Some(c);
+        return;
+    }
     if entity.id == CHUTE_BE {
         let mut c = Compound::new();
         let fs = get_text(&entity.nbt, "fs");
@@ -17353,7 +17366,11 @@ pub fn submit(
                     1.0f32
                 };
                 let rate = (speed as f32 * sign / 512.0).clamp(-0.49, 0.49);
-                prog = (prog + rate * draw.partial as f32).clamp(0.0, 1.0);
+                // `ppg` is where the head stands after the last tick: the picture runs from where it stood a tick
+                // earlier (ppg - rate) to there, so it never runs ahead of the piston (running ahead was clamped at a
+                // block's end, stood still, then jumped: the jiggle). It may pass 0 or 1 here: the head and poles
+                // add `ext` to it, and the tick that follows carries it over to the next block.
+                prog = prog - rate + rate * draw.partial as f32;
             }
             let face = dir_name(front);
             let ty = if block == "create:sticky_mechanical_piston" {
@@ -21814,8 +21831,11 @@ fn slot_frame_submit(game: &Game<'_>, pos: [i32; 3], name: &str, draw: &mut Bloc
     draw.push();
     draw.translate(off);
     if (slot.half - SLOT_HALF).abs() > 1e-9 {
+        // shrink about the frame's own centre (the middle of the block), not about the block's corner
         let k = (slot.half / SLOT_HALF) as f32;
+        draw.translate([0.5, 0.5, 0.5]);
         draw.scale([k, k, k]);
+        draw.translate([-0.5, -0.5, -0.5]);
     }
     game.native_draw_block(draw, "create:slot_frame_part", &[("axis", axis)]);
     draw.pop();
@@ -25193,7 +25213,8 @@ fn piston_tick(
             // pulling go back where they were
             let d = get_int(nbt, "pcd", 0);
             if piston_has_pc(nbt) {
-                piston_pc_land(game, pos, nbt, dir, if d > 0 { 1 } else { 0 });
+                // (a head that cannot go on takes what it pushed back where it was, not one block on: that left a gap)
+                piston_pc_land(game, pos, nbt, dir, if d > 0 && ext < range { 1 } else { 0 });
                 changed = true;
             }
             if ext < range {
