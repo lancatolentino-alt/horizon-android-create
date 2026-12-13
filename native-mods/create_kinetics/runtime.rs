@@ -15701,10 +15701,9 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "psm", get_int(&entity.nbt, "psm", 0));
         put_int(&mut c, "pmv", get_int(&entity.nbt, "pmv", 0));
         put_int(&mut c, "prr", get_int(&entity.nbt, "prr", 0));
-        if piston_has_pc(&entity.nbt) {
-            put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
-            put_int(&mut c, "pcd", get_int(&entity.nbt, "pcd", 0));
-        }
+        // (always, an empty one too: a left-out key kept the last carried blocks on show after they were set down)
+        put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
+        put_int(&mut c, "pcd", get_int(&entity.nbt, "pcd", 0));
         put_f32(&mut c, "pp", get_f32(&entity.nbt, "pp"));
         put_f32(&mut c, "mp", get_f32(&entity.nbt, "mp"));
         put_f32(&mut c, "hl", get_f32(&entity.nbt, "hl"));
@@ -17359,18 +17358,38 @@ pub fn submit(
             // the head glides: it is drawn here, between the whole blocks, with the pole that follows it
             let ext = get_int(&entity.nbt, "pext", 0);
             let mut prog = get_f32(&entity.nbt, "ppg").clamp(0.0, 1.0);
+            // Like the bearing: the picture is kept by the client and runs on by itself each frame, by the speed and the
+            // time that passed, and is only drawn gently towards where the piston says the head stands. A picture that
+            // was set to the piston's value every tick (the server tells it 20 times a second, and not exactly when
+            // the frame is drawn) stepped, jumped back and forth and stood still at the ends of a block.
+            static PSHOWN: Mutex<Option<HashMap<[i32; 3], (f64, f64)>>> = Mutex::new(None);
             if get_int(&entity.nbt, "pmv", 0) == 1 {
                 let sign = if front[axis_of(front)] < 0 {
-                    -1.0f32
+                    -1.0f64
                 } else {
-                    1.0f32
+                    1.0f64
                 };
-                let rate = (speed as f32 * sign / 512.0).clamp(-0.49, 0.49);
-                // `ppg` is where the head stands after the last tick: the picture runs from where it stood a tick
-                // earlier (ppg - rate) to there, so it never runs ahead of the piston (running ahead was clamped at a
-                // block's end, stood still, then jumped: the jiggle). It may pass 0 or 1 here: the head and poles
-                // add `ext` to it, and the tick that follows carries it over to the next block.
-                prog = prog - rate + rate * draw.partial as f32;
+                let rate = (speed * sign / 512.0).clamp(-0.49, 0.49);
+                let now = draw.game_time as f64 + f64::from(draw.partial);
+                let target = f64::from(ext) + f64::from(prog);
+                let mut shown = target;
+                if let Ok(mut g) = PSHOWN.lock() {
+                    let map = g.get_or_insert_with(HashMap::new);
+                    if let Some(&(t0, e0)) = map.get(&pos) {
+                        if (e0 - target).abs() < 0.75 {
+                            let dt = (now - t0).clamp(0.0, 4.0);
+                            let run = e0 + rate * dt;
+                            shown = run + (target - run) * (1.0 - 0.9f64.powf(dt));
+                        }
+                    }
+                    map.insert(pos, (now, shown));
+                }
+                // (it may pass 0 or 1: the head and the poles add `ext` to it, and the next tick carries it over)
+                prog = (shown - f64::from(ext)) as f32;
+            } else if let Ok(mut g) = PSHOWN.lock() {
+                if let Some(map) = g.as_mut() {
+                    map.remove(&pos);
+                }
             }
             let face = dir_name(front);
             let ty = if block == "create:sticky_mechanical_piston" {
@@ -18238,6 +18257,26 @@ pub fn placement(
             placed.and_then(|st| level.native_state_with_property(st, "facing", dir_name(facing)))
         {
             *answer = Some(Some(st));
+        }
+        return;
+    }
+    if name == ANALOG_LEVER {
+        let normal = context.face.normal();
+        let (face, facing) = if normal[1] > 0 {
+            ("floor", nearest_looking(context.yaw, 0.0))
+        } else if normal[1] < 0 {
+            ("ceiling", nearest_looking(context.yaw, 0.0))
+        } else {
+            ("wall", normal)
+        };
+        // "mount" only selects the collision box (one property per shape table)
+        let mount = format!("{face}_{}", dir_name(facing));
+        let placed = level.native_state_with_property(state, "face", face);
+        if let Some(s) = placed
+            .and_then(|st| level.native_state_with_property(st, "facing", dir_name(facing)))
+            .and_then(|st| level.native_state_with_property(st, "mount", &mount))
+        {
+            *answer = Some(Some(s));
         }
         return;
     }
@@ -25181,11 +25220,8 @@ fn piston_tick(
     let mut prog = get_f32(nbt, "ppg").max(0.0);
     let was_smooth = get_int(nbt, "psm", 0) == 1;
     let had_pc = piston_has_pc(nbt);
-    // pulled blocks that lost their head (it was broken and the piston reset): put them back
-    if had_pc && ext == 0 && get_int(nbt, "pcd", 0) < 0 {
-        piston_pc_land(game, pos, nbt, dir, 0);
-        changed = true;
-    }
+    // (a pulled block is not put back at its first place when the head is home: that happened on the very tick after the
+    // last step back and left one block of gap; the glide sets it down next to the piston, and the fallbacks below do)
     // whatever happens, what the piston carries is never kept out of the world for long
     if had_pc {
         let age = get_int(nbt, "pcage", 0) + 1;
@@ -26935,11 +26971,15 @@ fn ctrl_submit(
     let above = game.native_block(add3(pos, [0, 1, 0])).to_string();
     let bracket = matches!(kind_of(&above), Some(Kind::LargeCogwheel));
     if bracket {
+        // the bracket wraps the hub of the cogwheel: it is drawn one block up
+        draw.push();
+        draw.translate([0.0, 1.0, 0.0]);
         game.native_draw_block(
             draw,
             "create:speed_controller_bracket_part",
             &[("axis", a.as_str())],
         );
+        draw.pop();
     }
     // (a still picture is kept only without the bracket: a kept one was made before the cogwheel was put on top)
     if speed == 0.0 && !bracket {
