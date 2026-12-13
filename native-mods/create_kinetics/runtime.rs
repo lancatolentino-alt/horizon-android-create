@@ -577,6 +577,16 @@ pub fn link(me: &Node, d: [i32; 3], nb: &Node) -> Option<f32> {
     {
         return Some(nb.set / nb.speed.abs());
     }
+    // The same pair seen from the controller: a large cogwheel on top of it that is turned from elsewhere hands its
+    // speed on to the controller's shaft.
+    if me.kind == Kind::Controller
+        && nb.kind == Kind::LargeCogwheel
+        && d == [0, 1, 0]
+        && nb.axis != 1
+        && me.axis != nb.axis
+    {
+        return Some(1.0);
+    }
     // Chain to chain: each drive has one chain line, across its shaft. Two drives next to each other on
     // that line link whichever way their shafts run, as long as the line of each points at the other. A
     // shaft end never pairs with a chain side (it fails the checks above and here).
@@ -652,6 +662,10 @@ pub fn offsets(me: &Node) -> Vec<[i32; 3]> {
     }
     if me.kind == Kind::LargeCogwheel && me.axis != 1 {
         out.push([0, -1, 0]);
+    }
+    // a rotation speed controller reaches the large cogwheel sitting on top of it
+    if me.kind == Kind::Controller {
+        out.push([0, 1, 0]);
     }
     if me.kind == Kind::Belt {
         let a = me.along();
@@ -837,7 +851,7 @@ fn node_at(game: &Game<'_>, p: [i32; 3]) -> Option<Node> {
                 .unwrap_or(false);
         }
         if matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel)
-            && encased_cog(&game.native_block(p).to_string())
+            && (encased_cog(&game.native_block(p).to_string()) || casing_at(game, p).is_some())
         {
             let top = game
                 .native_block_property(p, "top_shaft")
@@ -15323,7 +15337,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     if me.kind == Kind::LargeWheel {
         large_tick(game, pos, me.axis);
     }
-    if me.kind == Kind::Motor {
+    if me.kind == Kind::Motor || me.kind == Kind::Controller {
         if let Ok(mut slot) = COMMIT.lock() {
             if let Some((key, value)) = *slot {
                 if key == pos {
@@ -15509,7 +15523,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     {
         chain_part(game, pos, &me);
     }
-    if me.kind == Kind::Motor {
+    if me.kind == Kind::Motor || me.kind == Kind::Controller {
         let rpm = motor_rpm(&entity.nbt);
         entity.data.clear();
         entity.data.push(rpm);
@@ -16156,7 +16170,7 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             return;
         }
     }
-    if name == MOTOR_BLOCK {
+    if name == MOTOR_BLOCK || name == CTRL_BLOCK {
         if let Ok(mut at) = MOTOR_AT.lock() {
             *at = Some(pos);
         }
@@ -16505,6 +16519,10 @@ pub fn submit(
     if block == SMART_CHUTE || block == "create:brass_funnel" || block == "create:brass_tunnel" {
         slot_frame_submit(game, pos, block, draw);
     }
+    if block == LINK_BLOCK {
+        link_submit(game, pos, entity, draw);
+        return;
+    }
     if block == "create:creative_motor" {
         draw.light = open_light(game, pos);
     }
@@ -16528,7 +16546,10 @@ pub fn submit(
         ctrl_submit(game, pos, state, entity, draw);
         return;
     }
-    if encased_cog(block) {
+    if encased_cog(block)
+        || (matches!(block, "create:cogwheel" | "create:large_cogwheel")
+            && casing_state(game, state))
+    {
         encased_cog_submit(game, pos, block, state, entity, draw);
         return;
     }
@@ -17314,7 +17335,9 @@ pub fn submit(
                         .native_block_property(hc, "hidden")
                         .map(|v| v == "true")
                         .unwrap_or(false);
-                if !hidden_head {
+                // (a piston that is moving is trusted: a block update that comes a frame late is not a reason to
+                // flip to the blocks and back)
+                if !hidden_head && get_int(&entity.nbt, "pmv", 0) != 1 {
                     smooth = false;
                 }
             }
@@ -18091,7 +18114,9 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
                 .map(|v| v == "true")
                 .unwrap_or(false);
         }
-        if matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel) && encased_cog(&name) {
+        if matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel)
+            && (encased_cog(&name) || props.get("casing").map(|v| v != "none").unwrap_or(false))
+        {
             let top = props.get("top_shaft").map(|v| v == "true").unwrap_or(false);
             let bottom = props
                 .get("bottom_shaft")
@@ -18773,7 +18798,7 @@ pub fn mouse_pressed(
         }
         return;
     }
-    if button != 0 || screen.menu != Some(MOTOR_MENU) {
+    if button != 0 || (screen.menu != Some(MOTOR_MENU) && screen.menu != Some(CTRL_BLOCK)) {
         return;
     }
     if on_track(local(screen)) {
@@ -19280,6 +19305,13 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
             ..Default::default()
         });
     }
+    if block == CTRL_BLOCK {
+        *container = Some(ModContainer {
+            slots: 1,
+            menu: Some(CTRL_BLOCK.to_string()),
+            ..Default::default()
+        });
+    }
 }
 
 pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
@@ -19310,7 +19342,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
         });
         return;
     }
-    if block == MOTOR_BLOCK {
+    if block == MOTOR_BLOCK || block == CTRL_BLOCK {
         *screen = Some(NativeScreen {
             width: 256.0,
             height: 96.0,
@@ -19360,7 +19392,7 @@ pub fn screen_draw(
         seq_draw(game, data, batch, origin);
         return;
     }
-    if block != MOTOR_BLOCK {
+    if block != MOTOR_BLOCK && block != CTRL_BLOCK {
         return;
     }
     let setting = data.first().copied().unwrap_or(MOTOR_DEFAULT_RPM);
@@ -19379,7 +19411,11 @@ pub fn screen_draw(
     centred(
         game,
         batch,
-        "Generated Speed in RPM",
+        if block == CTRL_BLOCK {
+            "Target Speed in RPM"
+        } else {
+            "Generated Speed in RPM"
+        },
         ox + 128.0,
         oy + 10.0,
         0xE9D3A0,
@@ -19531,7 +19567,7 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         }
         return;
     }
-    if block == MOTOR_BLOCK {
+    if block == MOTOR_BLOCK || block == CTRL_BLOCK {
         if let Some(id) = hit(at) {
             *button = Some(id);
         }
@@ -19549,7 +19585,11 @@ pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
         amount_press(game, pos, entity, id);
         return;
     }
-    if entity.id != BE_ID || game.native_block(pos) != MOTOR_BLOCK {
+    if entity.id != BE_ID {
+        return;
+    }
+    let which = game.native_block(pos).to_string();
+    if which != MOTOR_BLOCK && which != CTRL_BLOCK {
         return;
     }
     let cur = motor_rpm(&entity.nbt);
@@ -21622,9 +21662,12 @@ struct FilterSlot {
     normal: [i32; 3],
     top: bool,
     key: u8,
+    half: f64,
 }
 
 const SLOT_HALF: f64 = 0.25;
+// the two frequency boxes of a redstone link are smaller than a filter box
+const LINK_SLOT_HALF: f64 = 0.15;
 // Where the filter of a horizontal brass funnel hangs: how far from the middle of the block towards its open
 // side, and how high.
 
@@ -21651,6 +21694,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                 normal: n,
                 top: false,
                 key: 0,
+                half: SLOT_HALF,
             });
         }
     } else if name == "create:brass_funnel" {
@@ -21676,6 +21720,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                 normal: n,
                 top: false,
                 key: 0,
+                half: SLOT_HALF,
             });
         }
     } else if name == "create:brass_tunnel" {
@@ -21701,6 +21746,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                     normal: n,
                     top: false,
                     key: key as u8,
+                    half: SLOT_HALF,
                 });
             }
         }
@@ -21709,7 +21755,10 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
             normal: [0, 1, 0],
             top: true,
             key: 0,
+            half: SLOT_HALF,
         });
+    } else if name == LINK_BLOCK {
+        out.extend(link_slots(game, pos));
     }
     out
 }
@@ -21730,7 +21779,7 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
         let hit = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
         let inside = (0..3)
             .filter(|k| *k != a)
-            .all(|k| (hit[k] - slot.center[k]).abs() <= SLOT_HALF);
+            .all(|k| (hit[k] - slot.center[k]).abs() <= slot.half);
         if inside && best.map_or(true, |b| t < b.0) {
             best = Some((t, slot));
         }
@@ -21764,6 +21813,10 @@ fn slot_frame_submit(game: &Game<'_>, pos: [i32; 3], name: &str, draw: &mut Bloc
     };
     draw.push();
     draw.translate(off);
+    if (slot.half - SLOT_HALF).abs() > 1e-9 {
+        let k = (slot.half / SLOT_HALF) as f32;
+        draw.scale([k, k, k]);
+    }
     game.native_draw_block(draw, "create:slot_frame_part", &[("axis", axis)]);
     draw.pop();
 }
@@ -25117,20 +25170,13 @@ fn piston_tick(
     if had_pc {
         let age = get_int(nbt, "pcage", 0) + 1;
         if age > 400 {
+            // The head stands at the block count the piston keeps (pext), whatever the glide shows; what it carries goes
+            // down next to it (a push goes back where it was, a pull comes up to the head), not by how far the glide got:
+            // landing by the glide left one block of gap between the piston and what it carried.
             let d = get_int(nbt, "pcd", 0);
-            let shift = if d > 0 {
-                if prog >= 0.5 {
-                    1
-                } else {
-                    0
-                }
-            } else if prog >= 0.5 {
-                0
-            } else {
-                -1
-            };
-            piston_pc_land(game, pos, nbt, dir, shift);
+            piston_pc_land(game, pos, nbt, dir, if d > 0 { 0 } else { -1 });
             put_int(nbt, "pcage", 0);
+            prog = 0.0;
             changed = true;
         } else {
             put_int(nbt, "pcage", age);
@@ -25209,7 +25255,7 @@ fn piston_tick(
         if ext >= range && prog > 0.0 {
             prog = 0.0;
         }
-        moving = (rate > 0.0 && ext < range) || (rate < 0.0 && ext > 0);
+        moving = (rate > 0.0 && ext < range) || (rate < 0.0 && (ext > 0 || prog > 0.0));
         // setting off with something in front: it is taken along with the head and glides with it
         if pack_ok && rate > 0.0 && prog > 0.0 && ext < range && !piston_has_pc(nbt) {
             let front = pcell(pos, dir, ext + 1);
@@ -25232,18 +25278,8 @@ fn piston_tick(
         let idle = get_int(nbt, "pidle", 0) + 1;
         if idle >= 60 {
             let d = get_int(nbt, "pcd", 0);
-            let shift = if d > 0 {
-                if prog >= 0.5 {
-                    1
-                } else {
-                    0
-                }
-            } else if prog >= 0.5 {
-                0
-            } else {
-                -1
-            };
-            piston_pc_land(game, pos, nbt, dir, shift);
+            piston_pc_land(game, pos, nbt, dir, if d > 0 { 0 } else { -1 });
+            prog = 0.0;
             changed = true;
         } else {
             put_int(nbt, "pidle", idle);
@@ -25253,7 +25289,11 @@ fn piston_tick(
     // The head glides (drawn by the piston, the block of the head hidden) while nothing stands in its way; with a
     // block ahead that cannot go along (an older pack) it steps from block to block as before.
     let has_pc = piston_has_pc(nbt);
-    let smooth = pack_ok && prog > 0.0 && (has_pc || piston_free(game, pcell(pos, dir, ext + 1)));
+    // While it moves it stays in the glide the whole way (a head that is exactly on a block for a tick is not a
+    // reason to draw the blocks and back again); only a piston that has stopped on a block goes back to blocks.
+    let smooth = pack_ok
+        && (moving || prog > 0.0)
+        && (has_pc || moving || piston_free(game, pcell(pos, dir, ext + 1)));
     put_int(nbt, "pext", ext);
     put_f32(nbt, "ppg", prog);
     put_int(nbt, "psm", i32::from(smooth));
@@ -26151,6 +26191,7 @@ const VAULT_SLOTS: usize = 20;
 const CRATE_BLOCK: &str = "create:creative_crate";
 const CRATE_BE: &str = "create:crate_be";
 // Create: the controller turns at 16 rpm until it is set, and is set from -256 to 256.
+#[allow(dead_code)]
 const CTRL_STEPS: [i32; 18] = [
     1, 2, 4, 8, 16, 32, 64, 128, 256, -256, -128, -64, -32, -16, -8, -4, -2, -1,
 ];
@@ -26193,6 +26234,67 @@ fn encase_target(name: &str, casing: &str) -> Option<&'static str> {
         }),
         PIPE => Some(ENC_PIPE),
         _ => None,
+    }
+}
+
+// The casing state of a plain shaft, cogwheel or large cogwheel ("none", "andesite" or "brass").
+fn casable(name: &str) -> bool {
+    matches!(
+        name,
+        "create:shaft" | "create:cogwheel" | "create:large_cogwheel"
+    )
+}
+
+fn casing_state(game: &Game<'_>, state: BlockStateId) -> bool {
+    game.native_block_state_property(state, "casing")
+        .map(|v| v.to_string() != "none")
+        .unwrap_or(false)
+}
+
+fn casing_at(game: &Game<'_>, pos: [i32; 3]) -> Option<&'static str> {
+    match game
+        .native_block_property(pos, "casing")
+        .map(|v| v.to_string())
+        .as_deref()
+    {
+        Some("andesite") => Some("create:andesite_casing"),
+        Some("brass") => Some("create:brass_casing"),
+        _ => None,
+    }
+}
+
+// A casing used on a plain shaft or cogwheel is a state of that block (a shaft end of a neighbour that faces a
+// cogwheel is joined with a shaft of its own).
+fn case_on(game: &mut Game<'_>, pos: [i32; 3], casing: &str) {
+    game.native_set_block_property(
+        pos,
+        "casing",
+        if casing == "create:andesite_casing" {
+            "andesite"
+        } else {
+            "brass"
+        },
+    );
+    if game.native_block(pos).to_string().contains("cogwheel") {
+        let axis = game
+            .native_block_property(pos, "axis")
+            .and_then(|v| parse_axis(&v.to_string()))
+            .unwrap_or(1);
+        for sgn in [1, -1] {
+            let mut d = [0; 3];
+            d[axis] = sgn;
+            let joined = match node_at(game, add3(pos, d)) {
+                Some(n) => n.has_end(neg(d)),
+                None => false,
+            };
+            if joined {
+                game.native_set_block_property(
+                    pos,
+                    if sgn > 0 { "top_shaft" } else { "bottom_shaft" },
+                    "true",
+                );
+            }
+        }
     }
 }
 
@@ -26323,6 +26425,15 @@ fn extras_click(
     let held_s = held.as_deref();
     if let Some(item) = held_s {
         if item == "create:andesite_casing" || item == "create:brass_casing" {
+            if casable(name) {
+                if fresh_click(game, pos) && casing_at(game, pos).is_none() {
+                    case_on(game, pos, item);
+                    take_held(game, 1);
+                    sfx(game, "minecraft:block.copper.place", pos, 0.6, 1.0);
+                }
+                *canceled = true;
+                return true;
+            }
             if let Some(to) = encase_target(name, item) {
                 if fresh_click(game, pos) && encase(game, pos, to) {
                     take_held(game, 1);
@@ -26436,6 +26547,27 @@ fn extras_click(
         return true;
     }
     if held_s == Some("create:wrench") {
+        // a sneaking wrench takes the casing state off a shaft or cogwheel and hands the casing back
+        if casable(name) && sneaking(game) {
+            if let Some(casing) = casing_at(game, pos) {
+                if fresh_click(game, pos) {
+                    game.native_set_block_property(pos, "casing", "none");
+                    if name != "create:shaft" {
+                        game.native_set_block_property(pos, "top_shaft", "false");
+                        game.native_set_block_property(pos, "bottom_shaft", "false");
+                    }
+                    let at = [
+                        f64::from(pos[0]) + 0.5,
+                        f64::from(pos[1]) + 1.0,
+                        f64::from(pos[2]) + 0.5,
+                    ];
+                    game.spawn_item(stack_of(casing, 1), at, [0.0, 0.1, 0.0], 10);
+                    sfx(game, "minecraft:block.anvil.place", pos, 0.5, 1.2);
+                }
+                *canceled = true;
+                return true;
+            }
+        }
         if encased_of(name).is_some() || name == ENC_PIPE {
             if sneaking(game) {
                 if fresh_click(game, pos) && decase(game, pos, name) {
@@ -26446,7 +26578,9 @@ fn extras_click(
             }
         }
         // a wrench on the end of an encased cogwheel puts a shaft there or takes it away
-        if encased_cog(name) && !sneaking(game) {
+        if (encased_cog(name) || (casable(name) && name != "create:shaft" && casing_at(game, pos).is_some()))
+            && !sneaking(game)
+        {
             let axis = game
                 .native_block_property(pos, "axis")
                 .and_then(|v| parse_axis(&v.to_string()))
@@ -26476,28 +26610,6 @@ fn extras_click(
             }
         }
         return false;
-    }
-    if name == CTRL_BLOCK && held_s.is_none() {
-        if fresh_click(game, pos) {
-            let back = sneaking(game);
-            let now = game
-                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "rpm", 16))
-                .unwrap_or(16);
-            let at = CTRL_STEPS.iter().position(|v| *v == now).unwrap_or(4);
-            let n = CTRL_STEPS.len();
-            let next = CTRL_STEPS[if back { (at + n - 1) % n } else { (at + 1) % n }];
-            let _ =
-                game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "rpm", next));
-            game.native_block_entity_sync(pos);
-            say(
-                game,
-                &("Create: rotation speed controller set to ".to_string()
-                    + &next.to_string()
-                    + " rpm"),
-            );
-        }
-        *canceled = true;
-        return true;
     }
     if name == CREATIVE_TANK {
         if let Some(fl) = held_s.and_then(bucket_fluid) {
@@ -27674,14 +27786,134 @@ fn link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     }
 }
 
-// Right-click on a link: a wrench, or sneaking with an empty hand, switches between transmitter and receiver; an item
-// (not sneaking) sets the frequency slot it is aimed at, as a copy.
+// The two frequency boxes of a link (RedstoneLinkBlock's LinkFrequencySlot): two squares on the front of the plate, as
+// the two dark rectangles of the model sit (local 8, 3.5, 5.5 and 10.5), turned the way the blockstate turns the model.
+fn link_slots(game: &Game<'_>, pos: [i32; 3]) -> Vec<FilterSlot> {
+    let facing = game
+        .native_block_property(pos, "facing")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let (tx, ty) = match facing.as_str() {
+        "down" => (180.0, 180.0),
+        "east" => (270.0, 270.0),
+        "north" => (270.0, 180.0),
+        "south" => (270.0, 0.0),
+        "west" => (270.0, 90.0),
+        _ => (0.0, 180.0),
+    };
+    let n = mc_rot([0.0, 1.0, 0.0], tx, ty);
+    let normal = [n[0].round() as i32, n[1].round() as i32, n[2].round() as i32];
+    let mut out = Vec::new();
+    for (key, z) in [(0u8, 5.5f32), (1u8, 10.5f32)] {
+        let c = mc_rot([0.0, (3.5 - 8.0) / 16.0, (z - 8.0) / 16.0], tx, ty);
+        out.push(FilterSlot {
+            center: [
+                f64::from(pos[0]) + 0.5 + f64::from(c[0]),
+                f64::from(pos[1]) + 0.5 + f64::from(c[1]),
+                f64::from(pos[2]) + 0.5 + f64::from(c[2]),
+            ],
+            normal,
+            top: false,
+            key,
+            half: LINK_SLOT_HALF,
+        });
+    }
+    out
+}
+
+// The frame round the box the crosshair is on, and the item of each box.
+fn link_submit(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    entity: &ModBlockEntity,
+    draw: &mut BlockEntityDraw,
+) {
+    slot_frame_submit(game, pos, LINK_BLOCK, draw);
+    for slot in link_slots(game, pos) {
+        let id = get_text(&entity.nbt, if slot.key == 0 { "f1" } else { "f2" });
+        if id.is_empty() {
+            continue;
+        }
+        let stack = ItemStack {
+            item: Arc::from(filter_icon(&id)),
+            count: 1,
+            damage: 0,
+            extra: None,
+        };
+        let n = slot.normal;
+        draw.push();
+        draw.translate([
+            (slot.center[0] - f64::from(pos[0]) + f64::from(n[0]) * 0.006) as f32,
+            (slot.center[1] - f64::from(pos[1]) + f64::from(n[1]) * 0.006) as f32,
+            (slot.center[2] - f64::from(pos[2]) + f64::from(n[2]) * 0.006) as f32,
+        ]);
+        let (axis, deg) = match n {
+            [0, 0, -1] => ([0.0, 1.0, 0.0], 0.0),
+            [0, 0, 1] => ([0.0, 1.0, 0.0], 180.0),
+            [1, 0, 0] => ([0.0, 1.0, 0.0], -90.0),
+            [-1, 0, 0] => ([0.0, 1.0, 0.0], 90.0),
+            [0, 1, 0] => ([1.0, 0.0, 0.0], 90.0),
+            _ => ([1.0, 0.0, 0.0], -90.0),
+        };
+        draw.rotate_about(axis, deg, [0.0, 0.0, 0.0]);
+        let k = (slot.half * 2.0) as f32;
+        draw.scale([k, k, k]);
+        game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(&id));
+        draw.pop();
+    }
+}
+
+// Right-click on a link. A frequency box (aim at it, it gets a frame): an item sets that box, a sneaking click removes
+// it. Anywhere else on the link: a wrench, or sneaking with an empty hand, switches between transmitter and receiver.
 fn link_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, canceled: &mut bool) -> bool {
+    let sneak = sneaking(game);
+    let aimed = filter_slot_aimed(game, pos, LINK_BLOCK);
+    // sneaking with a block in hand off the boxes is a normal placement
+    if sneak && held.is_some() && held != Some("create:wrench") && aimed.is_none() {
+        return false;
+    }
     *canceled = true;
     if !fresh_click(game, pos) {
         return true;
     }
-    let sneak = sneaking(game);
+    if let Some(slot) = aimed {
+        let key = if slot.key == 0 { "f1" } else { "f2" };
+        if held == Some("create:wrench") && !sneak {
+            return true;
+        }
+        if sneak {
+            let had = game
+                .native_with_mod_block_entity(pos, move |e| {
+                    let had = !get_text(&e.nbt, key).is_empty();
+                    e.nbt.remove(&JavaString::from(key));
+                    had
+                })
+                .unwrap_or(false);
+            game.native_block_entity_sync(pos);
+            sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.6);
+            say(
+                game,
+                if had {
+                    "Redstone link: frequency removed"
+                } else {
+                    "Redstone link: no frequency set"
+                },
+            );
+            return true;
+        }
+        if let Some(item) = held {
+            let item = item.to_string();
+            let _ = game.native_with_mod_block_entity(pos, move |e| {
+                e.nbt.insert(
+                    JavaString::from(key),
+                    Tag::String(JavaString::from(item.as_str())),
+                );
+            });
+            game.native_block_entity_sync(pos);
+            sfx(game, "minecraft:entity.item_frame.add_item", pos, 0.5, 1.0);
+        }
+        return true;
+    }
     if held == Some("create:wrench") || (sneak && held.is_none()) {
         let receiver = game
             .native_block_property(pos, "receiver")
@@ -27704,31 +27936,7 @@ fn link_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, canceled: 
             0.4,
             if receiver { 0.6 } else { 0.8 },
         );
-        return true;
     }
-    let Some(item) = held else { return true };
-    if sneak {
-        return true;
-    }
-    // which of the two slots is aimed at: the two sides of the face, seen along the facing
-    let facing = game
-        .native_block_property(pos, "facing")
-        .and_then(|v| parse_dir(&v.to_string()))
-        .unwrap_or([0, 1, 0]);
-    let across = if axis_of(facing) == 0 { 2 } else { 0 };
-    let slot = match aim_face_hit(game, pos) {
-        Some((_, hit)) if hit[across] >= 0.5 => "f2",
-        _ => "f1",
-    };
-    let item = item.to_string();
-    let _ = game.native_with_mod_block_entity(pos, move |e| {
-        e.nbt.insert(
-            JavaString::from(slot),
-            Tag::String(JavaString::from(item.as_str())),
-        );
-    });
-    game.native_block_entity_sync(pos);
-    sfx(game, "minecraft:entity.item_frame.add_item", pos, 0.5, 1.0);
     true
 }
 
@@ -30004,7 +30212,10 @@ fn fmenu_open(game: &mut Game<'_>) {
         ctrl_stop(game);
     }
     // a player the engine's server knows (a guest, or the host acting through the server); otherwise the HUD editor
-    let Some(player) = game.native_acting_player() else {
+    let Some(player) = game.native_acting_player().or_else(|| game.native_host_player()).or_else(|| {
+        log::warn!("create: controller screen: native_acting_player() is None (HUD editor used)");
+        None
+    }) else {
         edit_start(game);
         return;
     };
@@ -30018,7 +30229,8 @@ fn fmenu_open(game: &mut Game<'_>) {
     let freq = freq_list(game, &stack);
     // the real screen: Create's own background, twelve ghost slots, your inventory under it (needs the engine's item menus)
     let ghosts: Vec<usize> = (0..12).collect();
-    if let Some(window) = game.native_open_item_menu(
+    if let Some(window) = open_item_menu_logged(
+        game,
         player.uuid,
         FMENU_ID,
         horizon_client::text::Text::literal("Linked Controller"),
@@ -30200,7 +30412,7 @@ fn fpending_apply(game: &mut Game<'_>, slot: i32) {
     if p.is_empty() {
         return;
     }
-    let Some(pl) = game.native_acting_player() else {
+    let Some(pl) = game.native_acting_player().or_else(|| game.native_host_player()) else {
         return;
     };
     let Some(i) = p.iter().position(|(u, s, _)| *u == pl.uuid && *s == slot) else {
@@ -30479,7 +30691,10 @@ fn flt_store(
 
 // ListFilterItem.use: opens the filter's menu
 fn flt_open(game: &mut Game<'_>) {
-    let Some(player) = game.native_acting_player() else {
+    let Some(player) = game.native_acting_player().or_else(|| game.native_host_player()).or_else(|| {
+        log::warn!("create: flt_open: native_acting_player() is None");
+        None
+    }) else {
         return;
     };
     let main = game.held().map(|h| &*h.item == FILTER).unwrap_or(false);
@@ -30518,7 +30733,8 @@ fn flt_open(game: &mut Game<'_>) {
             })
         })
         .collect();
-    if let Some(window) = game.native_open_item_menu(
+    if let Some(window) = open_item_menu_logged(
+        game,
         player.uuid,
         FLT_MENU_ID,
         horizon_client::text::Text::literal("List Filter"),
@@ -30645,7 +30861,7 @@ fn flt_apply(game: &mut Game<'_>, slot: i32) {
     if p.is_empty() {
         return;
     }
-    let Some(pl) = game.native_acting_player() else {
+    let Some(pl) = game.native_acting_player().or_else(|| game.native_host_player()) else {
         return;
     };
     let Some(i) = p.iter().position(|(u, s, ..)| *u == pl.uuid && *s == slot) else {
@@ -31648,7 +31864,10 @@ fn att_sync(game: &mut Game<'_>, ui: &mut AttUi) {
 
 // AttributeFilterItem.use: opens the filter's menu
 fn att_open(game: &mut Game<'_>) {
-    let Some(player) = game.native_acting_player() else {
+    let Some(player) = game.native_acting_player().or_else(|| game.native_host_player()).or_else(|| {
+        log::warn!("create: att_open: native_acting_player() is None");
+        None
+    }) else {
         return;
     };
     let main = game
@@ -31672,7 +31891,8 @@ fn att_open(game: &mut Game<'_>) {
     };
     let Some(stack) = stack else { return };
     let (mode, entries) = att_read(game, &stack);
-    if let Some(window) = game.native_open_item_menu(
+    if let Some(window) = open_item_menu_logged(
+        game,
         player.uuid,
         ATT_MENU_ID,
         horizon_client::text::Text::literal("Attribute Filter"),
@@ -31787,7 +32007,7 @@ fn att_apply(game: &mut Game<'_>, slot: i32) {
     if p.is_empty() {
         return;
     }
-    let Some(pl) = game.native_acting_player() else {
+    let Some(pl) = game.native_acting_player().or_else(|| game.native_host_player()) else {
         return;
     };
     let Some(i) = p.iter().position(|(u, s, ..)| *u == pl.uuid && *s == slot) else {
@@ -32362,4 +32582,24 @@ fn dep_wear(game: &mut Game<'_>, nbt: &mut Compound, amount: u32) {
     } else {
         dep_set(nbt, Some((h, c)), dmg + loss);
     }
+}
+
+// Opens an engine item menu; when the engine cannot (the player is not one its server has placed) the reason goes to
+// the diagnostics log, so a screen that does not open shows up there.
+fn open_item_menu_logged(
+    game: &mut Game<'_>,
+    uuid: u128,
+    menu: &str,
+    title: horizon_client::text::Text,
+    items: Vec<Option<ItemStack>>,
+    ghosts: Vec<usize>,
+    free: Vec<usize>,
+) -> Option<i32> {
+    let r = game.native_open_item_menu(uuid, menu, title, items, ghosts, free);
+    if r.is_none() {
+        log::warn!(
+            "create: native_open_item_menu({menu}) gave None: no placed LAN guest for player {uuid:032x}"
+        );
+    }
+    r
 }
