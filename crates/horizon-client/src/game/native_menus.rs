@@ -156,6 +156,10 @@ impl Game<'_> {
         ghosts: Vec<usize>,
         free: Vec<usize>,
     ) -> Option<i32> {
+        // The player at this keyboard is no guest of the hub: their own screen.
+        if self.native_is_host_player(uuid) {
+            return self.host_open_item_menu(uuid, menu, title, items, ghosts, free);
+        }
         let conn = self.native_conn(uuid)?;
         let mut host = self.lan.take()?;
         self.guest_close_all(&mut host, conn);
@@ -173,6 +177,9 @@ impl Game<'_> {
     /// What the player's open native menu holds in its container slots
     /// (ghosts and free slots); empty when none is open.
     pub(super) fn native_menu_items(&self, uuid: u128) -> Vec<Option<ItemStack>> {
+        if let Some(items) = self.host_menu_items(uuid) {
+            return items;
+        }
         self.lan
             .as_ref()
             .and_then(|host| host.hub.guests.iter().find(|g| g.placed && g.uuid == uuid))
@@ -181,6 +188,9 @@ impl Game<'_> {
     /// Replaces what the player's open native menu shows; sent with the
     /// tick's container sync.
     pub(super) fn native_set_menu_items(&mut self, uuid: u128, items: Vec<Option<ItemStack>>) {
+        if self.host_set_menu_items(uuid, items.clone()) {
+            return;
+        }
         if let Some(conn) = self.native_conn(uuid)
             && let Some(host) = self.lan.as_mut()
         {
@@ -190,6 +200,9 @@ impl Game<'_> {
     /// Sets the data slots of the player's open native menu (a mod menu type's
     /// `data_slots`); the client reads them as the screen's `data`.
     pub(super) fn native_set_menu_data(&mut self, uuid: u128, data: Vec<i32>) {
+        if self.host_set_menu_data(uuid, data.clone()) {
+            return;
+        }
         if let Some(conn) = self.native_conn(uuid)
             && let Some(host) = self.lan.as_mut()
         {
@@ -198,6 +211,9 @@ impl Game<'_> {
     }
     /// Closes the player's native menu (a `native_menu_closed` follows).
     pub(super) fn native_close_menu(&mut self, uuid: u128) {
+        if self.host_close_menu(uuid) {
+            return;
+        }
         if let Some(conn) = self.native_conn(uuid)
             && let Some(host) = self.lan.as_mut()
             && host

@@ -4243,6 +4243,10 @@ impl Game<'_> {
         let Some(button) = button else {
             return false;
         };
+        if self.host_item_menu_button(button) {
+            self.audio.play_button_click();
+            return true;
+        }
         let window = self
             .remote
             .as_ref()
