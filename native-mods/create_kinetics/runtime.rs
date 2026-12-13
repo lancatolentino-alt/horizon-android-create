@@ -25252,6 +25252,12 @@ fn piston_tick(
                         Err(_) => ok = false,
                     }
                 }
+                if sticky {
+                    log::info!(
+                        "create: sticky piston {pos:?} pulls back: head {ext}, {} block(s) taken, ok {ok}, pack_ok {pack_ok}",
+                        group.len()
+                    );
+                }
                 if ok {
                     if !group.is_empty() {
                         piston_pc_take(game, pos, nbt, &group, -1);
@@ -26927,14 +26933,16 @@ fn ctrl_submit(
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     through_shaft(game, pos, axis, speed, draw);
     let above = game.native_block(add3(pos, [0, 1, 0])).to_string();
-    if matches!(kind_of(&above), Some(Kind::LargeCogwheel)) {
+    let bracket = matches!(kind_of(&above), Some(Kind::LargeCogwheel));
+    if bracket {
         game.native_draw_block(
             draw,
             "create:speed_controller_bracket_part",
             &[("axis", a.as_str())],
         );
     }
-    if speed == 0.0 {
+    // (a still picture is kept only without the bracket: a kept one was made before the cogwheel was put on top)
+    if speed == 0.0 && !bracket {
         draw.keep();
     }
 }
