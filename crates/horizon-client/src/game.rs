@@ -207,6 +207,7 @@ use android_bundled::{
     official_minimap, official_recipes, official_recipes_glue, official_zoom, smartf3,
 };
 mod native_lifecycle;
+mod native_host_menu;
 mod native_menus;
 mod native_mobs;
 mod native_motion;
@@ -2796,6 +2797,8 @@ struct Game<'a> {
     lan_acting_name: Option<String>,
     /// Their UUID (`Player.getUUID`).
     lan_acting_uuid: Option<u128>,
+    /// A native mod's item menu open on the host's own screen (game/native_host_menu.rs).
+    host_menu: Option<native_host_menu::HostItemMenu>,
     /// Their permission level: an op's above 0 (`PlayerList.isOp`).
     lan_acting_permission: Option<u8>,
     /// Command feedback to forward to a guest.
@@ -8923,6 +8926,7 @@ impl Game<'_> {
         }
         self.craft_size = 2;
         self.craft_table = None;
+        self.host_item_menu_closed();
         if let Some(key) = self.container.take() {
             // A cart's or chest boat's items go back to it.
             self.close_cart_container(key);
@@ -10160,6 +10164,9 @@ impl Game<'_> {
             return;
         };
         let held_shift = self.has_shift_down();
+        if self.host_item_menu_click(slot, right, held_shift) {
+            return;
+        }
         if self.crafter_click(slot, held_shift, right) {
             return;
         }
@@ -18448,6 +18455,7 @@ impl<'a> Game<'a> {
             guest_player_sounds: Vec::new(),
             lan_acting_name: None,
             lan_acting_uuid: None,
+            host_menu: None,
             lan_acting_permission: None,
             chat_capture: None,
             admin_feedback: Vec::new(),
