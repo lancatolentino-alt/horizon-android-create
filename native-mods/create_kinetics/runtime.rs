@@ -15704,6 +15704,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         // (always, an empty one too: a left-out key kept the last carried blocks on show after they were set down)
         put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
         put_int(&mut c, "pcd", get_int(&entity.nbt, "pcd", 0));
+        put_int(&mut c, "pcs", get_int(&entity.nbt, "pcs", 0));
         put_f32(&mut c, "pp", get_f32(&entity.nbt, "pp"));
         put_f32(&mut c, "mp", get_f32(&entity.nbt, "mp"));
         put_f32(&mut c, "hl", get_f32(&entity.nbt, "hl"));
@@ -17432,11 +17433,13 @@ pub fn submit(
             // what the head is pushing or pulling rides with it
             let cb = get_text(&entity.nbt, "pcb");
             if !cb.is_empty() {
+                // (they are kept out of the world from where they were taken to where they stop: `pcs` is how many
+                // whole blocks they have gone since, so nothing is set down and taken again at each block)
                 let off = if get_int(&entity.nbt, "pcd", 0) < 0 {
                     prog - 1.0
                 } else {
                     prog
-                };
+                } + get_int(&entity.nbt, "pcs", 0) as f32;
                 for m in moved_decode(&cb) {
                     let props: Vec<(&str, &str)> = m
                         .props
@@ -25118,6 +25121,7 @@ fn piston_pc_take(
     nbt.insert(JavaString::from("pbes"), Tag::Compound(bes));
     put_text(nbt, "pgl", &gl);
     put_int(nbt, "pcd", sign);
+    put_int(nbt, "pcs", 0);
     put_int(nbt, "pidle", 0);
 }
 
@@ -25138,6 +25142,8 @@ fn piston_pc_land(
         Some(Tag::Compound(c)) => c.clone(),
         _ => Compound::new(),
     };
+    // (`shift` counts from where they stand now: the blocks they have already gone on are added)
+    let shift = shift + get_int(nbt, "pcs", 0);
     let at = [
         pos[0] + dir[0] * shift,
         pos[1] + dir[1] * shift,
@@ -25149,28 +25155,63 @@ fn piston_pc_land(
     put_text(nbt, "pgl", "");
     nbt.insert(JavaString::from("pbes"), Tag::Compound(Compound::new()));
     put_int(nbt, "pcd", 0);
+    put_int(nbt, "pcs", 0);
     put_int(nbt, "pidle", 0);
 }
 
+// Where what the piston carries would stand `extra` blocks on from where it is (for the room it needs).
+fn piston_pc_cells(
+    pos: [i32; 3],
+    nbt: &Compound,
+    dir: [i32; 3],
+    extra: i32,
+) -> Vec<([i32; 3], String)> {
+    let k = get_int(nbt, "pcs", 0) + extra;
+    moved_decode(&get_text(nbt, "pcb"))
+        .into_iter()
+        .map(|m| {
+            (
+                [
+                    pos[0] + m.at[0] + dir[0] * k,
+                    pos[1] + m.at[1] + dir[1] * k,
+                    pos[2] + m.at[2] + dir[2] * k,
+                ],
+                m.name,
+            )
+        })
+        .collect()
+}
+
 // The piston is broken with blocks on the way: they are put down where they were.
-fn piston_release(game: &mut Game<'_>, pos: [i32; 3]) {
+fn piston_release(game: &mut Game<'_>, pos: [i32; 3], dir: Option<[i32; 3]>) {
     let data = game.native_with_mod_block_entity(pos, |e| {
         let bes = match e.nbt.get(&JavaString::from("pbes")) {
             Some(Tag::Compound(c)) => c.clone(),
             _ => Compound::new(),
         };
-        (get_text(&e.nbt, "pcb"), get_text(&e.nbt, "pgl"), bes)
+        (
+            get_text(&e.nbt, "pcb"),
+            get_text(&e.nbt, "pgl"),
+            bes,
+            get_int(&e.nbt, "pcs", 0),
+        )
     });
-    let Some((cb, gl, bes)) = data else { return };
+    let Some((cb, gl, bes, pcs)) = data else {
+        return;
+    };
     if cb.is_empty() {
         return;
     }
-    bearing_place_back(game, pos, 0, &cb, 0.0, &bes);
-    glue_give_back(game, pos, 0, &gl, 0.0);
+    // where they stand now: the blocks they have already gone on along the piston's way
+    let d = dir.unwrap_or([0, 0, 0]);
+    let base = [pos[0] + d[0] * pcs, pos[1] + d[1] * pcs, pos[2] + d[2] * pcs];
+    bearing_place_back(game, base, 0, &cb, 0.0, &bes);
+    glue_give_back(game, base, 0, &gl, 0.0);
     let _ = game.native_with_mod_block_entity(pos, |e| {
         put_text(&mut e.nbt, "pcb", "");
         put_text(&mut e.nbt, "pgl", "");
         put_int(&mut e.nbt, "pcd", 0);
+        put_int(&mut e.nbt, "pcs", 0);
     });
 }
 
@@ -25251,12 +25292,28 @@ fn piston_tick(
             // the head is over the next whole block: blocks it was pushing are set down one on, blocks it was
             // pulling go back where they were
             let d = get_int(nbt, "pcd", 0);
+            let mut carried_on = false;
             if piston_has_pc(nbt) {
-                // (a head that cannot go on takes what it pushed back where it was, not one block on: that left a gap)
-                piston_pc_land(game, pos, nbt, dir, if d > 0 && ext < range { 1 } else { 0 });
+                // What it pushes stays out of the world and goes on with the head while the way ahead is free: setting
+                // it down and taking it again at each block made the blocks (and the chunk) flicker.
+                if d > 0
+                    && ext < range
+                    && piston_room(game, &piston_pc_cells(pos, nbt, dir, 1), dir)
+                    && piston_extend(game, pos, dir, ext, sticky)
+                {
+                    let k = get_int(nbt, "pcs", 0) + 1;
+                    put_int(nbt, "pcs", k);
+                    ext += 1;
+                    prog -= 1.0;
+                    carried_on = true;
+                } else {
+                    // (a head that cannot go on takes what it pushed back where it was, not one block on: that left a gap)
+                    piston_pc_land(game, pos, nbt, dir, if d > 0 && ext < range { 1 } else { 0 });
+                }
                 changed = true;
             }
-            if ext < range {
+            if carried_on {
+            } else if ext < range {
                 if piston_extend(game, pos, dir, ext, sticky) {
                     ext += 1;
                     prog -= 1.0;
@@ -25270,11 +25327,32 @@ fn piston_tick(
         } else if prog < 0.0 {
             // the head passes back over a whole block
             let d = get_int(nbt, "pcd", 0);
+            let mut carried_on = false;
             if piston_has_pc(nbt) {
-                piston_pc_land(game, pos, nbt, dir, if d < 0 { -1 } else { 0 });
+                // what it pulls goes on back with the head, out of the world, while there is room behind it
+                if d < 0
+                    && ext > 0
+                    && sticky
+                    && piston_room_except(
+                        game,
+                        &piston_pc_cells(pos, nbt, dir, -1),
+                        neg(dir),
+                        Some(pcell(pos, dir, ext)),
+                    )
+                    && piston_retract(game, pos, dir, ext, sticky)
+                {
+                    let k = get_int(nbt, "pcs", 0) - 1;
+                    put_int(nbt, "pcs", k);
+                    ext -= 1;
+                    prog += 1.0;
+                    carried_on = true;
+                } else {
+                    piston_pc_land(game, pos, nbt, dir, if d < 0 { -1 } else { 0 });
+                }
                 changed = true;
             }
-            if ext > 0 {
+            if carried_on {
+            } else if ext > 0 {
                 // a sticky piston takes what is attached to its head along: it glides back with it
                 let mut group: Vec<([i32; 3], String)> = Vec::new();
                 let mut ok = true;
@@ -25380,7 +25458,7 @@ fn piston_tick(
         prog - 1.0
     } else {
         prog
-    };
+    } + get_int(nbt, "pcs", 0) as f32;
     piston_platform(
         game,
         pos,
@@ -25605,11 +25683,11 @@ fn piston_info(game: &mut Game<'_>, pos: [i32; 3], me: &Node) {
 
 // The piston is broken: its arm goes with it.
 fn piston_removed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
-    piston_release(game, pos);
-    platforms_clear(game, pos);
     let dir = game
         .native_block_state_property(state, "facing")
         .and_then(|v| parse_dir(&v.to_string()));
+    piston_release(game, pos, dir);
+    platforms_clear(game, pos);
     if let Some(dir) = dir {
         piston_scan_clear(game, pos, dir);
     }
@@ -26010,8 +26088,8 @@ fn aimed_block(game: &Game<'_>) -> Option<([i32; 3], [f64; 3])> {
     None
 }
 
-// The outline of where the next piece will go (native_visuals).
-pub fn visuals(game: &Game<'_>, rims: &mut Vec<crate::game::native_hooks::NativeBlockRim>) {
+// A see-through copy of the next piece where it will go (native_visuals; the engine draws it).
+pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::NativeBlockRim>) {
     if sneaking(game) {
         return;
     }
@@ -26023,11 +26101,8 @@ pub fn visuals(game: &Game<'_>, rims: &mut Vec<crate::game::native_hooks::Native
     };
     let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
     if let Some(plan) = helper_plan(game, p, &held, hit, look) {
-        rims.push(crate::game::native_hooks::NativeBlockRim {
-            pos: plan.at,
-            argb: 0xFFFF_FFFF,
-            width: 2.0,
-        });
+        let props: Vec<(&str, &str)> = plan.props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        game.native_set_ghost(plan.at, &plan.block, &props);
     }
 }
 
@@ -26050,6 +26125,7 @@ fn helper_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) -> bool
     ];
     let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
     let Some(plan) = helper_plan(game, pos, &held, abs, look) else {
+        log::info!("create: placement helper: {held} on {pos:?}: nothing to offer (hit {abs:?})");
         return false;
     };
     *canceled = true;
@@ -26060,7 +26136,13 @@ fn helper_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) -> bool
         return true;
     };
     let dim = game.dim.id().to_string();
-    if game.native_set_block(&dim, plan.at, st, 3) {
+    let placed = game.native_set_block(&dim, plan.at, st, 3);
+    log::info!(
+        "create: placement helper: {held} on {pos:?} -> {:?} {:?}: placed {placed}",
+        plan.at,
+        plan.props
+    );
+    if placed {
         for (k, v) in plan.props.iter() {
             game.native_set_block_property(plan.at, k, v);
         }
