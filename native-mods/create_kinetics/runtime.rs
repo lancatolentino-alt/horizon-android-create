@@ -28945,6 +28945,9 @@ fn ctrl_signal(key: &str, pos: [i32; 3], now: i64) -> i32 {
 
 // LinkedControllerItem.use: sneaking opens the frequency screen (not built), otherwise the controller toggles.
 pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
+    if &*stack.item == CONTROLLER || &*stack.item == FILTER || &*stack.item == ATTR_FILTER {
+        log::info!("create: use_item {} (sneaking {})", stack.item, sneaking(game));
+    }
     if &*stack.item == CONTROLLER {
         controller_use(game, None, claimed);
     } else if &*stack.item == FILTER {
@@ -30776,6 +30779,7 @@ fn fmenu_items(f: &[String; 6]) -> Vec<Option<ItemStack>> {
 }
 
 fn fmenu_open(game: &mut Game<'_>) {
+    log::info!("create: fmenu_open (controller): acting {:?}, host {:?}", game.native_acting_player().map(|p| p.uuid), game.native_host_player().map(|p| p.uuid));
     let Some(off) = controller_hand(game) else {
         return;
     };
@@ -31263,6 +31267,7 @@ fn flt_store(
 
 // ListFilterItem.use: opens the filter's menu
 fn flt_open(game: &mut Game<'_>) {
+    log::info!("create: flt_open (filter): acting {:?}, host {:?}", game.native_acting_player().map(|p| p.uuid), game.native_host_player().map(|p| p.uuid));
     let Some(player) = game.native_acting_player().or_else(|| game.native_host_player()).or_else(|| {
         log::warn!("create: flt_open: native_acting_player() is None");
         None
@@ -32436,6 +32441,7 @@ fn att_sync(game: &mut Game<'_>, ui: &mut AttUi) {
 
 // AttributeFilterItem.use: opens the filter's menu
 fn att_open(game: &mut Game<'_>) {
+    log::info!("create: att_open (attribute filter): acting {:?}, host {:?}", game.native_acting_player().map(|p| p.uuid), game.native_host_player().map(|p| p.uuid));
     let Some(player) = game.native_acting_player().or_else(|| game.native_host_player()).or_else(|| {
         log::warn!("create: att_open: native_acting_player() is None");
         None
@@ -33168,6 +33174,7 @@ fn open_item_menu_logged(
     free: Vec<usize>,
 ) -> Option<i32> {
     let r = game.native_open_item_menu(uuid, menu, title, items, ghosts, free);
+    log::info!("create: native_open_item_menu({menu}) -> {r:?}");
     if r.is_none() {
         log::warn!(
             "create: native_open_item_menu({menu}) gave None: no placed LAN guest for player {uuid:032x}"
