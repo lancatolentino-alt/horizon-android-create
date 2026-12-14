@@ -80,7 +80,11 @@ impl Game<'_> {
         ghosts: Vec<usize>,
         free: Vec<usize>,
     ) -> Option<i32> {
-        let mod_type = horizon_client::containers::mod_menu_type(menu)?;
+        log::info!("create: host_open_item_menu({menu}) for {uuid:032x}");
+        let Some(mod_type) = horizon_client::containers::mod_menu_type(menu) else {
+            log::warn!("create: host_open_item_menu: no mod menu type named {menu}");
+            return None;
+        };
         // In place of the menu that was open (and the cursor goes back).
         if self.container.is_some() || self.host_menu.is_some() {
             self.close_container();
@@ -103,6 +107,9 @@ impl Game<'_> {
         self.open_native_screen(key, None, window, menu);
         if !self.native_screen_shown() {
             // The mod has no screen for it: the window closes again.
+            log::warn!(
+                "create: host_open_item_menu: no mod screen for {menu} (native_screen gave none)"
+            );
             self.world.block_entities.remove(&key);
             self.container = None;
             self.screen = Screen::Playing;
