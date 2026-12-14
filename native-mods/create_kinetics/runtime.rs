@@ -16040,6 +16040,9 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 // block it tells the player its speed and the network stress.
 pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     let held_item = game.held().map(|h| h.item.to_string());
+    if helper_click(game, pos, canceled) {
+        return;
+    }
     // the arm: with its item in the hand a click picks the blocks it will work on; an empty hand switches its mode
     {
         let nm = game.native_block(pos);
@@ -25654,6 +25657,424 @@ fn piston_part_broken(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 
 // A pole against the back of a piston or the end of another pole takes its direction; elsewhere it stands out
 // of the side it is put on.
+// ---- placement helpers (Create's IPlacementHelper): aim at a block with the same kind of item in hand and the
+// next piece goes where the helper says; a white outline shows the spot. Sneaking places the usual way. ----
+const HELPER_RANGE: i32 = 12; // CEquipment.placementAssistRange
+
+struct HelperPlace {
+    at: [i32; 3],
+    block: String,
+    props: Vec<(&'static str, String)>,
+}
+
+fn unit_dirs() -> [[i32; 3]; 6] {
+    [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ]
+}
+
+// IPlacementHelper.orderedByDistance: the directions, the one whose face centre is nearest the hit first,
+// without the ones `keep` turns down.
+fn dirs_by_distance(
+    pos: [i32; 3],
+    hit: [f64; 3],
+    keep: &dyn Fn([i32; 3]) -> bool,
+) -> Vec<[i32; 3]> {
+    let mut v: Vec<[i32; 3]> = unit_dirs().into_iter().filter(|d| keep(*d)).collect();
+    let dist = |d: &[i32; 3]| {
+        (0..3)
+            .map(|i| {
+                let c = f64::from(pos[i]) + 0.5 + 0.5 * f64::from(d[i]);
+                (hit[i] - c) * (hit[i] - c)
+            })
+            .sum::<f64>()
+    };
+    v.sort_by(|a, b| {
+        dist(a)
+            .partial_cmp(&dist(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    v
+}
+
+fn off(p: [i32; 3], d: [i32; 3], n: i32) -> [i32; 3] {
+    [p[0] + d[0] * n, p[1] + d[1] * n, p[2] + d[2] * n]
+}
+
+// The axis a pole at `p` lies along, and the property that holds it, when it is the block `held` puts down.
+fn pole_info(game: &Game<'_>, p: [i32; 3], held: &str) -> Option<(usize, &'static str, String)> {
+    if game.native_block(p) != held {
+        return None;
+    }
+    if held == "create:shaft" {
+        let plain = match game.native_block_property(p, "casing") {
+            None => true,
+            Some(c) => c == "none" || c == "false" || c.is_empty(),
+        };
+        if !plain {
+            return None;
+        }
+        let a = game.native_block_property(p, "axis")?;
+        return Some((parse_axis(&a)?, "axis", a));
+    }
+    if held == PISTON_POLE {
+        let f = game.native_block_property(p, "facing")?;
+        let d = parse_dir(&f)?;
+        return Some((axis_of(d), "facing", f));
+    }
+    None
+}
+
+fn helper_replaceable(game: &Game<'_>, p: [i32; 3]) -> bool {
+    let n = game.native_block(p);
+    is_air_name(&n)
+        || matches!(
+            n.as_str(),
+            "minecraft:water"
+                | "minecraft:lava"
+                | "minecraft:short_grass"
+                | "minecraft:tall_grass"
+                | "minecraft:fern"
+                | "minecraft:large_fern"
+                | "minecraft:snow"
+                | "minecraft:vine"
+                | "minecraft:dead_bush"
+                | "minecraft:seagrass"
+        )
+}
+
+// PoleHelper.getOffset: of the two ways along the pole, the one nearer the hit first; it goes at the end of
+// the row of poles, up to the placement range.
+fn pole_plan(game: &Game<'_>, aimed: [i32; 3], held: &str, hit: [f64; 3]) -> Option<HelperPlace> {
+    let (axis, key, value) = pole_info(game, aimed, held)?;
+    for d in dirs_by_distance(aimed, hit, &|d| axis_of(d) == axis) {
+        let mut n = 0;
+        while n < 64 {
+            match pole_info(game, off(aimed, d, n + 1), held) {
+                Some((a, _, _)) if a == axis => n += 1,
+                _ => break,
+            }
+        }
+        if n >= HELPER_RANGE {
+            continue;
+        }
+        let at = off(aimed, d, n + 1);
+        if helper_replaceable(game, at) {
+            return Some(HelperPlace {
+                at,
+                block: held.to_string(),
+                props: vec![(key, value)],
+            });
+        }
+    }
+    None
+}
+
+// Drill, saw, deployer, sail: the next one goes beside it (not along its facing), looking the same way.
+fn repeat_plan(
+    game: &Game<'_>,
+    aimed: [i32; 3],
+    held: &str,
+    hit: [f64; 3],
+    keys: &[&'static str],
+) -> Option<HelperPlace> {
+    let facing = parse_dir(&game.native_block_property(aimed, "facing")?)?;
+    let fa = axis_of(facing);
+    for d in dirs_by_distance(aimed, hit, &|d| axis_of(d) != fa) {
+        let at = off(aimed, d, 1);
+        if helper_replaceable(game, at) {
+            let mut props = Vec::new();
+            for k in keys {
+                if let Some(v) = game.native_block_property(aimed, k) {
+                    props.push((*k, v));
+                }
+            }
+            return Some(HelperPlace {
+                at,
+                block: held.to_string(),
+                props,
+            });
+        }
+    }
+    None
+}
+
+// What a block counts as to the cogwheel helpers (ICogWheel): Some(large).
+fn cog_size(name: &str) -> Option<bool> {
+    match kind_of(name) {
+        Some(Kind::LargeCogwheel) => Some(true),
+        Some(Kind::Cogwheel)
+        | Some(Kind::Mixer)
+        | Some(Kind::Millstone)
+        | Some(Kind::Crafter)
+        | Some(Kind::Arm)
+        | Some(Kind::Pump) => Some(false),
+        _ => None,
+    }
+}
+
+// CogWheelBlock.isValidCogwheelPosition: no large cog beside the spot (no cog at all for a large one), except
+// along a shaft that runs through it.
+fn cog_valid(game: &Game<'_>, large: bool, p: [i32; 3], axis: usize) -> bool {
+    for d in unit_dirs() {
+        if axis_of(d) == axis {
+            continue;
+        }
+        let q = off(p, d, 1);
+        if let Some(a) = game.native_block_property(q, "axis") {
+            if parse_axis(&a) == Some(axis_of(d)) {
+                continue;
+            }
+        }
+        match cog_size(&game.native_block(q)) {
+            Some(true) => return false,
+            Some(false) if large => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+// The cogwheel helpers (CogwheelBlockItem: SmallCogHelper, LargeCogHelper, DiagonalCogHelper).
+fn cog_plan(
+    game: &Game<'_>,
+    aimed: [i32; 3],
+    held: &str,
+    hit: [f64; 3],
+    held_large: bool,
+) -> Option<HelperPlace> {
+    let aname = game.native_block(aimed);
+    let aimed_large = cog_size(&aname)?;
+    let axis = match game.native_block_property(aimed, "axis") {
+        Some(a) => parse_axis(&a)?,
+        None if kind_of(&aname) == Some(Kind::Mixer) => 1,
+        None => return None,
+    };
+    // a hit on the shaft in the middle does not count (SIX_VOXEL_POLE)
+    let on_shaft = (0..3).all(|i| {
+        let f = hit[i] - f64::from(aimed[i]);
+        i == axis || (f >= 5.0 / 16.0 - 0.001 && f <= 11.0 / 16.0 + 0.001)
+    });
+    if on_shaft {
+        return None;
+    }
+    let make = |at: [i32; 3]| HelperPlace {
+        at,
+        block: held.to_string(),
+        props: vec![("axis", axis_char(axis).to_string())],
+    };
+    let around = dirs_by_distance(aimed, hit, &|d| axis_of(d) != axis);
+    if !held_large && !aimed_large {
+        for d in around.iter() {
+            let at = off(aimed, *d, 1);
+            if cog_valid(game, false, at, axis) && helper_replaceable(game, at) {
+                return Some(make(at));
+            }
+        }
+        return None;
+    }
+    if held_large && aimed_large {
+        for d in around.iter() {
+            let at = off(aimed, *d, 2);
+            if cog_valid(game, true, at, axis) && helper_replaceable(game, at) {
+                return Some(make(at));
+            }
+        }
+        return None;
+    }
+    // different sizes: diagonally
+    let closest = *around.first()?;
+    for d in around.iter() {
+        if axis_of(*d) == axis_of(closest) {
+            continue;
+        }
+        let at = off(off(aimed, *d, 1), closest, 1);
+        if cog_valid(game, aimed_large, at, axis) && helper_replaceable(game, at) {
+            return Some(make(at));
+        }
+    }
+    None
+}
+
+// SteamEngineBlock.PlacementHelper: a shaft goes at the engine's shaft spot, across the engine.
+fn engine_shaft_plan(game: &Game<'_>, aimed: [i32; 3], look: [f64; 3]) -> Option<HelperPlace> {
+    let (fd, _) = engine_dirs(game, aimed)?;
+    let mut best: Option<([i32; 3], f64)> = None;
+    for d in unit_dirs() {
+        if axis_of(d) == axis_of(fd) {
+            continue;
+        }
+        let dot = f64::from(d[0]) * look[0] + f64::from(d[1]) * look[1] + f64::from(d[2]) * look[2];
+        if best.map_or(true, |b| dot > b.1) {
+            best = Some((d, dot));
+        }
+    }
+    let (d, _) = best?;
+    let at = off(aimed, fd, 2);
+    if !helper_replaceable(game, at) {
+        return None;
+    }
+    Some(HelperPlace {
+        at,
+        block: "create:shaft".to_string(),
+        props: vec![("axis", axis_char(axis_of(d)).to_string())],
+    })
+}
+
+// SpeedControllerBlock.PlacementHelper: a large cogwheel goes on top of it, across it.
+fn controller_cog_plan(game: &Game<'_>, aimed: [i32; 3]) -> Option<HelperPlace> {
+    let a = parse_axis(&game.native_block_property(aimed, "axis")?)?;
+    let other = if a == 0 { 2 } else { 0 };
+    let at = off(aimed, [0, 1, 0], 1);
+    if !helper_replaceable(game, at) || !cog_valid(game, true, at, other) {
+        return None;
+    }
+    Some(HelperPlace {
+        at,
+        block: "create:large_cogwheel".to_string(),
+        props: vec![("axis", axis_char(other).to_string())],
+    })
+}
+
+fn helper_plan(
+    game: &Game<'_>,
+    aimed: [i32; 3],
+    held: &str,
+    hit: [f64; 3],
+    look: [f64; 3],
+) -> Option<HelperPlace> {
+    let an = game.native_block(aimed);
+    match held {
+        "create:shaft" if an == ENGINE_BLOCK => engine_shaft_plan(game, aimed, look),
+        "create:shaft" | PISTON_POLE => pole_plan(game, aimed, held, hit),
+        "create:large_cogwheel" if an == "create:rotation_speed_controller" => {
+            controller_cog_plan(game, aimed)
+        }
+        "create:cogwheel" => cog_plan(game, aimed, held, hit, false),
+        "create:large_cogwheel" => cog_plan(game, aimed, held, hit, true),
+        DRILL_BLOCK if an == held => repeat_plan(game, aimed, held, hit, &["facing"]),
+        SAW_BLOCK if an == held => repeat_plan(
+            game,
+            aimed,
+            held,
+            hit,
+            &["facing", "axis_along_first", "flipped"],
+        ),
+        "create:deployer" if an == held => {
+            repeat_plan(game, aimed, held, hit, &["facing", "axis_along_first"])
+        }
+        h if is_sail(h) && !h.ends_with("_wool") && is_sail(&an) && !an.ends_with("_wool") => {
+            repeat_plan(game, aimed, held, hit, &["facing"])
+        }
+        _ => None,
+    }
+}
+
+fn helper_item(game: &Game<'_>) -> Option<String> {
+    let h = game.held()?.item.to_string();
+    let ok = matches!(
+        h.as_str(),
+        "create:shaft"
+            | PISTON_POLE
+            | "create:cogwheel"
+            | "create:large_cogwheel"
+            | DRILL_BLOCK
+            | SAW_BLOCK
+            | "create:deployer"
+    ) || (is_sail(&h) && !h.ends_with("_wool"));
+    ok.then_some(h)
+}
+
+// The block the crosshair is on and the point it hits, found by walking the view ray.
+fn aimed_block(game: &Game<'_>) -> Option<([i32; 3], [f64; 3])> {
+    let (o, d) = game.aim()?;
+    let mut t = 0.0f64;
+    while t < 6.0 {
+        let at = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+        let p = [
+            at[0].floor() as i32,
+            at[1].floor() as i32,
+            at[2].floor() as i32,
+        ];
+        let n = game.native_block(p);
+        if !is_air_name(&n) && n != "minecraft:water" && n != "minecraft:lava" {
+            return Some((p, at));
+        }
+        t += 0.02;
+    }
+    None
+}
+
+// The outline of where the next piece will go (native_visuals).
+pub fn visuals(game: &Game<'_>, rims: &mut Vec<crate::game::native_hooks::NativeBlockRim>) {
+    if sneaking(game) {
+        return;
+    }
+    let Some(held) = helper_item(game) else {
+        return;
+    };
+    let Some((p, hit)) = aimed_block(game) else {
+        return;
+    };
+    let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
+    if let Some(plan) = helper_plan(game, p, &held, hit, look) {
+        rims.push(crate::game::native_hooks::NativeBlockRim {
+            pos: plan.at,
+            argb: 0xFFFF_FFFF,
+            width: 2.0,
+        });
+    }
+}
+
+// Right click on the block with the same kind of item: put the next one where the helper says. False to let
+// the ordinary placement happen.
+fn helper_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) -> bool {
+    if sneaking(game) {
+        return false;
+    }
+    let Some(held) = helper_item(game) else {
+        return false;
+    };
+    let Some((_, hit)) = aim_face_hit(game, pos) else {
+        return false;
+    };
+    let abs = [
+        f64::from(pos[0]) + hit[0],
+        f64::from(pos[1]) + hit[1],
+        f64::from(pos[2]) + hit[2],
+    ];
+    let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
+    let Some(plan) = helper_plan(game, pos, &held, abs, look) else {
+        return false;
+    };
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return true;
+    }
+    let Some(st) = game.pack.assets.registry.default_state(&plan.block) else {
+        return true;
+    };
+    let dim = game.dim.id().to_string();
+    if game.native_set_block(&dim, plan.at, st, 3) {
+        for (k, v) in plan.props.iter() {
+            game.native_set_block_property(plan.at, k, v);
+        }
+        game.consume_held();
+        let sound = if held.contains("cogwheel") {
+            "minecraft:block.wood.place"
+        } else {
+            "minecraft:block.metal.place"
+        };
+        sfx(game, sound, plan.at, 1.0, 0.8);
+    }
+    true
+}
+
 fn pole_placement(
     level: &GameLevel<'_>,
     state: BlockStateId,
