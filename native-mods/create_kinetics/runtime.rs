@@ -28689,6 +28689,41 @@ pub fn component_types(types: &mut Vec<String>) {
     }
 }
 
+// The engine refuses a component whose type it did not register at start ("UnknownType"): then the value is kept in the
+// stack's own preserved components, which it saves and gives back the same.
+fn comp_get<'a>(
+    game: &'a Game<'_>,
+    stack: &'a ItemStack,
+    id: &str,
+) -> Result<Option<&'a Tag>, String> {
+    match game.native_component(stack, id) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(stack.data().and_then(|d| d.other(id))),
+    }
+}
+
+fn comp_set(game: &Game<'_>, stack: &mut ItemStack, id: &str, value: Tag) -> Result<(), String> {
+    match game.native_set_component(stack, id, value.clone()) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            stack.data_mut().set_other(id, Some(value));
+            stack.tidy();
+            Ok(())
+        }
+    }
+}
+
+fn comp_remove(game: &Game<'_>, stack: &mut ItemStack, id: &str) -> Result<(), String> {
+    match game.native_remove_component(stack, id) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            stack.data_mut().set_other(id, None);
+            stack.tidy();
+            Ok(())
+        }
+    }
+}
+
 // LinkedControllerClientHandler: MODE is IDLE, BIND or ACTIVE.
 #[derive(Clone, Default)]
 struct Ctrl {
@@ -28775,7 +28810,7 @@ fn ctrl_pressed(game: &Game<'_>) -> [bool; 6] {
 // slots 2i and 2i+1 (LinkedControllerItem, LinkedControllerMenu). The runtime keeps a button as "first|second" item ids.
 fn freq_list(game: &Game<'_>, stack: &ItemStack) -> [String; 6] {
     let mut parts: Vec<String> = vec![String::new(); 12];
-    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FREQ_COMPONENT) {
+    if let Ok(Some(Tag::List(list))) = comp_get(game, stack, FREQ_COMPONENT) {
         for t in list.iter() {
             if let Tag::Compound(c) = t {
                 let slot = get_int(c, "slot", -1);
@@ -28814,7 +28849,7 @@ fn freq_store(game: &Game<'_>, stack: &mut ItemStack, f: &[String; 6]) {
             list.push(Tag::Compound(c));
         }
     }
-    let _ = game.native_set_component(stack, FREQ_COMPONENT, Tag::List(list));
+    let _ = comp_set(game, stack, FREQ_COMPONENT, Tag::List(list));
 }
 
 // The hand with the controller: the main hand first, then the off hand (LinkedControllerClientHandler.tick).
@@ -29288,14 +29323,14 @@ fn is_helmet(item: &str) -> bool {
 }
 
 fn air_of(game: &Game<'_>, stack: &ItemStack) -> i32 {
-    match game.native_component(stack, AIR_COMPONENT) {
+    match comp_get(game, stack, AIR_COMPONENT) {
         Ok(Some(Tag::Int(v))) => *v,
         _ => 0,
     }
 }
 
 fn with_air(game: &Game<'_>, stack: &mut ItemStack, air: i32) {
-    let _ = game.native_set_component(stack, AIR_COMPONENT, Tag::Int(air));
+    let _ = comp_set(game, stack, AIR_COMPONENT, Tag::Int(air));
 }
 
 // BacktankUtil.consumeAir: the air is lowered (never below 0) and the player is warned when it gets low or runs out.
@@ -31469,7 +31504,7 @@ const FLT_BUTTONS: [(f32, i32, [f32; 2]); 6] = [
 
 fn flt_read(game: &Game<'_>, stack: &ItemStack) -> (Vec<String>, bool, bool) {
     let mut items = vec![String::new(); 18];
-    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FLT_ITEMS) {
+    if let Ok(Some(Tag::List(list))) = comp_get(game, stack, FLT_ITEMS) {
         for t in list.iter() {
             if let Tag::Compound(c) = t {
                 let slot = get_int(c, "slot", -1);
@@ -31482,14 +31517,14 @@ fn flt_read(game: &Game<'_>, stack: &ItemStack) -> (Vec<String>, bool, bool) {
         }
     }
     let flag =
-        |id: &str| matches!(game.native_component(stack, id), Ok(Some(Tag::Byte(b))) if *b != 0);
+        |id: &str| matches!(comp_get(game, stack, id), Ok(Some(Tag::Byte(b))) if *b != 0);
     (items, flag(FLT_BLACKLIST), flag(FLT_RESPECT))
 }
 
 // the filter's ghost items with their data (ItemContainerContents holds full stacks)
 fn flt_read_stacks(game: &Game<'_>, stack: &ItemStack) -> Vec<Option<ItemStack>> {
     let mut out: Vec<Option<ItemStack>> = vec![None; 18];
-    if let Ok(Some(Tag::List(list))) = game.native_component(stack, FLT_ITEMS) {
+    if let Ok(Some(Tag::List(list))) = comp_get(game, stack, FLT_ITEMS) {
         for t in list.iter() {
             if let Tag::Compound(c) = t {
                 let slot = get_int(c, "slot", -1);
@@ -31545,7 +31580,7 @@ fn flt_store(
             list.push(Tag::Compound(c));
         }
         let full = Tag::List(list.clone());
-        if let Err(e) = game.native_set_component(stack, FLT_ITEMS, full) {
+        if let Err(e) = comp_set(game, stack, FLT_ITEMS, full) {
             log::warn!("create: filter items refused ({e:?}); keeping the plain ids");
             // the whole stacks' data was refused: keep only the ids
             let plain: Vec<Tag> = items
@@ -31562,18 +31597,18 @@ fn flt_store(
                     Tag::Compound(c)
                 })
                 .collect();
-            if let Err(e) = game.native_set_component(stack, FLT_ITEMS, Tag::List(plain)) {
+            if let Err(e) = comp_set(game, stack, FLT_ITEMS, Tag::List(plain)) {
                 log::warn!("create: filter items refused again: {e:?}");
             }
         }
     } else {
-        let _ = game.native_remove_component(stack, FLT_ITEMS);
+        let _ = comp_remove(game, stack, FLT_ITEMS);
     }
-    let _ = game.native_set_component(stack, FLT_RESPECT, Tag::Byte(respect as i8));
-    let _ = game.native_set_component(stack, FLT_BLACKLIST, Tag::Byte(black as i8));
+    let _ = comp_set(game, stack, FLT_RESPECT, Tag::Byte(respect as i8));
+    let _ = comp_set(game, stack, FLT_BLACKLIST, Tag::Byte(black as i8));
     if !respect && !black && !any {
-        let _ = game.native_remove_component(stack, FLT_RESPECT);
-        let _ = game.native_remove_component(stack, FLT_BLACKLIST);
+        let _ = comp_remove(game, stack, FLT_RESPECT);
+        let _ = comp_remove(game, stack, FLT_BLACKLIST);
     }
 }
 
@@ -32657,12 +32692,12 @@ fn att_mode_name(mode: u8) -> &'static str {
 }
 
 fn att_read(game: &Game<'_>, stack: &ItemStack) -> (u8, Vec<AttrEntry>) {
-    let mode = match game.native_component(stack, ATT_MODE) {
+    let mode = match comp_get(game, stack, ATT_MODE) {
         Ok(Some(Tag::Byte(b))) => (*b).clamp(0, 2) as u8,
         _ => 0,
     };
     let mut entries = Vec::new();
-    if let Ok(Some(Tag::List(list))) = game.native_component(stack, ATT_LIST) {
+    if let Ok(Some(Tag::List(list))) = comp_get(game, stack, ATT_LIST) {
         for t in list.iter() {
             if let Tag::Compound(c) = t {
                 let kind = get_text(c, "kind");
@@ -32683,8 +32718,8 @@ fn att_read(game: &Game<'_>, stack: &ItemStack) -> (u8, Vec<AttrEntry>) {
 // AttributeFilterMenu.saveData
 fn att_store(game: &Game<'_>, stack: &mut ItemStack, mode: u8, entries: &[AttrEntry]) {
     if entries.is_empty() && mode == 0 {
-        let _ = game.native_remove_component(stack, ATT_LIST);
-        let _ = game.native_remove_component(stack, ATT_MODE);
+        let _ = comp_remove(game, stack, ATT_LIST);
+        let _ = comp_remove(game, stack, ATT_MODE);
         return;
     }
     let list: Vec<Tag> = entries
@@ -32697,8 +32732,8 @@ fn att_store(game: &Game<'_>, stack: &mut ItemStack, mode: u8, entries: &[AttrEn
             Tag::Compound(c)
         })
         .collect();
-    let _ = game.native_set_component(stack, ATT_LIST, Tag::List(list));
-    let _ = game.native_set_component(stack, ATT_MODE, Tag::Byte(mode as i8));
+    let _ = comp_set(game, stack, ATT_LIST, Tag::List(list));
+    let _ = comp_set(game, stack, ATT_MODE, Tag::Byte(mode as i8));
 }
 
 // ---- the live menu
