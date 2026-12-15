@@ -26102,7 +26102,28 @@ pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::Nativ
     let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
     if let Some(plan) = helper_plan(game, p, &held, hit, look) {
         let props: Vec<(&str, &str)> = plan.props.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        game.native_set_ghost(plan.at, &plan.block, &props);
+        // shafts and cogwheels have no model of their own: the part their block entity draws
+        let block = match plan.block.as_str() {
+            "create:shaft" => "create:shaft_part",
+            "create:cogwheel" => "create:cogwheel_part",
+            "create:large_cogwheel" => "create:large_cogwheel_part",
+            other => other,
+        };
+        game.native_set_ghost(plan.at, block, &props);
+        // what their block entities draw on top: the drill's bit, the saw's blade
+        if plan.block == DRILL_BLOCK {
+            let face = plan
+                .props
+                .iter()
+                .find(|(k, _)| *k == "facing")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("north");
+            game.native_add_ghost_part("create:drill_head_part", &[("facing", face)]);
+        } else if plan.block == SAW_BLOCK {
+            let mut blade: Vec<(&str, &str)> = props.clone();
+            blade.push(("mode", "inactive"));
+            game.native_add_ghost_part("create:saw_blade_part", &blade);
+        }
     }
 }
 
