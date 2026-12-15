@@ -13114,6 +13114,9 @@ fn support_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity)
 // The window of a player on a turning contraption: a push each tick that carries them round with it.
 // A push is added to their speed and ground friction takes part of it each tick, so a push of 0.454 of
 // the platform step keeps them still on it.
+type PistonRide = ([f64; 3], Vec<[f64; 3]>, i64);
+static PISTON_RIDE: Mutex<Option<HashMap<[i32; 3], PistonRide>>> = Mutex::new(None);
+
 pub fn client_tick(game: &mut Game<'_>) {
     potato_tick(game);
     if !game.native_window() {
@@ -13133,6 +13136,26 @@ pub fn client_tick(game: &mut Game<'_>) {
     glue_prune(game, [p.x, p.y, p.z]);
     let mut kick = [0.0f32; 3];
     let mut any = false;
+    // a player on a block a piston carries goes along with it (sideways; the unseen shulker holds up and down)
+    let tick_now = game.ticks as i64;
+    if let Ok(mut g) = PISTON_RIDE.lock() {
+        if let Some(map) = g.as_mut() {
+            map.retain(|_, (_, _, t)| tick_now - *t < 4);
+            for (v, tops, _) in map.values() {
+                if tops.iter().any(|t| {
+                    (p.x - t[0]).abs() < 0.8
+                        && (p.z - t[2]).abs() < 0.8
+                        && p.y >= t[1] - 0.2
+                        && p.y <= t[1] + 0.6
+                }) {
+                    kick[0] += (v[0] * 0.454) as f32;
+                    kick[2] += (v[2] * 0.454) as f32;
+                    any = true;
+                    break;
+                }
+            }
+        }
+    }
     if let Ok(mut guard) = SHOWN.lock() {
         if let Some(map) = guard.as_mut() {
             for (pos, sh) in map.iter_mut() {
@@ -25468,6 +25491,42 @@ fn piston_tick(
         &get_text(nbt, "pcb"),
         pc_off,
     );
+    // what the player standing on it is carried by (the window of the player reads it: client_tick)
+    {
+        let mut tops: Vec<[f64; 3]> = Vec::new();
+        if smooth && moving {
+            let pcb = get_text(nbt, "pcb");
+            for m in moved_decode(&pcb) {
+                tops.push([
+                    f64::from(pos[0] + m.at[0]) + 0.5 + f64::from(dir[0]) * f64::from(pc_off),
+                    f64::from(pos[1] + m.at[1]) + 1.0 + f64::from(dir[1]) * f64::from(pc_off),
+                    f64::from(pos[2] + m.at[2]) + 0.5 + f64::from(dir[2]) * f64::from(pc_off),
+                ]);
+            }
+            let e = f64::from(ext as f32 + prog);
+            tops.push([
+                f64::from(pos[0]) + 0.5 + f64::from(dir[0]) * e,
+                f64::from(pos[1]) + 1.0 + f64::from(dir[1]) * e,
+                f64::from(pos[2]) + 0.5 + f64::from(dir[2]) * e,
+            ]);
+        }
+        if let Ok(mut g) = PISTON_RIDE.lock() {
+            let map = g.get_or_insert_with(HashMap::new);
+            if tops.is_empty() {
+                map.remove(&pos);
+            } else {
+                let v = f64::from(rate);
+                map.insert(
+                    pos,
+                    (
+                        [f64::from(dir[0]) * v, f64::from(dir[1]) * v, f64::from(dir[2]) * v],
+                        tops,
+                        game.ticks as i64,
+                    ),
+                );
+            }
+        }
+    }
     piston_show(game, pos, ext, moving);
     changed
 }
@@ -26110,6 +26169,12 @@ pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::Nativ
             other => other,
         };
         game.native_set_ghost(plan.at, block, &props);
+        // a cogwheel sits on its own shaft
+        if plan.block == "create:cogwheel" || plan.block == "create:large_cogwheel" {
+            if let Some((_, axis)) = plan.props.iter().find(|(k, _)| *k == "axis") {
+                game.native_add_ghost_part("create:shaft_part", &[("axis", axis.as_str())]);
+            }
+        }
         // what their block entities draw on top: the drill's bit, the saw's blade
         if plan.block == DRILL_BLOCK {
             let face = plan
@@ -29023,11 +29088,15 @@ fn controller_use(game: &mut Game<'_>, target: Option<([i32; 3], String)>, claim
         *claimed = true;
         return;
     }
-    let c = ctrl_get();
-    if now - c.last < 2 {
+    let mut c = ctrl_get();
+    if now - c.last < 6 {
+        // the use key held down repeats: that is one click, not many
+        c.last = now;
+        ctrl_put(c);
         *claimed = true;
         return;
     }
+    drop(c);
     if let Some((pos, block)) = target.as_ref() {
         if block == LECTERN_CTRL {
             // the lectern controller answers itself (it is taken back, or switched on)
@@ -30890,6 +30959,18 @@ pub fn menu_clicked(
     button: i32,
     mode: i32,
 ) {
+    menu_clicked_inner(game, uuid, window, slot, button, mode);
+    host_apply(game);
+}
+
+fn menu_clicked_inner(
+    game: &mut Game<'_>,
+    uuid: u128,
+    window: i32,
+    slot: i32,
+    button: i32,
+    mode: i32,
+) {
     if flt_clicked(game, uuid, window, slot, button, mode)
         || att_clicked(game, uuid, window, slot, button, mode)
     {
@@ -31012,6 +31093,32 @@ pub fn menu_closed(game: &mut Game<'_>, uuid: u128, window: i32) {
 // the stack in its hand (a guest's still wait for its tick).
 fn host_apply(game: &mut Game<'_>) {
     let host = game.native_host_uuid();
+    let freqs: Vec<_> = match FPENDING.lock() {
+        Ok(mut p) => {
+            let (mine, rest): (Vec<_>, Vec<_>) = p.drain(..).partition(|e| e.0 == host);
+            *p = rest;
+            mine
+        }
+        Err(_) => Vec::new(),
+    };
+    for (_, slot, f) in freqs {
+        let cur = if slot == -106 {
+            game.offhand.clone()
+        } else {
+            game.slot_mut(slot as usize).clone()
+        };
+        if let Some(mut st) = cur.filter(|s| &*s.item == CONTROLLER) {
+            freq_store(game, &mut st, &f);
+            if slot == -106 {
+                game.offhand = Some(st);
+            } else {
+                *game.slot_mut(slot as usize) = Some(st);
+            }
+            log::info!("create: controller frequencies saved into slot {slot}");
+        } else {
+            log::warn!("create: controller not saved: none in slot {slot}");
+        }
+    }
     let flts: Vec<_> = match FLT_PENDING.lock() {
         Ok(mut p) => {
             let (mine, rest): (Vec<_>, Vec<_>) = p.drain(..).partition(|e| e.0 == host);
