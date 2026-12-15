@@ -340,7 +340,7 @@ impl Game<'_> {
             return false;
         };
         log::info!("create: host menu button {button}");
-        self.native_menu_clicked(uuid, window, button, 0, -1);
+        self.native_menu_clicked(uuid, window, 0, button, -1);
         true
     }
 }
