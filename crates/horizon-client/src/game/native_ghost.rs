@@ -8,6 +8,7 @@ use horizon_client::{block_entity_render::vertex_light, mesher::Vertex};
 use horizon_world::registry::BlockStateId;
 use std::sync::Mutex;
 
+static LOGGED: Mutex<Option<([i32; 3], BlockStateId)>> = Mutex::new(None);
 static GHOST: Mutex<Option<([i32; 3], BlockStateId)>> = Mutex::new(None);
 
 /// How solid the copy is, 0 to 255.
@@ -19,22 +20,33 @@ impl Game<'_> {
     /// False for an unknown block or property.
     pub(super) fn native_set_ghost(&self, pos: [i32; 3], block: &str, properties: &[(&str, &str)]) -> bool {
         let registry = &self.pack.assets.registry;
-        let Some(mut state) = registry
+        let found = registry
             .default_state(block)
             .and_then(|id| registry.state(id))
-            .cloned()
-        else {
+            .cloned();
+        let Some(mut state) = found else {
+            log::warn!("create: ghost: no block {block}");
             return false;
         };
         for (key, value) in properties {
             match state.properties.get_mut(*key) {
                 Some(v) => *v = (*value).to_owned(),
-                None => return false,
+                None => {
+                    log::warn!("create: ghost: {block} has no property {key}");
+                    return false;
+                }
             }
         }
         let Some(id) = registry.id(&state) else {
+            log::warn!("create: ghost: no state for {block} {properties:?}");
             return false;
         };
+        if let Ok(mut l) = LOGGED.lock()
+            && *l != Some((pos, id))
+        {
+            log::info!("create: ghost asked for {block} at {pos:?} {properties:?}");
+            *l = Some((pos, id));
+        }
         if let Ok(mut g) = GHOST.lock() {
             *g = Some((pos, id));
         }
@@ -58,6 +70,21 @@ impl Game<'_> {
             v.layer = (v.layer & !0xffff) | horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
             v.color = (v.color & 0x00ff_ffff) | (GHOST_ALPHA << 24);
         }
+        let made = out.len() - start;
         self.cull_entity_vertices(out, start);
+        if let Ok(mut l) = LOGGED.lock()
+            && l.is_some()
+            && made != usize::MAX
+        {
+            // one line per new ghost: how many vertices it made and kept
+            static SEEN: Mutex<Option<([i32; 3], usize, usize)>> = Mutex::new(None);
+            let kept = out.len() - start;
+            if let Ok(mut seen) = SEEN.lock()
+                && *seen != Some((pos, made, kept))
+            {
+                log::info!("create: ghost drawn at {pos:?}: {made} vertices made, {kept} kept");
+                *seen = Some((pos, made, kept));
+            }
+        }
     }
 }

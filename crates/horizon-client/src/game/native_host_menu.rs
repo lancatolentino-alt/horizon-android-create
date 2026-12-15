@@ -10,6 +10,7 @@
 //! it (or clears it), and each click reaches the mod as `native_menu_clicked`,
 //! as a guest's does. The mod calls the same functions for either player.
 use super::{Game, Screen, native_server::NativeServerPlayer};
+use std::sync::Mutex;
 use horizon_client::{
     containers::{BlockEntity, ModBlockEntity},
     items::ItemStack,
@@ -18,6 +19,22 @@ use horizon_client::{
 
 /// The key of the stand-in container: no world has a block there.
 const HOST_MENU_KEY: (i32, i32, i32) = (i32::MIN, 0, 0);
+
+/// A menu the mod asked for while the player's action ran as a guest's (the screen and container the
+/// action sets are swapped back when it ends, so a menu opened then never stays): it opens at the
+/// next tick (`host_menu_pump`).
+#[allow(dead_code)]
+struct PendingMenu {
+    uuid: u128,
+    menu: String,
+    title: Text,
+    items: Vec<Option<ItemStack>>,
+    ghosts: Vec<usize>,
+    free: Vec<usize>,
+    data: Vec<i32>,
+}
+
+static PENDING: Mutex<Option<PendingMenu>> = Mutex::new(None);
 
 /// The item menu open on the host's screen.
 pub(super) struct HostItemMenu {
@@ -75,7 +92,48 @@ impl Game<'_> {
         &mut self,
         uuid: u128,
         menu: &str,
-        _title: Text,
+        title: Text,
+        items: Vec<Option<ItemStack>>,
+        ghosts: Vec<usize>,
+        free: Vec<usize>,
+    ) -> Option<i32> {
+        if self.lan_acting.is_some() {
+            // Inside the player's action: opened once it is over.
+            horizon_client::containers::mod_menu_type(menu)?;
+            log::info!("create: host item menu {menu} asked inside an action: opens next tick");
+            if let Ok(mut p) = PENDING.lock() {
+                *p = Some(PendingMenu {
+                    uuid,
+                    menu: menu.to_owned(),
+                    title,
+                    items,
+                    ghosts,
+                    free,
+                    data: Vec::new(),
+                });
+            }
+            return Some(1);
+        }
+        self.host_open_item_menu_now(uuid, menu, items, ghosts, free)
+    }
+    /// Opens the menu a mod asked for inside an action, now that the action is over.
+    pub(super) fn host_menu_pump(&mut self) {
+        if self.lan_acting.is_some() {
+            return;
+        }
+        let Some(p) = PENDING.lock().ok().and_then(|mut p| p.take()) else {
+            return;
+        };
+        let opened = self.host_open_item_menu_now(p.uuid, &p.menu, p.items, p.ghosts, p.free);
+        log::info!("create: host item menu {} opened late: {opened:?}", p.menu);
+        if opened.is_some() && !p.data.is_empty() {
+            self.host_set_menu_data(p.uuid, p.data);
+        }
+    }
+    fn host_open_item_menu_now(
+        &mut self,
+        uuid: u128,
+        menu: &str,
         mut items: Vec<Option<ItemStack>>,
         ghosts: Vec<usize>,
         free: Vec<usize>,
@@ -127,6 +185,11 @@ impl Game<'_> {
     }
     /// The container slots of the host's open item menu.
     pub(super) fn host_menu_items(&self, uuid: u128) -> Option<Vec<Option<ItemStack>>> {
+        if let Ok(p) = PENDING.lock()
+            && let Some(p) = p.as_ref().filter(|p| p.uuid == uuid)
+        {
+            return Some(p.items.clone());
+        }
         self.host_menu.as_ref().filter(|m| m.uuid == uuid)?;
         match self.world.block_entities.get(&HOST_MENU_KEY)? {
             BlockEntity::Mod(m) => Some(m.items.clone()),
@@ -139,6 +202,12 @@ impl Game<'_> {
         uuid: u128,
         mut items: Vec<Option<ItemStack>>,
     ) -> bool {
+        if let Ok(mut p) = PENDING.lock()
+            && let Some(p) = p.as_mut().filter(|p| p.uuid == uuid)
+        {
+            p.items = items;
+            return true;
+        }
         if !self.host_menu.as_ref().is_some_and(|m| m.uuid == uuid) {
             return false;
         }
@@ -150,6 +219,12 @@ impl Game<'_> {
     }
     /// Sets the data slots of the host's open item menu.
     pub(super) fn host_set_menu_data(&mut self, uuid: u128, data: Vec<i32>) -> bool {
+        if let Ok(mut p) = PENDING.lock()
+            && let Some(p) = p.as_mut().filter(|p| p.uuid == uuid)
+        {
+            p.data = data;
+            return true;
+        }
         let Some(window) = self
             .host_menu
             .as_ref()
@@ -169,6 +244,12 @@ impl Game<'_> {
     /// Closes the host's item menu from the mod (`native_close_menu`): the
     /// screen closes as Escape would, and the mod hears `native_menu_closed`.
     pub(super) fn host_close_menu(&mut self, uuid: u128) -> bool {
+        if let Ok(mut p) = PENDING.lock()
+            && p.as_ref().is_some_and(|p| p.uuid == uuid)
+        {
+            *p = None;
+            return true;
+        }
         if !self.host_menu.as_ref().is_some_and(|m| m.uuid == uuid) {
             return false;
         }
