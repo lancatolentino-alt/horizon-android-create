@@ -28670,6 +28670,12 @@ fn cancel_move(game: &mut Game<'_>, lock: [f64; 3]) {
         game.keys.remove(&key);
     }
     game.pad.state.left = Default::default();
+    game.keys.remove(&K::ControlLeft);
+    // and the walk it was already in stops (the controller holds the player still)
+    if let Some(p) = game.player.as_mut() {
+        p.velocity.x = 0.0;
+        p.velocity.z = 0.0;
+    }
     let _ = lock;
 }
 
@@ -30887,6 +30893,7 @@ pub fn menu_clicked(
     if flt_clicked(game, uuid, window, slot, button, mode)
         || att_clicked(game, uuid, window, slot, button, mode)
     {
+        host_apply(game);
         return;
     }
     let mut guard = match FMENU.lock() {
@@ -30988,7 +30995,8 @@ pub fn menu_clicked(
     }
 }
 
-pub fn menu_closed(_game: &mut Game<'_>, uuid: u128, window: i32) {
+pub fn menu_closed(game: &mut Game<'_>, uuid: u128, window: i32) {
+    host_apply(game);
     flt_closed(uuid, window);
     att_closed(uuid, window);
     if let Ok(mut m) = FMENU.lock() {
@@ -30996,6 +31004,64 @@ pub fn menu_closed(_game: &mut Game<'_>, uuid: u128, window: i32) {
             .is_some_and(|x| x.uuid == uuid && x.window == window)
         {
             *m = None;
+        }
+    }
+}
+
+// The host has no server-side inventory tick to write a filter into its stack, so the filter's changes go straight into
+// the stack in its hand (a guest's still wait for its tick).
+fn host_apply(game: &mut Game<'_>) {
+    let host = game.native_host_uuid();
+    let flts: Vec<_> = match FLT_PENDING.lock() {
+        Ok(mut p) => {
+            let (mine, rest): (Vec<_>, Vec<_>) = p.drain(..).partition(|e| e.0 == host);
+            *p = rest;
+            mine
+        }
+        Err(_) => Vec::new(),
+    };
+    for (_, slot, items, stacks, black, respect) in flts {
+        let cur = if slot == -106 {
+            game.offhand.clone()
+        } else {
+            game.slot_mut(slot as usize).clone()
+        };
+        if let Some(mut st) = cur.filter(|s| &*s.item == FILTER) {
+            flt_store(game, &mut st, &items, &stacks, black, respect);
+            if slot == -106 {
+                game.offhand = Some(st);
+            } else {
+                *game.slot_mut(slot as usize) = Some(st);
+            }
+            log::info!("create: filter saved into the stack in slot {slot}");
+        } else {
+            log::warn!("create: filter not saved: no filter in slot {slot}");
+        }
+    }
+    let atts: Vec<_> = match ATT_PENDING.lock() {
+        Ok(mut p) => {
+            let (mine, rest): (Vec<_>, Vec<_>) = p.drain(..).partition(|e| e.0 == host);
+            *p = rest;
+            mine
+        }
+        Err(_) => Vec::new(),
+    };
+    for (_, slot, mode, entries) in atts {
+        let cur = if slot == -106 {
+            game.offhand.clone()
+        } else {
+            game.slot_mut(slot as usize).clone()
+        };
+        if let Some(mut st) = cur.filter(|s| &*s.item == ATTR_FILTER) {
+            att_store(game, &mut st, mode, &entries);
+            if slot == -106 {
+                game.offhand = Some(st);
+            } else {
+                *game.slot_mut(slot as usize) = Some(st);
+            }
+            log::info!("create: attribute filter saved into the stack in slot {slot}");
+        } else {
+            log::warn!("create: attribute filter not saved: none in slot {slot}");
         }
     }
 }
@@ -31542,10 +31608,11 @@ fn flt_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], data: &[i32
             5 => !respect,
             _ => false,
         };
-        let u = if hover {
-            18.0
-        } else if green {
+        // a touch screen leaves the cursor on the button it pressed, so a chosen option shows green first
+        let u = if green {
             72.0
+        } else if hover {
+            18.0
         } else {
             0.0
         };
@@ -32686,10 +32753,11 @@ fn att_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], data: &[i32
         let (bx, by) = (ox + x, oy + y);
         let hover = cur[0] >= bx && cur[0] < bx + 18.0 && cur[1] >= by && cur[1] < by + 18.0;
         let green = (2..=4).contains(&id) && mode == id - 2;
-        let u = if hover {
-            18.0
-        } else if green {
+        // a touch screen leaves the cursor on the button it pressed, so a chosen option shows green first
+        let u = if green {
             72.0
+        } else if hover {
+            18.0
         } else {
             0.0
         };
