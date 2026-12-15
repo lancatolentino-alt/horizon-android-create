@@ -116,10 +116,20 @@ impl Game<'_> {
         }
         self.host_open_item_menu_now(uuid, menu, items, ghosts, free)
     }
+    /// Whether the host's item menu is the screen showing now.
+    pub(super) fn host_menu_shown(&self) -> bool {
+        self.host_menu.is_some()
+            && self.screen == Screen::Inventory
+            && self.container == Some(HOST_MENU_KEY)
+    }
     /// Opens the menu a mod asked for inside an action, now that the action is over.
     pub(super) fn host_menu_pump(&mut self) {
         if self.lan_acting.is_some() {
             return;
+        }
+        if self.host_menu.is_some() && !self.host_menu_shown() {
+            // another screen took over without closing it: the mod is told, the free slots given back
+            self.host_item_menu_closed();
         }
         let Some(p) = PENDING.lock().ok().and_then(|mut p| p.take()) else {
             return;
