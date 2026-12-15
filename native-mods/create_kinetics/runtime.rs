@@ -16063,6 +16063,7 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 // belt; on the hand crank it turns the crank (hold the use button to keep it turning); on any other kinetic
 // block it tells the player its speed and the network stress.
 pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    saved_reapply(game);
     let held_item = game.held().map(|h| h.item.to_string());
     if helper_click(game, pos, canceled) {
         return;
@@ -28866,6 +28867,7 @@ fn creative(game: &Game<'_>) -> bool {
 fn ctrl_toggle(game: &mut Game<'_>, bind_at: Option<[i32; 3]>) {
     let mut c = ctrl_get();
     c.last = game.ticks as i64;
+    log::info!("create: controller toggle: was active {}", c.active || c.bind);
     if c.active || c.bind {
         ctrl_put(c);
         ctrl_stop(game);
@@ -28954,6 +28956,13 @@ fn ctrl_tick(game: &mut Game<'_>) {
         return;
     }
     let pressed = ctrl_pressed(game);
+    if game.ticks % 20 == 0 {
+        log::info!(
+            "create: controller on: pressed {pressed:?}, stick {:?}, keys {:?}",
+            game.pad_move(),
+            game.keys
+        );
+    }
     // ControlsUtil.getControls().forEach(setDown(false)): the movement keys and the stick are let go every tick, before the
     // player moves (the tick hook runs ahead of the movement)
     cancel_move(game, c.lock);
@@ -29037,6 +29046,8 @@ fn ctrl_signal(key: &str, pos: [i32; 3], now: i64) -> i32 {
 
 // LinkedControllerItem.use: sneaking opens the frequency screen (not built), otherwise the controller toggles.
 pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
+    saved_reapply(game);
+    let stack = &game.held().cloned().filter(|h| h.item == stack.item).unwrap_or_else(|| stack.clone());
     if &*stack.item == CONTROLLER || &*stack.item == FILTER || &*stack.item == ATTR_FILTER {
         log::info!("create: use_item {} (sneaking {})", stack.item, sneaking(game));
     }
@@ -29066,6 +29077,7 @@ pub fn use_item_on(
     _face: [i32; 3],
     claimed: &mut bool,
 ) {
+    saved_reapply(game);
     let item = stack.item.to_string();
     if is_backtank(&item) {
         let air = air_of(game, stack);
@@ -31091,6 +31103,78 @@ pub fn menu_closed(game: &mut Game<'_>, uuid: u128, window: i32) {
 
 // The host has no server-side inventory tick to write a filter into its stack, so the filter's changes go straight into
 // the stack in its hand (a guest's still wait for its tick).
+// What the host's menus saved into its stacks outside a hook. The stacks a hook sees (the acting player's) can be older,
+// so the same changes are written there again at the next hook of that player, before anything reads them.
+enum Saved {
+    Flt(Vec<String>, Vec<Option<ItemStack>>, bool, bool),
+    Att(u8, Vec<AttrEntry>),
+    Freq([String; 6]),
+}
+static SAVED: Mutex<Vec<(u128, i32, Saved)>> = Mutex::new(Vec::new());
+
+fn saved_push(uuid: u128, slot: i32, what: Saved) {
+    if let Ok(mut g) = SAVED.lock() {
+        let same = |a: &Saved, b: &Saved| {
+            matches!(
+                (a, b),
+                (Saved::Flt(..), Saved::Flt(..))
+                    | (Saved::Att(..), Saved::Att(..))
+                    | (Saved::Freq(_), Saved::Freq(_))
+            )
+        };
+        g.retain(|(u, s, w)| !(*u == uuid && *s == slot && same(w, &what)));
+        g.push((uuid, slot, what));
+    }
+}
+
+fn saved_reapply(game: &mut Game<'_>) {
+    let Some(pl) = game.native_acting_player() else {
+        return;
+    };
+    let mine: Vec<(u128, i32, Saved)> = match SAVED.lock() {
+        Ok(mut g) => {
+            if g.is_empty() {
+                return;
+            }
+            let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|e| e.0 == pl.uuid);
+            *g = rest;
+            mine
+        }
+        Err(_) => return,
+    };
+    for (_, slot, what) in mine {
+        let cur = if slot == -106 {
+            game.offhand.clone()
+        } else {
+            game.slot_mut(slot as usize).clone()
+        };
+        let Some(mut st) = cur else { continue };
+        let done = match what {
+            Saved::Flt(items, stacks, black, respect) if &*st.item == FILTER => {
+                flt_store(game, &mut st, &items, &stacks, black, respect);
+                true
+            }
+            Saved::Att(mode, entries) if &*st.item == ATTR_FILTER => {
+                att_store(game, &mut st, mode, &entries);
+                true
+            }
+            Saved::Freq(f) if &*st.item == CONTROLLER => {
+                freq_store(game, &mut st, &f);
+                true
+            }
+            _ => false,
+        };
+        if done {
+            if slot == -106 {
+                game.offhand = Some(st);
+            } else {
+                *game.slot_mut(slot as usize) = Some(st);
+            }
+            log::info!("create: saved data written again into the acting player's stack in slot {slot}");
+        }
+    }
+}
+
 fn host_apply(game: &mut Game<'_>) {
     let host = game.native_host_uuid();
     let freqs: Vec<_> = match FPENDING.lock() {
@@ -31102,6 +31186,7 @@ fn host_apply(game: &mut Game<'_>) {
         Err(_) => Vec::new(),
     };
     for (_, slot, f) in freqs {
+        saved_push(host, slot, Saved::Freq(f.clone()));
         let cur = if slot == -106 {
             game.offhand.clone()
         } else {
@@ -31128,6 +31213,11 @@ fn host_apply(game: &mut Game<'_>) {
         Err(_) => Vec::new(),
     };
     for (_, slot, items, stacks, black, respect) in flts {
+        saved_push(
+            host,
+            slot,
+            Saved::Flt(items.clone(), stacks.clone(), black, respect),
+        );
         let cur = if slot == -106 {
             game.offhand.clone()
         } else {
@@ -31154,6 +31244,7 @@ fn host_apply(game: &mut Game<'_>) {
         Err(_) => Vec::new(),
     };
     for (_, slot, mode, entries) in atts {
+        saved_push(host, slot, Saved::Att(mode, entries.clone()));
         let cur = if slot == -106 {
             game.offhand.clone()
         } else {
