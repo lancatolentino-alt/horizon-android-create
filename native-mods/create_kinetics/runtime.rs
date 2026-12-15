@@ -31225,6 +31225,12 @@ fn host_apply(game: &mut Game<'_>) {
         };
         if let Some(mut st) = cur.filter(|s| &*s.item == FILTER) {
             flt_store(game, &mut st, &items, &stacks, black, respect);
+            let back = flt_read(game, &st);
+            log::info!(
+                "create: filter stored {} ids, reads back {}",
+                items.iter().filter(|i| !i.is_empty()).count(),
+                back.0.iter().filter(|i| !i.is_empty()).count()
+            );
             if slot == -106 {
                 game.offhand = Some(st);
             } else {
@@ -31538,7 +31544,28 @@ fn flt_store(
             c.insert(JavaString::from("item"), Tag::Compound(item));
             list.push(Tag::Compound(c));
         }
-        let _ = game.native_set_component(stack, FLT_ITEMS, Tag::List(list));
+        let full = Tag::List(list.clone());
+        if let Err(e) = game.native_set_component(stack, FLT_ITEMS, full) {
+            log::warn!("create: filter items refused ({e:?}); keeping the plain ids");
+            // the whole stacks' data was refused: keep only the ids
+            let plain: Vec<Tag> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| !id.is_empty())
+                .map(|(i, id)| {
+                    let mut item = Compound::new();
+                    put_text(&mut item, "id", id);
+                    put_int(&mut item, "count", 1);
+                    let mut c = Compound::new();
+                    put_int(&mut c, "slot", i as i32);
+                    c.insert(JavaString::from("item"), Tag::Compound(item));
+                    Tag::Compound(c)
+                })
+                .collect();
+            if let Err(e) = game.native_set_component(stack, FLT_ITEMS, Tag::List(plain)) {
+                log::warn!("create: filter items refused again: {e:?}");
+            }
+        }
     } else {
         let _ = game.native_remove_component(stack, FLT_ITEMS);
     }
@@ -31578,6 +31605,10 @@ fn flt_open(game: &mut Game<'_>) {
     let Some(stack) = stack else { return };
     let (items, blacklist, respect) = flt_read(game, &stack);
     let stacks = flt_read_stacks(game, &stack);
+    log::info!(
+        "create: flt_open read {} items, blacklist {blacklist}, respect {respect}, from slot {slot}",
+        items.iter().filter(|i| !i.is_empty()).count()
+    );
     let live: Vec<Option<ItemStack>> = items
         .iter()
         .enumerate()
