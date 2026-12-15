@@ -292,6 +292,7 @@ impl Game<'_> {
         let Some(m) = self.host_menu.as_ref() else {
             return false;
         };
+        log::info!("create: host menu click: slot {slot} right {right} shift {shift}");
         if shift {
             return true;
         }
@@ -328,6 +329,7 @@ impl Game<'_> {
         let Some((uuid, window)) = self.host_menu.as_ref().map(|m| (m.uuid, m.window)) else {
             return false;
         };
+        log::info!("create: host menu button {button}");
         self.native_menu_clicked(uuid, window, button, 0, -1);
         true
     }
