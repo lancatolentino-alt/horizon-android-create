@@ -8961,6 +8961,25 @@ impl Game<'_> {
         input: horizon_client::menu::Input,
     ) -> bool {
         if let Some(slot) = slot
+            && self.host_menu.is_some()
+            && (slot >= 300 || input == horizon_client::menu::Input::QuickMove)
+        {
+            // A mod's item menu on the host's own screen takes its slots itself (ghost and free slots).
+            let plain = matches!(
+                input,
+                horizon_client::menu::Input::Pickup | horizon_client::menu::Input::QuickMove
+            );
+            if !plain
+                || self.host_item_menu_click(
+                    slot,
+                    button == 1,
+                    input == horizon_client::menu::Input::QuickMove,
+                )
+            {
+                return true;
+            }
+        }
+        if let Some(slot) = slot
             && slot >= Creative::DISPLAY
             && self.creative_tab_open()
         {
