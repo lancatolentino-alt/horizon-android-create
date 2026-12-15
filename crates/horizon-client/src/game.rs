@@ -8961,7 +8961,7 @@ impl Game<'_> {
         input: horizon_client::menu::Input,
     ) -> bool {
         if let Some(slot) = slot
-            && self.host_menu.is_some()
+            && self.host_menu_shown()
             && (slot >= 300 || input == horizon_client::menu::Input::QuickMove)
         {
             // A mod's item menu on the host's own screen takes its slots itself (ghost and free slots).
