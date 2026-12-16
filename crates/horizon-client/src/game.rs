@@ -2203,6 +2203,8 @@ struct Game<'a> {
     destroying: HashMap<i32, ([i32; 3], u8, i64)>,
     destroy_delay: u32,
     use_delay: u32,
+    /// Set by a native mod (the Create linked controller) while it takes the movement keys: nothing moves the player.
+    pub(crate) native_controls_locked: bool,
     creative: bool,
     /// The game mode; `creative` mirrors `mode == Creative`.
     mode: horizon_client::command::args::GameMode,
@@ -6913,6 +6915,11 @@ impl Game<'_> {
                 analog: None,
             }
             .with_stick(stick.filter(|_| playing));
+            let keys = if self.native_controls_locked {
+                Keys::default()
+            } else {
+                keys
+            };
             self.tick_riding(keys)?;
         }
         let riding = self.riding.is_some();
@@ -6950,6 +6957,11 @@ impl Game<'_> {
             analog: None,
         }
         .with_stick(stick.filter(|_| playing));
+        let keys = if self.native_controls_locked {
+            Keys::default()
+        } else {
+            keys
+        };
         self.rope_rot_old = (self.yaw, self.pitch);
         if !riding {
             self.previous_position = player.position;
@@ -18126,6 +18138,7 @@ impl<'a> Game<'a> {
             destroying: HashMap::new(),
             destroy_delay: 0,
             use_delay: 0,
+            native_controls_locked: false,
             creative,
             mode: if creative {
                 horizon_client::command::args::GameMode::Creative
