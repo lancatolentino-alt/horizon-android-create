@@ -3525,19 +3525,21 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             // the funnel's block is solid: the item is let go just under it when there is room there, so nothing
             // shoves it aside and it falls straight down
             let under_free = is_air(&game.native_block([pos[0], pos[1] - 1, pos[2]]));
+            // with a floor under it the item is let go outside the mouth (inside the funnel's solid body it is shoved away)
+            let reach = if under_free { 0.12 } else { 0.62 };
             let out = if facing[1] == 0 {
                 (
                     [
                         // just outside the mouth, so it clears the funnel's own body and falls straight down
                         // the middle of the funnel, in the open half of its block (the closed half is solid), so it
                         // does not get shoved aside
-                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.12,
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * reach,
                         if under_free {
                             f64::from(pos[1]) - 0.2
                         } else {
-                            f64::from(pos[1]) + 0.2
+                            f64::from(pos[1]) + 0.15
                         },
-                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.12,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * reach,
                     ],
                     // it falls straight down, not out to the side
                     [0.0, 0.0, 0.0],
@@ -13214,6 +13216,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     glue_fx(game);
     belt_preview_fx(game);
     ctrl_tick(game);
+    hatch_tick(game);
     boots_tick(game);
     edit_tick(game);
     let Some(p) = game.native_player() else {
@@ -14767,6 +14770,18 @@ fn deployer_tick(
             put_f32(nbt, "dbp", 0.0);
         }
     }
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(100) == 0 {
+        let dim = game.dim.id().to_string();
+        log::info!(
+            "create: deployer server {pos:?}: state {}, timer {}, step {step}, speed {speed}, held {:?}, powered {}, overflow {}, punch {}, front {front:?}",
+            get_int(nbt, "dst", 0),
+            get_int(nbt, "dt", 0),
+            dep_held(nbt),
+            game.native_neighbor_signal(&dim, pos),
+            pair_list(nbt, "dov").len(),
+            get_int(nbt, "dpunch", 0)
+        );
+    }
     let timer = get_int(nbt, "dt", 0);
     if timer > 0 {
         put_int(nbt, "dt", timer - step);
@@ -15824,6 +15839,14 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         if let Some(p) = get_parent(&entity.nbt) {
             c.insert(JavaString::from("parent"), Tag::IntArray(p.to_vec()));
         }
+        // a deployer draws its hand from these: where in the move it is, what it holds, its filter
+        for key in ["dst", "dt", "dpunch", "dfb", "dpow", "dhd"] {
+            put_int(&mut c, key, get_int(&entity.nbt, key, 0));
+        }
+        put_f32(&mut c, "dre", get_f32(&entity.nbt, "dre"));
+        for key in ["dh", "dhx", "dfi"] {
+            put_text(&mut c, key, &get_text(&entity.nbt, key));
+        }
         // a piston draws its gliding head from these
         put_int(&mut c, "pext", get_int(&entity.nbt, "pext", 0));
         put_f32(&mut c, "ppg", get_f32(&entity.nbt, "ppg"));
@@ -15899,6 +15922,26 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
 // Clicks. Each use reaches this hook once per hand, so the depot, belt and connector ignore a repeat of
 // the same click. The creative motor is left to the game, which opens its screen the normal way.
 static LAST_CLICK: Mutex<Option<(i64, [i32; 3])>> = Mutex::new(None);
+
+static HATCH_CLOSE: Mutex<Vec<([i32; 3], i64)>> = Mutex::new(Vec::new());
+
+fn hatch_tick(game: &mut Game<'_>) {
+    let now = game.ticks as i64;
+    let due: Vec<[i32; 3]> = match HATCH_CLOSE.lock() {
+        Ok(mut g) => {
+            let d = g.iter().filter(|e| e.1 <= now).map(|e| e.0).collect();
+            g.retain(|e| e.1 > now);
+            d
+        }
+        Err(_) => return,
+    };
+    for p in due {
+        if game.native_block(p) == "create:item_hatch" {
+            game.native_set_block_property(p, "open", "false");
+            sfx(game, "minecraft:block.iron_trapdoor.close", p, 0.5, 1.2);
+        }
+    }
+}
 
 fn fresh_click(game: &Game<'_>, pos: [i32; 3]) -> bool {
     let now = game.ticks as i64;
@@ -18541,13 +18584,8 @@ pub fn placement(
         return;
     }
     if name == "create:item_hatch" {
-        // against the side of a block it faces out of it, else it turns to the player
-        let normal = context.face.normal();
-        let facing = if normal[1] == 0 && normal != [0, 0, 0] {
-            normal
-        } else {
-            neg(nearest_looking(context.yaw, 0.0))
-        };
+        // it turns to the player, wherever it is put
+        let facing = neg(nearest_looking(context.yaw, 0.0));
         *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
         return;
     }
@@ -18580,6 +18618,26 @@ pub fn placement(
         }
         *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
         return;
+    }
+    if name == "create:large_cogwheel" {
+        // on top of a rotation speed controller it turns across the controller's axis
+        let below = level.block_state(BlockPos::new(
+            context.pos.x,
+            context.pos.y - 1,
+            context.pos.z,
+        ));
+        if level.facts.get(below).name.to_string() == CTRL_BLOCK {
+            if let Some(ca) = level
+                .registry
+                .state(below)
+                .and_then(|s| s.properties.get("axis"))
+                .and_then(|v| parse_axis(&v.to_string()))
+            {
+                let want = if ca == 0 { 2 } else { 0 };
+                *answer = Some(level.native_state_with_property(state, "axis", axis_char(want)));
+                return;
+            }
+        }
     }
     let Some(kind) = kind_of(&name) else { return };
     if kind == Kind::Mixer {
@@ -18628,6 +18686,20 @@ pub fn placement(
         let mut a = if h[0] != 0 { 0 } else { 2 };
         if let Some(d) = feeding.iter().find(|d| d[1] == 0) {
             a = axis_of(*d);
+        }
+        // SpeedControllerBlock.getStateForPlacement: under a large cogwheel it turns across the cogwheel's axis
+        let above = level.block_state(BlockPos::new(at.x, at.y + 1, at.z));
+        if level.facts.get(above).name.to_string() == "create:large_cogwheel" {
+            if let Some(ca) = level
+                .registry
+                .state(above)
+                .and_then(|s| s.properties.get("axis"))
+                .and_then(|v| parse_axis(&v.to_string()))
+            {
+                if ca != 1 {
+                    a = if ca == 0 { 2 } else { 0 };
+                }
+            }
         }
         level.native_state_with_property(state, "axis", axis_char(a))
     } else if kind == Kind::Valve {
@@ -25614,6 +25686,13 @@ fn piston_tick(
                 }
             }
         }
+        // the head has come to its end (or back home): what it carried goes down now, not seconds later
+        if !moving && piston_has_pc(nbt) {
+            let d = get_int(nbt, "pcd", 0);
+            piston_pc_land(game, pos, nbt, dir, if d > 0 { 0 } else { -1 });
+            prog = 0.0;
+            changed = true;
+        }
     } else if piston_has_pc(nbt) {
         // the piston stopped between two blocks: after three seconds what it carries is set down at the nearer
         let idle = get_int(nbt, "pidle", 0) + 1;
@@ -26376,6 +26455,15 @@ pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::Nativ
     if held == DRILL_BLOCK && helper_plan(game, p, &held, hit, look).is_none() {
         drill_preview(game, p, look);
         return;
+    }
+    if held == "create:large_cogwheel"
+        && game.native_block(p) == CTRL_BLOCK
+        && game.ticks % 40 == 0
+    {
+        log::info!(
+            "create: controller cog preview at {p:?}: plan {:?}",
+            helper_plan(game, p, &held, hit, look).map(|h| (h.at, h.block))
+        );
     }
     if let Some(plan) = helper_plan(game, p, &held, hit, look) {
         let props: Vec<(&str, &str)> = plan.props.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -27395,6 +27483,49 @@ fn extras_click(
         return true;
     }
     if name == "create:item_hatch" && held_s != Some("create:wrench") {
+        // a stack in the hand goes into the container the hatch sits on
+        if !sneaking(game) && held_s.is_some() {
+            if let Some(face) = game
+                .native_block_property(pos, "facing")
+                .and_then(|v| parse_dir(&v))
+            {
+                if let Some(stack) = game.held().cloned() {
+                    // the container is on the side the hatch faces in Java (pos.relative(FACING)); the model here may sit
+                    // the other way round, so the other side is tried too
+                    let mut took = 0;
+                    for f in [face, neg(face)] {
+                        let at = [pos[0] + f[0], pos[1] + f[1], pos[2] + f[2]];
+                        took = funnel_deliver_stack(
+                            game,
+                            at,
+                            &stack,
+                            direction_of(neg(f)),
+                            false,
+                            None,
+                        );
+                        if took > 0 {
+                            break;
+                        }
+                    }
+                    if took > 0 {
+                        if !game.creative {
+                            for _ in 0..took {
+                                game.consume_held();
+                            }
+                        }
+                        // the flap opens for the item and falls shut again by itself
+                        game.native_set_block_property(pos, "open", "true");
+                        sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.5, 1.2);
+                        if let Ok(mut g) = HATCH_CLOSE.lock() {
+                            g.retain(|e| e.0 != pos);
+                            g.push((pos, game.ticks as i64 + 8));
+                        }
+                        *canceled = true;
+                        return true;
+                    }
+                }
+            }
+        }
         if fresh_click(game, pos) {
             let open = game
                 .native_block_property(pos, "open")
@@ -28073,8 +28204,188 @@ fn over_near(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Option<(i32, i32,
     best
 }
 
+// Like the fluid tank: a vault put against the end of a 2x2 or 3x3 vault block grows into a whole layer; the missing
+// vaults are placed and taken from the ones you hold (all of them or nothing).
+fn vault_extend(game: &mut Game<'_>, pos: [i32; 3]) {
+    let axis = game
+        .native_block_property(pos, "axis")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let (along, perp): ([i32; 3], [[i32; 3]; 4]) = if axis == "x" {
+        ([1, 0, 0], [[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]])
+    } else {
+        ([0, 0, 1], [[0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0]])
+    };
+    let held_vault = match game.held() {
+        Some(h) if h.item.to_string() == VAULT_BLOCK => true,
+        _ => false,
+    };
+    if !held_vault && !game.creative {
+        return;
+    }
+    let same = |game: &Game<'_>, q: [i32; 3]| {
+        game.native_block(q) == VAULT_BLOCK
+            && game
+                .native_block_property(q, "axis")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+                == axis
+    };
+    for sign in [1, -1] {
+        let nb = [
+            pos[0] + along[0] * sign,
+            pos[1] + along[1] * sign,
+            pos[2] + along[2] * sign,
+        ];
+        if !same(game, nb) {
+            continue;
+        }
+        let mut cells: Vec<[i32; 3]> = vec![nb];
+        let mut i = 0;
+        while i < cells.len() && cells.len() < 16 {
+            let c = cells[i];
+            i += 1;
+            for d in perp.iter() {
+                let q = add3(c, *d);
+                if !cells.contains(&q) && same(game, q) {
+                    cells.push(q);
+                }
+            }
+        }
+        // the layer's offsets across the axis, relative to the neighbour
+        let rel: Vec<[i32; 3]> = cells
+            .iter()
+            .map(|c| [c[0] - nb[0], c[1] - nb[1], c[2] - nb[2]])
+            .collect();
+        let ext = |k: usize| {
+            let lo = rel.iter().map(|r| r[k]).min().unwrap_or(0);
+            let hi = rel.iter().map(|r| r[k]).max().unwrap_or(0);
+            hi - lo + 1
+        };
+        let (wy, wo) = (ext(1), if axis == "x" { ext(2) } else { ext(0) });
+        if cells.len() < 2 || cells.len() as i32 != wy * wo || wy > 3 || wo > 3 {
+            continue;
+        }
+        let mut missing: Vec<[i32; 3]> = Vec::new();
+        let mut blocked = false;
+        for r in rel.iter() {
+            let cell = [pos[0] - 0 + r[0], pos[1] + r[1], pos[2] + r[2]];
+            if cell == pos {
+                continue;
+            }
+            let n = game.native_block(cell).to_string();
+            if is_air(&n) {
+                missing.push(cell);
+            } else {
+                blocked = true;
+            }
+        }
+        if blocked || !rel.iter().any(|r| r[0] == 0 && r[1] == 0 && r[2] == 0) {
+            continue;
+        }
+        let have = match game.held() {
+            Some(h) if h.item.to_string() == VAULT_BLOCK => h.count as i32,
+            _ => 0,
+        };
+        if !game.creative && have < missing.len() as i32 {
+            return;
+        }
+        let Some(st) = game.pack.assets.registry.default_state(VAULT_BLOCK) else {
+            return;
+        };
+        let dim = game.dim.id().to_string();
+        for cell in missing {
+            if game.native_set_block(&dim, cell, st, 3) {
+                game.native_set_block_property(cell, "axis", &axis);
+                if !game.creative {
+                    game.consume_held();
+                }
+            }
+        }
+        return;
+    }
+}
+
 // Joined look (ItemVaultCTBehaviour): the block state carries which of the six sides touch another vault (cn, cs, ce, cw,
 // cu, cd) and whether it is part of a wider group (large); the block model picks the matching tile of the 4x4 sheets.
+// ItemVaultBlockEntity: vaults of one axis form a block of a square cross-section (1 to 3) and a length of at most three
+// times that; anything else stays single vaults. Returns the vaults of the block `pos` is in (just itself when alone).
+fn vault_group(game: &Game<'_>, pos: [i32; 3], axis: &str) -> Vec<[i32; 3]> {
+    let same = |q: [i32; 3]| {
+        game.native_block(q) == VAULT_BLOCK
+            && game
+                .native_block_property(q, "axis")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+                == axis
+    };
+    let mut cells: Vec<[i32; 3]> = vec![pos];
+    let mut i = 0;
+    while i < cells.len() {
+        if cells.len() > 80 {
+            return vec![pos];
+        }
+        let c = cells[i];
+        i += 1;
+        for d in DIRS.iter() {
+            let q = add3(c, *d);
+            if !cells.contains(&q) && same(q) {
+                cells.push(q);
+            }
+        }
+    }
+    if cells.len() == 1 {
+        return cells;
+    }
+    // ConnectivityHandler: a block grows to the largest block of square cross-section (up to 3) and length (up to three
+    // times that) it can; what is left over forms its own blocks. The leftovers are shared out the same way for every
+    // vault of the lot: from the lowest corner up, so each vault finds the same block.
+    cells.sort();
+    let (ax, c1, c2) = if axis == "x" { (0, 1, 2) } else { (2, 1, 0) };
+    let mut taken: Vec<[i32; 3]> = Vec::new();
+    for o in cells.iter() {
+        if taken.contains(o) {
+            continue;
+        }
+        let mut best: Option<(i32, Vec<[i32; 3]>)> = None;
+        for w in (1..=3).rev() {
+            for len in (1..=3 * w).rev() {
+                let mut boxed: Vec<[i32; 3]> = Vec::new();
+                let mut ok = true;
+                'scan: for l in 0..len {
+                    for u in 0..w {
+                        for v in 0..w {
+                            let mut c = *o;
+                            c[ax] += l;
+                            c[c1] += u;
+                            c[c2] += v;
+                            if !cells.contains(&c) || taken.contains(&c) {
+                                ok = false;
+                                break 'scan;
+                            }
+                            boxed.push(c);
+                        }
+                    }
+                }
+                if ok {
+                    let vol = len * w * w;
+                    if best.as_ref().map_or(true, |b| vol > b.0) {
+                        best = Some((vol, boxed));
+                    }
+                }
+            }
+        }
+        let boxed = best.map(|b| b.1).unwrap_or_else(|| vec![*o]);
+        for c in boxed.iter() {
+            taken.push(*c);
+        }
+        if boxed.contains(&pos) {
+            return boxed;
+        }
+    }
+    vec![pos]
+}
+
 fn vault_connect(game: &mut Game<'_>, pos: [i32; 3]) {
     if (game.ticks as i64 + i64::from(pos[0]) * 3 + i64::from(pos[2])).rem_euclid(3) != 0 {
         return;
@@ -28093,9 +28404,10 @@ fn vault_connect(game: &mut Game<'_>, pos: [i32; 3]) {
     ];
     let mut wide = false;
     let mut want: Vec<(&str, bool)> = Vec::new();
+    let group = vault_group(game, pos, &axis);
     for (d, name) in names.iter() {
         let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
-        let on = game.native_block(q) == VAULT_BLOCK;
+        let on = group.len() > 1 && group.contains(&q);
         let along = (axis == "x" && d[0] != 0) || (axis == "z" && d[2] != 0);
         if on && !along {
             wide = true;
@@ -28117,6 +28429,10 @@ fn vault_connect(game: &mut Game<'_>, pos: [i32; 3]) {
 // for funnels and arms: any of them still has items to give while the group has some, and has room while the group has.
 fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     vault_connect(game, pos);
+    if get_int(&entity.nbt, "ex", 0) == 0 {
+        put_int(&mut entity.nbt, "ex", 1);
+        vault_extend(game, pos);
+    }
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(4)
         != 0
     {
@@ -28136,6 +28452,22 @@ fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     for d in DIRS.iter() {
         let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
         if game.native_block(q) != VAULT_BLOCK {
+            continue;
+        }
+        let joined = match [d[0], d[1], d[2]] {
+            [0, 0, -1] => "cn",
+            [0, 0, 1] => "cs",
+            [1, 0, 0] => "ce",
+            [-1, 0, 0] => "cw",
+            [0, 1, 0] => "cu",
+            _ => "cd",
+        };
+        if game
+            .native_block_property(pos, joined)
+            .map(|v| v.to_string())
+            .as_deref()
+            != Some("true")
+        {
             continue;
         }
         if game
@@ -29030,19 +29362,13 @@ fn cancel_move(game: &mut Game<'_>, lock: [f64; 3]) {
     }
     game.pad.state.left = Default::default();
     game.keys.remove(&K::ControlLeft);
-    // and the walk it was already in stops (the controller holds the player still)
-    if let Some(p) = game.player.as_mut() {
-        p.velocity.x = 0.0;
-        p.velocity.z = 0.0;
-        // whatever still got through (a touch stick read elsewhere) is taken back: it stays where it was switched on
-        if lock != [0.0; 3] {
-            p.position.x = lock[0];
-            p.position.z = lock[2];
-        }
-    }
+    // (the game itself ignores the movement keys while native_controls_locked is set, so nothing else has to be held
+    // still: a player carried by a contraption keeps going with it)
+    let _ = lock;
 }
 
-fn ctrl_stop(_game: &mut Game<'_>) {
+fn ctrl_stop(game: &mut Game<'_>) {
+    game.native_controls_locked = false;
     let mut c = ctrl_get();
     c.active = false;
     c.bind = false;
@@ -29226,6 +29552,7 @@ fn ctrl_start_lectern(game: &mut Game<'_>, pos: [i32; 3], freq: [String; 6]) {
 fn ctrl_tick(game: &mut Game<'_>) {
     let mut c = ctrl_get();
     if !c.active && !c.bind {
+        game.native_controls_locked = false;
         return;
     }
     let now = game.ticks as i64;
@@ -29262,6 +29589,7 @@ fn ctrl_tick(game: &mut Game<'_>) {
     }
     // ControlsUtil.getControls().forEach(setDown(false)): the movement keys and the stick are let go every tick, before the
     // player moves (the tick hook runs ahead of the movement)
+    game.native_controls_locked = true;
     cancel_move(game, c.lock);
     let newly: Vec<usize> = (0..6).filter(|&i| pressed[i] && !c.prev[i]).collect();
     let released = (0..6).any(|i| !pressed[i] && c.prev[i]);
