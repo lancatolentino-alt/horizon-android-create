@@ -3522,6 +3522,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             // What the funnel cannot hand on drops where its flaps hang (a horizontal funnel's flaps are 0.094 behind
             // the middle of the block, in the open side) and falls straight down; a vertical funnel drops its
             // item straight out of its opening.
+            // the funnel's block is solid: the item is let go just under it when there is room there, so nothing
+            // shoves it aside and it falls straight down
+            let under_free = is_air(&game.native_block([pos[0], pos[1] - 1, pos[2]]));
             let out = if facing[1] == 0 {
                 (
                     [
@@ -3529,7 +3532,11 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                         // the middle of the funnel, in the open half of its block (the closed half is solid), so it
                         // does not get shoved aside
                         f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.12,
-                        f64::from(pos[1]) + 0.2,
+                        if under_free {
+                            f64::from(pos[1]) - 0.2
+                        } else {
+                            f64::from(pos[1]) + 0.2
+                        },
                         f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.12,
                     ],
                     // it falls straight down, not out to the side
@@ -3578,7 +3585,13 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         f64::from(mouth[1]),
         f64::from(mouth[2]),
     );
-    let found = game.native_item_entities(&dim, [x, y, z], [x + 1.0, y + 1.0, z + 1.0]);
+    // a vertical funnel also takes what fell into its own block from the open end (it lands on its flaps)
+    let (lo_y, hi_y) = if facing[1] == 0 {
+        (y, y + 1.0)
+    } else {
+        (y.min(f64::from(pos[1])), y.max(f64::from(pos[1])) + 1.0)
+    };
+    let found = game.native_item_entities(&dim, [x, lo_y, z], [x + 1.0, hi_y, z + 1.0]);
     let across = [(axis_of(facing) + 1) % 3, (axis_of(facing) + 2) % 3];
     for e in found {
         if e.stack.count == 0 {
@@ -15042,6 +15055,13 @@ fn deployer_offset(
             }
             None => g.push((pos, state, timer, now)),
         }
+        if g.iter().any(|e| e.0 == pos && e.3 == now) {
+            log::info!(
+                "create: deployer at {pos:?}: state {state}, timer {timer}, speed {speed}, held {:?}, punch {}",
+                dep_held(nbt),
+                get_int(nbt, "dpunch", 0)
+            );
+        }
     }
     let run = (f64::from(timer) - since * f64::from(deployer_timer_speed(speed as f32))) as f32;
     let mut progress = 0.0f32;
@@ -16151,6 +16171,23 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     saved_reapply(game);
     let held_item = game.held().map(|h| h.item.to_string());
+    // the controller put on a lectern (a lectern holding a book keeps it; nothing is put on while controlling)
+    if held_item.as_deref() == Some(CONTROLLER)
+        && !sneaking(game)
+        && game.native_block(pos) == "minecraft:lectern"
+    {
+        let busy = {
+            let c = ctrl_get();
+            c.active || c.bind
+        };
+        if !busy && lectern_take(game, pos) {
+            log::info!("create: controller put on the lectern at {pos:?}");
+            *canceled = true;
+        } else {
+            log::info!("create: controller not put on the lectern at {pos:?} (busy {busy})");
+        }
+        return;
+    }
     if helper_click(game, pos, canceled) {
         return;
     }
@@ -18477,6 +18514,41 @@ pub fn placement(
     }
     if name == "create:mechanical_harvester" {
         harvester_placement(level, state, context, answer);
+        return;
+    }
+    if name == VAULT_BLOCK {
+        // ItemVaultBlock.getStateForPlacement: the axis of the vault it is put against, else the horizontal axis the
+        // player looks along
+        let normal = context.face.normal();
+        let back = BlockPos::new(
+            context.pos.x - normal[0],
+            context.pos.y - normal[1],
+            context.pos.z - normal[2],
+        );
+        let st = level.block_state(back);
+        let mut axis = if axis_of(nearest_looking(context.yaw, 0.0)) == 0 {
+            "x"
+        } else {
+            "z"
+        }
+        .to_string();
+        if level.facts.get(st).name.to_string() == VAULT_BLOCK {
+            if let Some(v) = level.registry.state(st).and_then(|s| s.properties.get("axis")) {
+                axis = v.to_string();
+            }
+        }
+        *answer = Some(level.native_state_with_property(state, "axis", &axis));
+        return;
+    }
+    if name == "create:item_hatch" {
+        // against the side of a block it faces out of it, else it turns to the player
+        let normal = context.face.normal();
+        let facing = if normal[1] == 0 && normal != [0, 0, 0] {
+            normal
+        } else {
+            neg(nearest_looking(context.yaw, 0.0))
+        };
+        *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
         return;
     }
     if name.starts_with("create:") && is_sail(&name) && !name.ends_with("_wool") {
@@ -28001,9 +28073,50 @@ fn over_near(game: &mut Game<'_>, pos: [i32; 3], me: &Node) -> Option<(i32, i32,
     best
 }
 
+// Joined look (ItemVaultCTBehaviour): the block state carries which of the six sides touch another vault (cn, cs, ce, cw,
+// cu, cd) and whether it is part of a wider group (large); the block model picks the matching tile of the 4x4 sheets.
+fn vault_connect(game: &mut Game<'_>, pos: [i32; 3]) {
+    if (game.ticks as i64 + i64::from(pos[0]) * 3 + i64::from(pos[2])).rem_euclid(3) != 0 {
+        return;
+    }
+    let axis = game
+        .native_block_property(pos, "axis")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let names = [
+        ([0, 0, -1], "cn"),
+        ([0, 0, 1], "cs"),
+        ([1, 0, 0], "ce"),
+        ([-1, 0, 0], "cw"),
+        ([0, 1, 0], "cu"),
+        ([0, -1, 0], "cd"),
+    ];
+    let mut wide = false;
+    let mut want: Vec<(&str, bool)> = Vec::new();
+    for (d, name) in names.iter() {
+        let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+        let on = game.native_block(q) == VAULT_BLOCK;
+        let along = (axis == "x" && d[0] != 0) || (axis == "z" && d[2] != 0);
+        if on && !along {
+            wide = true;
+        }
+        want.push((name, on));
+    }
+    want.push(("large", wide));
+    for (name, on) in want {
+        let now = game
+            .native_block_property(pos, name)
+            .map(|v| v.to_string() == "true");
+        if now.is_some() && now != Some(on) {
+            game.native_set_block_property(pos, name, if on { "true" } else { "false" });
+        }
+    }
+}
+
 // Vaults that touch (same axis) even out what they hold, one stack at a time, so a block of them acts like one big chest
 // for funnels and arms: any of them still has items to give while the group has some, and has room while the group has.
 fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    vault_connect(game, pos);
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(4)
         != 0
     {
@@ -28921,8 +29034,12 @@ fn cancel_move(game: &mut Game<'_>, lock: [f64; 3]) {
     if let Some(p) = game.player.as_mut() {
         p.velocity.x = 0.0;
         p.velocity.z = 0.0;
+        // whatever still got through (a touch stick read elsewhere) is taken back: it stays where it was switched on
+        if lock != [0.0; 3] {
+            p.position.x = lock[0];
+            p.position.z = lock[2];
+        }
     }
-    let _ = lock;
 }
 
 fn ctrl_stop(_game: &mut Game<'_>) {
@@ -29268,6 +29385,7 @@ pub fn use_item_on(
     }
     if item == CONTROLLER {
         let block = game.native_block(pos).to_string();
+        log::info!("create: use_item_on create:linked_controller on {block} at {pos:?}");
         controller_use(game, Some((pos, block)), claimed);
     }
 }
