@@ -2388,16 +2388,18 @@ fn tunnel_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, clear: b
     } else {
         held_filter(game, held.unwrap_or(""))
     };
-    let had = game
+    let old = game
         .native_with_mod_block_entity(pos, move |e| {
-            let had = !get_text(&e.nbt, &key).is_empty();
+            let old = get_text(&e.nbt, &key);
             e.nbt.insert(
                 JavaString::from(key.as_str()),
                 Tag::String(JavaString::from(item.as_str())),
             );
-            had
+            old
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let had = !old.is_empty();
+    filter_swap(game, pos, &old, if clear { None } else { held });
     sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
     let newest = tunnel_row_newest(game, pos);
     let _ = game.native_with_mod_block_entity(pos, move |e| put_int(&mut e.nbt, "mv", newest + 1));
@@ -3171,13 +3173,19 @@ fn funnel_click(game: &mut Game<'_>, pos: [i32; 3], brass: bool, held: Option<&s
     }
     match held {
         Some(item) => {
+            let held_id = item.to_string();
             let item = held_filter(game, item);
-            let _ = game.native_with_mod_block_entity(pos, move |e| {
-                e.nbt.insert(
-                    JavaString::from("flt"),
-                    Tag::String(JavaString::from(item.as_str())),
-                );
-            });
+            let old = game
+                .native_with_mod_block_entity(pos, move |e| {
+                    let old = get_text(&e.nbt, "flt");
+                    e.nbt.insert(
+                        JavaString::from("flt"),
+                        Tag::String(JavaString::from(item.as_str())),
+                    );
+                    old
+                })
+                .unwrap_or_default();
+            filter_swap(game, pos, &old, Some(&held_id));
             sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
             game.native_block_entity_sync(pos);
             say(game, "Brass funnel: filter set");
@@ -7594,6 +7602,71 @@ fn fluid_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 }
 
 // ---- buckets and the info line ----
+
+// Create's filter slots (FilteringBehaviour): a filter item put in is taken from the hand, the one that was in the slot
+// (or the one taken out with a crouching click) comes back to the player. Other items are only copied in.
+fn filter_is_item(flt: &str) -> bool {
+    flt.starts_with("create:filter#") || flt.starts_with("create:attribute_filter#")
+}
+
+fn filter_stack_from(game: &Game<'_>, flt: &str) -> Option<ItemStack> {
+    if let Some(rest) = flt.strip_prefix("create:filter#") {
+        let (flags, tail) = rest.split_once('|').unwrap_or((rest, ""));
+        let (ids, data) = tail.split_once('|').unwrap_or((tail, ""));
+        let black = flags.starts_with('1');
+        let respect = flags.chars().nth(1) == Some('1');
+        let ids: Vec<String> = ids
+            .split(',')
+            .filter(|i| !i.is_empty())
+            .map(str::to_string)
+            .collect();
+        let decoded = flt_data_decode(data);
+        let stacks: Vec<Option<ItemStack>> = ids
+            .iter()
+            .enumerate()
+            .map(|(k, id)| decoded.get(k).filter(|s| &*s.item == id.as_str()).cloned())
+            .collect();
+        let mut st = stack_of(FILTER, 1);
+        flt_store(game, &mut st, &ids, &stacks, black, respect);
+        return Some(st);
+    }
+    if let Some(rest) = flt.strip_prefix("create:attribute_filter#") {
+        let (mode, body) = rest.split_once('|').unwrap_or((rest, ""));
+        let entries: Vec<AttrEntry> = body
+            .split(ATT_US)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut p = s.splitn(3, ATT_RS);
+                AttrEntry {
+                    kind: p.next().unwrap_or("").to_string(),
+                    param: p.next().unwrap_or("").to_string(),
+                    inverted: p.next() == Some("1"),
+                }
+            })
+            .collect();
+        let mut st = stack_of(ATTR_FILTER, 1);
+        att_store(game, &mut st, mode.parse().unwrap_or(0), &entries);
+        return Some(st);
+    }
+    None
+}
+
+fn filter_swap(game: &mut Game<'_>, pos: [i32; 3], prev: &str, held: Option<&str>) {
+    if game.creative {
+        return;
+    }
+    if let Some(h) = held {
+        if h == FILTER || h == ATTR_FILTER {
+            game.consume_held();
+        }
+    }
+    if filter_is_item(prev) {
+        if let Some(st) = filter_stack_from(game, prev) {
+            let at = at_player(game, pos);
+            game.spawn_item(st, at, [0.0, 0.0, 0.0], 0);
+        }
+    }
+}
 
 fn give_item(game: &mut Game<'_>, pos: [i32; 3], item: &str) {
     let at = at_player(game, pos);
@@ -14880,18 +14953,22 @@ fn deployer_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>)
             .unwrap_or(false);
     if on_slot {
         let Some(item) = held_item else { return false };
+        let held_name = item.to_string();
         let item = held_filter(game, &item);
-        let cleared = game
+        let (cleared, old) = game
             .native_with_mod_block_entity(pos, move |e| {
-                if dep_filter(&e.nbt) == item {
+                let old = dep_filter(&e.nbt);
+                if old == item {
                     pair_store(&mut e.nbt, "dfi", &[]);
-                    true
+                    (true, old)
                 } else {
                     pair_store(&mut e.nbt, "dfi", &[(item.clone(), 1)]);
-                    false
+                    (false, old)
                 }
             })
-            .unwrap_or(false);
+            .unwrap_or((false, String::new()));
+        // the filter item goes into the slot (the one held) and the one that was in it comes back
+        filter_swap(game, pos, &old, if cleared { None } else { Some(&held_name) });
         game.native_block_entity_sync(pos);
         say(
             game,
@@ -15118,7 +15195,16 @@ fn deployer_submit(
                 DisplayContext::Fixed
             };
         }
-        game.native_draw_item(draw, &stack, context, None, pos[0] ^ pos[2]);
+        let drawn = game.native_draw_item(draw, &stack, context, None, pos[0] ^ pos[2]);
+        if draw.game_time % 100 == 0 {
+            log::info!(
+                "create: deployer at {pos:?} draws {item} x{count}: drawn {drawn}, display {display}, punch {punch}, offset {offset}"
+            );
+        }
+        if !drawn {
+            // the item has no model for that context: show it as a plain item
+            game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2]);
+        }
         draw.pop();
     }
     if speed == 0.0 {
@@ -18671,7 +18757,14 @@ pub fn placement(
             Kind::Crank | Kind::Handle => neg(look),
             Kind::Psi => neg(look),
             Kind::Bearing | Kind::Windmill => neg(look),
-            Kind::Drill => look,
+            // as in Create: towards the player, away from them when sneaking
+            Kind::Drill => {
+                if context.sneaking {
+                    look
+                } else {
+                    neg(look)
+                }
+            }
             Kind::Fan => {
                 if context.sneaking {
                     look
@@ -21510,13 +21603,19 @@ fn chute_click(game: &mut Game<'_>, pos: [i32; 3], smart: bool, held: Option<&st
     }
     match held {
         Some(item) => {
+            let held_id = item.to_string();
             let item = held_filter(game, item);
-            let _ = game.native_with_mod_block_entity(pos, move |e| {
-                e.nbt.insert(
-                    JavaString::from("flt"),
-                    Tag::String(JavaString::from(item.as_str())),
-                );
-            });
+            let old = game
+                .native_with_mod_block_entity(pos, move |e| {
+                    let old = get_text(&e.nbt, "flt");
+                    e.nbt.insert(
+                        JavaString::from("flt"),
+                        Tag::String(JavaString::from(item.as_str())),
+                    );
+                    old
+                })
+                .unwrap_or_default();
+            filter_swap(game, pos, &old, Some(&held_id));
             sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
             // the box sits on the side that was clicked
             if let Some(face) = click_face(game, pos) {
@@ -21975,14 +22074,16 @@ fn slot_highlight_fx(game: &mut Game<'_>) {
 
 // Takes the filter off a brass funnel or smart chute.
 fn filter_clear(game: &mut Game<'_>, pos: [i32; 3], what: &str) {
-    let had = game
+    let old = game
         .native_with_mod_block_entity(pos, |e| {
-            let had = !get_text(&e.nbt, "flt").is_empty();
+            let old = get_text(&e.nbt, "flt");
             e.nbt
                 .insert(JavaString::from("flt"), Tag::String(JavaString::from("")));
-            had
+            old
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let had = !old.is_empty();
+    filter_swap(game, pos, &old, None);
     sfx(game, "minecraft:block.iron_trapdoor.open", pos, 0.4, 1.6);
     game.native_block_entity_sync(pos);
     say(
@@ -26148,6 +26249,46 @@ fn aimed_block(game: &Game<'_>) -> Option<([i32; 3], [f64; 3])> {
     None
 }
 
+// The drill about to be placed on the face aimed at: it faces the way the player looks (Create: the nearest looking
+// direction), or away from a shaft end beside the spot.
+fn drill_preview(game: &Game<'_>, p: [i32; 3], look: [f64; 3]) {
+    let Some((face, _)) = aim_face_hit(game, p) else {
+        return;
+    };
+    let at = [p[0] + face[0], p[1] + face[1], p[2] + face[2]];
+    if !is_air_name(&game.native_block(at)) {
+        return;
+    }
+    let mut axis = 0;
+    for a in 1..3 {
+        if look[a].abs() > look[axis].abs() {
+            axis = a;
+        }
+    }
+    let mut facing = [0i32; 3];
+    // towards the player, away from them when sneaking
+    let away = sneaking(game);
+    facing[axis] = if (look[axis] < 0.0) == away { -1 } else { 1 };
+    if !away {
+        'seek: for a in 0..3 {
+            for s in [-1, 1] {
+                let mut d = [0; 3];
+                d[a] = s;
+                let nb = [at[0] + d[0], at[1] + d[1], at[2] + d[2]];
+                if let Some(n) = node_at(game, nb) {
+                    if n.has_end(neg(d)) {
+                        facing = neg(d);
+                        break 'seek;
+                    }
+                }
+            }
+        }
+    }
+    let name = dir_name(facing);
+    game.native_set_ghost(at, DRILL_BLOCK, &[("facing", name)]);
+    game.native_add_ghost_part("create:drill_head_part", &[("facing", name)]);
+}
+
 // A see-through copy of the next piece where it will go (native_visuals; the engine draws it).
 pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::NativeBlockRim>) {
     if sneaking(game) {
@@ -26160,6 +26301,10 @@ pub fn visuals(game: &Game<'_>, _rims: &mut Vec<crate::game::native_hooks::Nativ
         return;
     };
     let look = game.aim().map(|a| a.1).unwrap_or([0.0, 0.0, 1.0]);
+    if held == DRILL_BLOCK && helper_plan(game, p, &held, hit, look).is_none() {
+        drill_preview(game, p, look);
+        return;
+    }
     if let Some(plan) = helper_plan(game, p, &held, hit, look) {
         let props: Vec<(&str, &str)> = plan.props.iter().map(|(k, v)| (*k, v.as_str())).collect();
         // shafts and cogwheels have no model of their own: the part their block entity draws
@@ -29422,6 +29567,8 @@ pub fn inventory_tick(game: &mut Game<'_>, slot: i32, _selected: bool) {
     if slot != 103 {
         return;
     }
+    // what the host's menus saved goes into the stacks the server keeps, as soon as it can (once a tick)
+    saved_tick(game);
     let helmet = game
         .native_carried_stack(103)
         .map(|s| s.item.to_string())
@@ -31145,7 +31292,10 @@ enum Saved {
     Att(u8, Vec<AttrEntry>),
     Freq([String; 6]),
 }
-static SAVED: Mutex<Vec<(u128, i32, Saved)>> = Mutex::new(Vec::new());
+// (player, slot, data, fresh): fresh data is written once whatever the stack holds; after that it is written again
+// only into a stack of its kind that has lost its data (the engine's copy of the stack can be an older one, and moving the
+// item to another slot shows that), in its slot or, when it is gone from there, in the slot the item went to.
+static SAVED: Mutex<Vec<(u128, i32, Saved, bool)>> = Mutex::new(Vec::new());
 
 fn saved_push(uuid: u128, slot: i32, what: Saved) {
     if let Ok(mut g) = SAVED.lock() {
@@ -31157,8 +31307,77 @@ fn saved_push(uuid: u128, slot: i32, what: Saved) {
                     | (Saved::Freq(_), Saved::Freq(_))
             )
         };
-        g.retain(|(u, s, w)| !(*u == uuid && *s == slot && same(w, &what)));
-        g.push((uuid, slot, what));
+        g.retain(|(u, s, w, _)| !(*u == uuid && *s == slot && same(w, &what)));
+        g.push((uuid, slot, what, true));
+        let n = g.len();
+        if n > 24 {
+            g.drain(..n - 24);
+        }
+    }
+}
+
+// whether `st` is a stack of the kind `what` belongs to, and what it holds (None: another kind)
+fn saved_holds(game: &Game<'_>, what: &Saved, st: &ItemStack) -> Option<bool> {
+    match what {
+        Saved::Flt(..) if &*st.item == FILTER => {
+            let (items, black, respect) = flt_read(game, st);
+            Some(items.iter().any(|i| !i.is_empty()) || black || respect)
+        }
+        Saved::Att(..) if &*st.item == ATTR_FILTER => {
+            let (_, entries) = att_read(game, st);
+            Some(!entries.is_empty())
+        }
+        Saved::Freq(_) if &*st.item == CONTROLLER => {
+            Some(freq_list(game, st).iter().any(|f| !f.is_empty()))
+        }
+        _ => None,
+    }
+}
+
+fn saved_write(game: &mut Game<'_>, slot: i32, what: &Saved) -> bool {
+    let cur = if slot == -106 {
+        game.offhand.clone()
+    } else {
+        game.slot_mut(slot as usize).clone()
+    };
+    let Some(mut st) = cur else { return false };
+    if saved_holds(game, what, &st).is_none() {
+        return false;
+    }
+    match what {
+        Saved::Flt(items, stacks, black, respect) => {
+            flt_store(game, &mut st, items, stacks, *black, *respect)
+        }
+        Saved::Att(mode, entries) => att_store(game, &mut st, *mode, entries),
+        Saved::Freq(f) => freq_store(game, &mut st, f),
+    }
+    if slot == -106 {
+        game.offhand = Some(st);
+    } else {
+        *game.slot_mut(slot as usize) = Some(st);
+    }
+    log::info!("create: saved data written again into the acting player's stack in slot {slot}");
+    true
+}
+
+static SAVED_TICK_LOGGED: Mutex<bool> = Mutex::new(false);
+
+fn saved_tick(game: &mut Game<'_>) {
+    if game.native_acting_player().is_none() {
+        return;
+    }
+    if let Ok(mut l) = SAVED_TICK_LOGGED.lock() {
+        if !*l {
+            *l = true;
+            log::info!("create: inventory tick reaches the acting player: saved data is written there");
+        }
+    }
+    let fresh = SAVED
+        .lock()
+        .map(|g| g.iter().any(|e| e.3))
+        .unwrap_or(false);
+    if fresh || game.ticks % 10 == 0 {
+        saved_reapply(game);
     }
 }
 
@@ -31166,47 +31385,68 @@ fn saved_reapply(game: &mut Game<'_>) {
     let Some(pl) = game.native_acting_player() else {
         return;
     };
-    let mine: Vec<(u128, i32, Saved)> = match SAVED.lock() {
+    let mut list: Vec<(u128, i32, Saved, bool)> = match SAVED.lock() {
         Ok(mut g) => {
             if g.is_empty() {
                 return;
             }
-            let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|e| e.0 == pl.uuid);
-            *g = rest;
-            mine
+            std::mem::take(&mut *g)
         }
         Err(_) => return,
     };
-    for (_, slot, what) in mine {
+    let n = game.inventory.len().min(45);
+    for idx in 0..list.len() {
+        if list[idx].0 != pl.uuid {
+            continue;
+        }
+        let slot = list[idx].1;
         let cur = if slot == -106 {
             game.offhand.clone()
         } else {
             game.slot_mut(slot as usize).clone()
         };
-        let Some(mut st) = cur else { continue };
-        let done = match what {
-            Saved::Flt(items, stacks, black, respect) if &*st.item == FILTER => {
-                flt_store(game, &mut st, &items, &stacks, black, respect);
-                true
+        let here = cur.as_ref().and_then(|st| saved_holds(game, &list[idx].2, st));
+        match here {
+            Some(has_data) => {
+                if list[idx].3 || !has_data {
+                    let what = std::mem::replace(&mut list[idx].2, Saved::Freq(Default::default()));
+                    saved_write(game, slot, &what);
+                    list[idx].2 = what;
+                }
+                list[idx].3 = false;
             }
-            Saved::Att(mode, entries) if &*st.item == ATTR_FILTER => {
-                att_store(game, &mut st, mode, &entries);
-                true
+            None => {
+                // the item is not there any more: look for one of its kind that has lost its data
+                let taken: Vec<i32> = list.iter().map(|e| e.1).collect();
+                let mut found = None;
+                for t in 0..n {
+                    if taken.contains(&(t as i32)) {
+                        continue;
+                    }
+                    let st = game.slot_mut(t).clone();
+                    if let Some(st) = st {
+                        if saved_holds(game, &list[idx].2, &st) == Some(false) {
+                            found = Some(t as i32);
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = found {
+                    let what = std::mem::replace(&mut list[idx].2, Saved::Freq(Default::default()));
+                    if saved_write(game, t, &what) {
+                        list[idx].1 = t;
+                    }
+                    list[idx].2 = what;
+                    list[idx].3 = false;
+                }
             }
-            Saved::Freq(f) if &*st.item == CONTROLLER => {
-                freq_store(game, &mut st, &f);
-                true
-            }
-            _ => false,
-        };
-        if done {
-            if slot == -106 {
-                game.offhand = Some(st);
-            } else {
-                *game.slot_mut(slot as usize) = Some(st);
-            }
-            log::info!("create: saved data written again into the acting player's stack in slot {slot}");
         }
+    }
+    if let Ok(mut g) = SAVED.lock() {
+        // what was saved while this ran stays too
+        let mut added = std::mem::take(&mut *g);
+        list.append(&mut added);
+        *g = list;
     }
 }
 
