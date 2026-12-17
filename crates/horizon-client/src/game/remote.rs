@@ -5589,6 +5589,10 @@ impl Game<'_> {
             analog: None,
         }
         .with_stick(stick.filter(|_| playing));
+        // a native mod (the Create linked controller) takes the movement keys: nothing moves the player
+        if self.native_controls_locked {
+            keys = Keys::default();
+        }
         // On a server (not this game's own server thread), the stick moves as the keys it sets do
         // (`KeyboardInput.tick`: 8 directions, full speed). The server only hears those keys
         // (`ServerboundPlayerInputPacket`), and an anticheat that predicts from them pulls back
