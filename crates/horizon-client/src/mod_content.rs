@@ -693,7 +693,11 @@ impl<'a> Plan<'a> {
                 let shapes = if let Some(spec) = decl
                     .shapes
                     .as_ref()
-                    .filter(|s| !decl.state_properties.contains_key(&s.property))
+                    .filter(|s| {
+                        !s.property
+                            .split(',')
+                            .all(|p| decl.state_properties.contains_key(p))
+                    })
                 {
                     let Some(J::Arr(rows)) = facts.get("states") else {
                         unreachable!()
@@ -845,7 +849,12 @@ impl<'a> Plan<'a> {
                     wanted_sounds.push(s.clone());
                 }
                 let shape_values = match &decl.shapes {
-                    Some(spec) if decl.state_properties.contains_key(&spec.property) => {
+                    Some(spec)
+                        if spec
+                            .property
+                            .split(',')
+                            .all(|p| decl.state_properties.contains_key(p)) =>
+                    {
                         let mut by_value = BTreeMap::new();
                         for (value, boxes) in &spec.values {
                             let mut shape = VoxelShape::empty();
@@ -859,9 +868,8 @@ impl<'a> Plan<'a> {
                             by_value.insert(value.clone(), shape);
                         }
                         for combo in &combos {
-                            let known = combo
-                                .iter()
-                                .any(|(k, v)| *k == spec.property && by_value.contains_key(v));
+                            let known = shape_key(&spec.property, combo)
+                                .is_some_and(|k| by_value.contains_key(&k));
                             if !known {
                                 return Err(format!(
                                     "{}: no shape for a {} value",
@@ -1059,10 +1067,9 @@ impl<'a> Plan<'a> {
                     self.override_gameplay(b, &mut row);
                     let shape = match (&b.shapes, &b.shape_values) {
                         (Some(shapes), _) => Some(&shapes[t]),
-                        (None, Some((property, by_value))) => combo
-                            .iter()
-                            .find(|(k, _)| k == property)
-                            .and_then(|(_, v)| by_value.get(v)),
+                        (None, Some((property, by_value))) => {
+                            shape_key(property, combo).and_then(|k| by_value.get(&k))
+                        }
                         _ => None,
                     };
                     if let Some(shape) = shape {
@@ -1416,11 +1423,10 @@ impl<'a> Plan<'a> {
                 // One shape per value, shared by every state that has it.
                 let mut ids = BTreeMap::new();
                 for (n, (_, combo)) in block.state_combinations().enumerate() {
-                    let Some(value) = combo.iter().find(|(k, _)| k == property).map(|(_, v)| v)
-                    else {
+                    let Some(value) = shape_key(property, combo) else {
                         continue;
                     };
-                    let Some(shape) = by_value.get(value) else {
+                    let Some(shape) = by_value.get(&value) else {
                         continue;
                     };
                     let id = *ids.entry(value.clone()).or_insert_with(|| {
@@ -2466,3 +2472,13 @@ fn stamp(base: &Path, mods: &[ContentMod]) -> Result<String> {
 #[cfg(test)]
 #[path = "mod_content_tests.rs"]
 mod tests;
+
+/// The key of a state in a `shapes` table: the value of its property, or, when the table names several properties
+/// separated by commas, their values in that order separated by commas ("north,true").
+fn shape_key(property: &str, combo: &[(String, String)]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for name in property.split(',') {
+        parts.push(combo.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())?);
+    }
+    Some(parts.join(","))
+}
