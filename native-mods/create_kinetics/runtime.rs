@@ -2808,7 +2808,43 @@ fn with_count(s: &ItemStack, count: u32) -> ItemStack {
 }
 
 // storage_take with the stack's data: a belt's item and a container's slot keep theirs, the other storages give plain ids
+// The vaults of one block are one inventory in Java: a funnel on any of them reaches what all of them hold.
+fn vault_members(game: &Game<'_>, p: [i32; 3]) -> Vec<[i32; 3]> {
+    if game.native_block(p) != VAULT_BLOCK {
+        return vec![p];
+    }
+    let axis = game
+        .native_block_property(p, "axis")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let mut g = vault_group(game, p, &axis);
+    if g.len() > 1 {
+        g.retain(|c| *c != p);
+        g.insert(0, p);
+    }
+    g
+}
+
 fn storage_take(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    amount: u32,
+    face: Direction,
+    filter: &str,
+) -> Option<ItemStack> {
+    let members = vault_members(game, p);
+    if members.len() > 1 {
+        for m in members {
+            if let Some(st) = storage_take_one(game, m, amount, face, filter) {
+                return Some(st);
+            }
+        }
+        return None;
+    }
+    storage_take_one(game, p, amount, face, filter)
+}
+
+fn storage_take_one(
     game: &mut Game<'_>,
     p: [i32; 3],
     amount: u32,
@@ -2870,6 +2906,25 @@ fn storage_take(
 // Takes up to `amount` items of the first stack the storage at `p` lets go of (a basin gives up only
 // what it finished).
 fn storage_take_ids(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    amount: u32,
+    face: Direction,
+    filter: &str,
+) -> Option<(String, u32)> {
+    let members = vault_members(game, p);
+    if members.len() > 1 {
+        for m in members {
+            if let Some(r) = storage_take_ids_one(game, m, amount, face, filter) {
+                return Some(r);
+            }
+        }
+        return None;
+    }
+    storage_take_ids_one(game, p, amount, face, filter)
+}
+
+fn storage_take_ids_one(
     game: &mut Game<'_>,
     p: [i32; 3],
     amount: u32,
@@ -3264,6 +3319,30 @@ fn funnel_deliver_stack(
     drop_ok: bool,
     drop_at: Option<([f64; 3], [f64; 3])>,
 ) -> u32 {
+    let members = vault_members(game, p);
+    if members.len() > 1 {
+        let mut left = stack.count;
+        for m in members {
+            if left == 0 {
+                break;
+            }
+            let part = with_count(stack, left);
+            let got = funnel_deliver_one(game, m, &part, face, false, None);
+            left -= got.min(left);
+        }
+        return stack.count - left;
+    }
+    funnel_deliver_one(game, p, stack, face, drop_ok, drop_at)
+}
+
+fn funnel_deliver_one(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    stack: &ItemStack,
+    face: Direction,
+    drop_ok: bool,
+    drop_at: Option<([f64; 3], [f64; 3])>,
+) -> u32 {
     let item = stack.item.to_string();
     let count = stack.count;
     match funnel_storage(game, p) {
@@ -3526,7 +3605,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             // shoves it aside and it falls straight down
             let under_free = is_air(&game.native_block([pos[0], pos[1] - 1, pos[2]]));
             // with a floor under it the item is let go outside the mouth (inside the funnel's solid body it is shoved away)
-            let reach = if under_free { 0.12 } else { 0.62 };
+            let _ = under_free;
+            // (the middle of the open cell in front: clear of the funnel's solid body and of the wall beside it)
+            let reach = 1.0;
             let out = if facing[1] == 0 {
                 (
                     [
@@ -3534,11 +3615,8 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                         // the middle of the funnel, in the open half of its block (the closed half is solid), so it
                         // does not get shoved aside
                         f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * reach,
-                        if under_free {
-                            f64::from(pos[1]) - 0.2
-                        } else {
-                            f64::from(pos[1]) + 0.15
-                        },
+                        f64::from(pos[1]) + 0.25,
+
                         f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * reach,
                     ],
                     // it falls straight down, not out to the side
@@ -3548,7 +3626,7 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
                 (
                     [
                         f64::from(pos[0]) + 0.5,
-                        f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * 0.62,
+                        f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * 1.0,
                         f64::from(pos[2]) + 0.5,
                     ],
                     [0.0, 0.0, 0.0],
@@ -11478,7 +11556,19 @@ fn bearing_tick(
             }
             Err(why) => bearing_said(game, me, &("cannot assemble, ".to_string() + &why)),
         }
-    } else if run && speed == 0.0 && old != 0.0 {
+    } else if run && speed == 0.0 && {
+        // switched off normally, the blocks go back at once (to the nearest square angle). Stopped by a sequenced
+        // gearshift (turning it by an angle) it stands where it was stopped, and they go back only once it lies square,
+        // on a multiple of 90 degrees, where they can be put down exactly
+        let a = get_f32(nbt, "ang").rem_euclid(90.0);
+        a < 1.5 || a > 88.5 || (old != 0.0 && !seq_recent(game, pos))
+    } {
+        bearing_put_back(game, pos, nbt, me);
+    }
+}
+
+// The blocks of a bearing's contraption go back where they came from, at the angle it stands at (rounded to square).
+fn bearing_put_back(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) {
         let cb = get_text(nbt, "cb");
         let gl = get_text(nbt, "gl");
         let sp = get_text(nbt, "bsup");
@@ -11498,7 +11588,6 @@ fn bearing_tick(
             me,
             &("put down ".to_string() + &count.to_string() + " blocks"),
         );
-    }
 }
 
 // ---- standing on a contraption ----
@@ -14976,11 +15065,27 @@ fn deployer_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>)
             .map(|p| {
                 (0..3)
                     .filter(|a| *a != axis_of(face))
-                    .all(|a| (p[a] - 0.5).abs() <= 0.25)
+                    .all(|a| (p[a] - 0.5).abs() <= 0.32)
             })
             .unwrap_or(false);
     if on_slot {
-        let Some(item) = held_item else { return false };
+        let Some(item) = held_item else {
+            // an empty hand takes the filter back out of the slot
+            let old = game
+                .native_with_mod_block_entity(pos, |e| {
+                    let old = dep_filter(&e.nbt);
+                    pair_store(&mut e.nbt, "dfi", &[]);
+                    old
+                })
+                .unwrap_or_default();
+            if old.is_empty() {
+                return false;
+            }
+            filter_swap(game, pos, &old, None);
+            game.native_block_entity_sync(pos);
+            say(game, "Deployer: filter cleared");
+            return true;
+        };
         let held_name = item.to_string();
         let item = held_filter(game, &item);
         let (cleared, old) = game
@@ -18584,8 +18689,18 @@ pub fn placement(
         return;
     }
     if name == "create:item_hatch" {
-        // it turns to the player, wherever it is put
-        let facing = neg(nearest_looking(context.yaw, 0.0));
+        // ItemHatchBlock.getStateForPlacement: facing is the opposite of the clicked side (towards the block it is put on,
+        // so its front faces the player); put on a floor or ceiling it looks the way the player does
+        let normal = context.face.normal();
+        let facing = if normal[1] == 0 && normal != [0, 0, 0] {
+            neg(normal)
+        } else {
+            nearest_looking(context.yaw, 0.0)
+        };
+        log::info!(
+            "create: hatch placed: clicked face {normal:?}, yaw {}, facing {facing:?}",
+            context.yaw
+        );
         *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
         return;
     }
@@ -24694,6 +24809,20 @@ fn seq_run(
 }
 
 // One tick; `speed` is the input speed. Returns whether something the clients draw changed.
+// Sequenced gearshifts that ran a program lately (position, tick): a bearing that stops while one is near was
+// stopped by the sequence, and stays where the sequence left it.
+static SEQ_ACTIVE: Mutex<Vec<([i32; 3], i64)>> = Mutex::new(Vec::new());
+
+fn seq_recent(game: &Game<'_>, pos: [i32; 3]) -> bool {
+    let now = game.ticks as i64;
+    SEQ_ACTIVE.lock().map_or(false, |g| {
+        g.iter().any(|e| {
+            now - e.1 < 60
+                && (e.0[0] - pos[0]).abs() + (e.0[1] - pos[1]).abs() + (e.0[2] - pos[2]).abs() <= 64
+        })
+    })
+}
+
 fn seq_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
@@ -24756,7 +24885,13 @@ fn seq_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32) 
             }
         }
     }
-    let _ = cur;
+    if cur >= 0 {
+        if let Ok(mut g) = SEQ_ACTIVE.lock() {
+            let now = game.ticks as i64;
+            g.retain(|e| e.0 != pos && now - e.1 < 400);
+            g.push((pos, now));
+        }
+    }
     if get_f32(nbt, "sqm").to_bits() != before.to_bits() {
         changed = true;
     }
@@ -27482,6 +27617,27 @@ fn extras_click(
         *canceled = true;
         return true;
     }
+    if name == "create:mechanical_bearing" && held_s == Some("create:wrench") && !sneaking(game) {
+        // the wrench puts a stopped contraption's blocks back where they came from, at the nearest square angle
+        if let Some(me) = node_at(game, pos) {
+            let run = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "run", 0) == 1)
+                .unwrap_or(false);
+            let moving = game
+                .native_with_mod_block_entity(pos, |e| get_f32(&e.nbt, "speed") != 0.0)
+                .unwrap_or(false);
+            if run && !moving {
+                let mut nbt = game
+                    .native_with_mod_block_entity(pos, |e| e.nbt.clone())
+                    .unwrap_or_default();
+                bearing_put_back(game, pos, &mut nbt, &me);
+                let _ = game.native_with_mod_block_entity(pos, move |e| e.nbt = nbt);
+                game.native_block_entity_sync(pos);
+                *canceled = true;
+                return true;
+            }
+        }
+    }
     if name == "create:item_hatch" && held_s != Some("create:wrench") {
         // a stack in the hand goes into the container the hatch sits on
         if !sneaking(game) && held_s.is_some() {
@@ -28433,7 +28589,7 @@ fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         put_int(&mut entity.nbt, "ex", 1);
         vault_extend(game, pos);
     }
-    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(4)
+    if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[1]) + i64::from(pos[2])).rem_euclid(2)
         != 0
     {
         return;
@@ -28445,10 +28601,22 @@ fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         .native_block_property(pos, "axis")
         .map(|v| v.to_string())
         .unwrap_or_default();
+    // the vaults of one block share one inventory in Java; here each keeps its own, and stacks are passed on towards the
+    // emptier neighbours a few at a time so a funnel on any of them finds items
+    for _ in 0..4 {
+        if !vault_share(game, pos, entity, &axis) {
+            break;
+        }
+    }
+}
+
+// One stack from this vault to the emptiest joined neighbour that has room; false when nothing moved.
+fn vault_share(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, axis: &str) -> bool {
     let mine = entity.items.iter().filter(|s| s.is_some()).count();
     if mine == 0 {
-        return;
+        return false;
     }
+    let mut best: Option<(usize, [i32; 3])> = None;
     for d in DIRS.iter() {
         let q = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
         if game.native_block(q) != VAULT_BLOCK {
@@ -28486,56 +28654,60 @@ fn vault_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 e.items.iter().filter(|s| s.is_some()).count()
             })
             .unwrap_or(VAULT_SLOTS);
-        if mine <= theirs + 1 {
-            continue;
+        if mine > theirs && theirs < VAULT_SLOTS && best.map_or(true, |b| theirs < b.0) {
+            best = Some((theirs, q));
         }
-        let Some(from) = entity.items.iter().rposition(|s| s.is_some()) else {
-            return;
-        };
-        let Some(stack) = entity.items[from].clone() else {
-            return;
-        };
-        let had = stack.count;
-        let left = game
-            .native_with_mod_block_entity(q, move |e| {
-                let mut stack = stack;
-                for slot in e.items.iter_mut() {
-                    if let Some(have) = slot.as_mut() {
-                        if have.item == stack.item
-                            && have.damage == stack.damage
-                            && have.extra.is_none()
-                            && stack.extra.is_none()
-                            && have.count < 64
-                        {
-                            let put = (64 - have.count).min(stack.count);
-                            have.count += put;
-                            stack.count -= put;
-                            if stack.count == 0 {
-                                return 0;
-                            }
+    }
+    let Some((_, q)) = best else {
+        return false;
+    };
+    let Some(from) = entity.items.iter().rposition(|s| s.is_some()) else {
+        return false;
+    };
+    let Some(stack) = entity.items[from].clone() else {
+        return false;
+    };
+    let had = stack.count;
+    let left = game
+        .native_with_mod_block_entity(q, move |e| {
+            let mut stack = stack;
+            for slot in e.items.iter_mut() {
+                if let Some(have) = slot.as_mut() {
+                    if have.item == stack.item
+                        && have.damage == stack.damage
+                        && have.extra.is_none()
+                        && stack.extra.is_none()
+                        && have.count < 64
+                    {
+                        let put = (64 - have.count).min(stack.count);
+                        have.count += put;
+                        stack.count -= put;
+                        if stack.count == 0 {
+                            return 0;
                         }
                     }
                 }
-                for slot in e.items.iter_mut() {
-                    if slot.is_none() {
-                        *slot = Some(stack);
-                        return 0;
-                    }
-                }
-                stack.count
-            })
-            .unwrap_or(u32::MAX);
-        if left == 0 {
-            entity.items[from] = None;
-            return;
-        }
-        if left < had {
-            if let Some(s) = entity.items[from].as_mut() {
-                s.count = left;
             }
-            return;
-        }
+            for slot in e.items.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(stack);
+                    return 0;
+                }
+            }
+            stack.count
+        })
+        .unwrap_or(u32::MAX);
+    if left == 0 {
+        entity.items[from] = None;
+        return true;
     }
+    if left < had {
+        if let Some(s) = entity.items[from].as_mut() {
+            s.count = left;
+        }
+        return true;
+    }
+    false
 }
 
 // ==== round 3: contraption controls ====
@@ -29362,9 +29534,34 @@ fn cancel_move(game: &mut Game<'_>, lock: [f64; 3]) {
     }
     game.pad.state.left = Default::default();
     game.keys.remove(&K::ControlLeft);
-    // (the game itself ignores the movement keys while native_controls_locked is set, so nothing else has to be held
-    // still: a player carried by a contraption keeps going with it)
-    let _ = lock;
+    // (the game itself ignores the movement keys while native_controls_locked is set) and whatever still gets through is
+    // held at the spot it was switched on, except near a moving contraption, which has to be able to carry the player
+    if lock != [0.0; 3] && !near_contraption(game) {
+        if let Some(p) = game.player.as_mut() {
+            p.velocity.x = 0.0;
+            p.velocity.z = 0.0;
+            p.position.x = lock[0];
+            p.position.z = lock[2];
+        }
+    }
+}
+
+fn near_contraption(game: &Game<'_>) -> bool {
+    let Some(p) = game.player.as_ref() else {
+        return false;
+    };
+    let Ok(g) = SHOWN.lock() else {
+        return false;
+    };
+    let Some(map) = g.as_ref() else {
+        return false;
+    };
+    map.iter().any(|(b, s)| {
+        s.fresh > 0
+            && (f64::from(b[0]) - p.position.x).abs() < 14.0
+            && (f64::from(b[1]) - p.position.y).abs() < 14.0
+            && (f64::from(b[2]) - p.position.z).abs() < 14.0
+    })
 }
 
 fn ctrl_stop(game: &mut Game<'_>) {
