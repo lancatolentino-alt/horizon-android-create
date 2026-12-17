@@ -3606,30 +3606,27 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             let under_free = is_air(&game.native_block([pos[0], pos[1] - 1, pos[2]]));
             // with a floor under it the item is let go outside the mouth (inside the funnel's solid body it is shoved away)
             let _ = under_free;
-            // (the middle of the open cell in front: clear of the funnel's solid body and of the wall beside it)
-            let reach = 1.0;
+            // FunnelBlockEntity: the item appears 0.25 out of the middle of the block towards the opening and 0.05 above
+            // its floor (a vertical funnel: 0.15 above the middle for one facing up, which also throws it up at 0.25,
+            // and at the bottom edge for one facing down)
             let out = if facing[1] == 0 {
                 (
                     [
-                        // just outside the mouth, so it clears the funnel's own body and falls straight down
-                        // the middle of the funnel, in the open half of its block (the closed half is solid), so it
-                        // does not get shoved aside
-                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * reach,
-                        f64::from(pos[1]) + 0.25,
-
-                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * reach,
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.25,
+                        f64::from(pos[1]) + 0.05,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.25,
                     ],
-                    // it falls straight down, not out to the side
                     [0.0, 0.0, 0.0],
                 )
             } else {
+                let up = facing[1] > 0;
                 (
                     [
                         f64::from(pos[0]) + 0.5,
-                        f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * 1.0,
+                        f64::from(pos[1]) + 0.5 + f64::from(facing[1]) * if up { 0.15 } else { 0.5 },
                         f64::from(pos[2]) + 0.5,
                     ],
-                    [0.0, 0.0, 0.0],
+                    [0.0, if up { 0.25 } else { 0.0 }, 0.0],
                 )
             };
             // (onto a belt it is handed to the belt, never dropped beside it)
@@ -8708,9 +8705,15 @@ fn win_crack(game: &mut Game<'_>, id: i32, want: Option<([i32; 3], i32)>) {
 }
 
 fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound) {
-    if name == "create:mechanical_drill" || name == "create:mechanical_saw" {
+    if name == "create:mechanical_drill"
+        || name == "create:mechanical_saw"
+        || name == "create:mechanical_piston"
+        || name == "create:sticky_mechanical_piston"
+    {
         let bp = get_int(nbt, "bp", 0);
-        let running = get_f32(nbt, "speed").abs() >= 1.0;
+        let running = get_f32(nbt, "speed").abs() >= 1.0
+            || name == "create:mechanical_piston"
+            || name == "create:sticky_mechanical_piston";
         let want = if bp > 0 && running {
             Some((
                 [
@@ -8744,6 +8747,9 @@ fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound)
                 }
             })
             .collect();
+        if !list.is_empty() && game.ticks % 40 == 0 {
+            log::info!("create: bearing {pos:?} shows cracks {list:?} (window game)");
+        }
         for k in 0..8usize {
             let id = drill_id([pos[0], pos[1] + (k as i32) * 7919 + 3, pos[2]]);
             win_crack(game, id, list.get(k).copied());
@@ -11502,6 +11508,22 @@ fn bearing_toggle(game: &mut Game<'_>, pos: [i32; 3]) {
 
 // Each tick of a bearing: the angle adds up while it runs, and a mechanical bearing starts (when it
 // begins to turn) or stops (when it ends its turning) its contraption.
+fn bearing_assemble(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node) {
+    match bearing_collect(game, pos, me) {
+        Ok((list, sails)) => {
+            let carried = carried_set(pos, &list);
+            let gl = glue_boxes_encode(&glue_take(game, pos, &carried));
+            let bes = bearing_entities(game, pos, &list);
+            bearing_remove(game, pos, &list);
+            bearing_fill(nbt, &list, sails, &gl, bes);
+            game.native_block_entity_sync(pos);
+            sfx(game, "create:contraption_assemble", pos, 0.6, 1.0);
+            bearing_assembled(game, me, list.len(), sails);
+        }
+        Err(why) => bearing_said(game, me, &("cannot assemble, ".to_string() + &why)),
+    }
+}
+
 fn bearing_tick(
     game: &mut Game<'_>,
     pos: [i32; 3],
@@ -11542,26 +11564,17 @@ fn bearing_tick(
     if me.kind != Kind::Bearing {
         return;
     }
+    if run && speed != 0.0 && get_int(nbt, "man", 0) != 0 {
+        put_int(nbt, "man", 0);
+    }
     if !run && speed != 0.0 && old == 0.0 {
-        match bearing_collect(game, pos, me) {
-            Ok((list, sails)) => {
-                let carried = carried_set(pos, &list);
-                let gl = glue_boxes_encode(&glue_take(game, pos, &carried));
-                let bes = bearing_entities(game, pos, &list);
-                bearing_remove(game, pos, &list);
-                bearing_fill(nbt, &list, sails, &gl, bes);
-                game.native_block_entity_sync(pos);
-                sfx(game, "create:contraption_assemble", pos, 0.6, 1.0);
-                bearing_assembled(game, me, list.len(), sails);
-            }
-            Err(why) => bearing_said(game, me, &("cannot assemble, ".to_string() + &why)),
-        }
+        bearing_assemble(game, pos, nbt, me);
     } else if run && speed == 0.0 && {
         // switched off normally, the blocks go back at once (to the nearest square angle). Stopped by a sequenced
         // gearshift (turning it by an angle) it stands where it was stopped, and they go back only once it lies square,
         // on a multiple of 90 degrees, where they can be put down exactly
         let a = get_f32(nbt, "ang").rem_euclid(90.0);
-        a < 1.5 || a > 88.5 || (old != 0.0 && !seq_recent(game, pos))
+        get_int(nbt, "man", 0) == 0 && (a < 1.5 || a > 88.5 || (old != 0.0 && !seq_recent(game, pos)))
     } {
         bearing_put_back(game, pos, nbt, me);
     }
@@ -15060,14 +15073,7 @@ fn deployer_click(game: &mut Game<'_>, pos: [i32; 3], held_item: Option<String>)
         face != [0; 3] && axis_of(face) != axis_of(me.front) && axis_of(face) != me.chain_axis();
     // only the square of the filter slot (the middle of a side face) sets the filter; the rest of the block hands
     // the item to the hand, as in Create
-    let on_slot = side
-        && deployer_hit(game, pos)
-            .map(|p| {
-                (0..3)
-                    .filter(|a| *a != axis_of(face))
-                    .all(|a| (p[a] - 0.5).abs() <= 0.32)
-            })
-            .unwrap_or(false);
+    let on_slot = side && filter_box_hit(game, pos, "create:deployer");
     if on_slot {
         let Some(item) = held_item else {
             // an empty hand takes the filter back out of the slot
@@ -16827,7 +16833,11 @@ pub fn submit(
         arm_submit(game, pos, state, entity, draw);
         return;
     }
-    if block == SMART_CHUTE || block == "create:brass_funnel" || block == "create:brass_tunnel" {
+    if block == SMART_CHUTE
+        || block == "create:brass_funnel"
+        || block == "create:brass_tunnel"
+        || block == "create:deployer"
+    {
         slot_frame_submit(game, pos, block, draw);
     }
     if block == LINK_BLOCK {
@@ -18178,6 +18188,37 @@ fn bearing_submit(
                     game.native_draw_block(
                         draw,
                         "create:drill_head_part",
+                        &[("facing", face.1.as_str())],
+                    );
+                    draw.pop();
+                }
+            }
+        }
+        if m.name == HARVESTER_BLOCK && drive != 0.0 && !stalled {
+            if let Some(face) = m.props.iter().find(|(k, _)| k == "facing") {
+                if let Some(front) = parse_dir(&face.1) {
+                    // the wheel rolls on its way: 0.375 blocks of radius, turned by the distance its block travels
+                    let rad = {
+                        let mut q = 0.0f64;
+                        for a in 0..3 {
+                            if a != axis {
+                                q += f64::from(m.at[a]) * f64::from(m.at[a]);
+                            }
+                        }
+                        q.sqrt() + 0.5
+                    };
+                    let deg = (t * speed.abs() * 0.3 * rad / 0.375) % 360.0;
+                    let back = neg(front);
+                    let center = [
+                        0.5 + back[0] as f32 * 0.0625,
+                        0.375,
+                        0.5 + back[2] as f32 * 0.0625,
+                    ];
+                    draw.push();
+                    draw.rotate_about([front[2] as f32, 0.0, -front[0] as f32], deg as f32, center);
+                    game.native_draw_block(
+                        draw,
+                        "create:harvester_blade_part",
                         &[("facing", face.1.as_str())],
                     );
                     draw.pop();
@@ -22203,6 +22244,31 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
         });
     } else if name == LINK_BLOCK {
         out.extend(link_slots(game, pos));
+    } else if name == "create:deployer" {
+        // DeployerFilterSlot: one box on each side face that is neither the face nor the shaft of the deployer, set
+        // two sixteenths back from the middle of the face
+        if let Some(me) = node_at(game, pos) {
+            for a in 0..3 {
+                if a == axis_of(me.front) || a == me.chain_axis() {
+                    continue;
+                }
+                for s in [-1, 1] {
+                    let mut n = [0i32; 3];
+                    n[a] = s;
+                    out.push(FilterSlot {
+                        center: at(
+                            0.5 + f64::from(n[0]) * 0.5 - f64::from(me.front[0]) * 0.125,
+                            0.5 + f64::from(n[1]) * 0.5 - f64::from(me.front[1]) * 0.125,
+                            0.5 + f64::from(n[2]) * 0.5 - f64::from(me.front[2]) * 0.125,
+                        ),
+                        normal: n,
+                        top: false,
+                        key: 0,
+                        half: SLOT_HALF,
+                    });
+                }
+            }
+        }
     }
     out
 }
@@ -25619,6 +25685,176 @@ fn piston_release(game: &mut Game<'_>, pos: [i32; 3], dir: Option<[i32; 3]>) {
     });
 }
 
+// ---- drills and saws on a piston: what stands in front of one that faces the way the piston goes is worn away ----
+
+// Like piston_collect with push on, but a cell that is in the way does not refuse: it is listed with the block that
+// would push into it.
+fn piston_collect_loose(
+    game: &mut Game<'_>,
+    start: [i32; 3],
+    dir: [i32; 3],
+) -> Vec<([i32; 3], String)> {
+    let boxes = glue_boxes_here(game);
+    let mut found: Vec<([i32; 3], String)> = Vec::new();
+    let mut seen: HashSet<[i32; 3]> = HashSet::new();
+    let mut queue: Vec<[i32; 3]> = vec![start];
+    seen.insert(start);
+    let mut i = 0;
+    while i < queue.len() && found.len() < BEARING_MAX_BLOCKS {
+        let p = queue[i];
+        i += 1;
+        let Some(name) = movable_name(game, p) else {
+            continue;
+        };
+        if name == PISTON_HEAD || name == PISTON_POLE {
+            continue;
+        }
+        found.push((p, name));
+        let mut next: Vec<[i32; 3]> = vec![add3(p, dir)];
+        for a in 0..3 {
+            for d in [-1, 1] {
+                let mut q = p;
+                q[a] += d;
+                if glued(&boxes, p, q) {
+                    next.push(q);
+                }
+            }
+        }
+        for q in next {
+            if !seen.contains(&q) && movable_name(game, q).is_some() {
+                seen.insert(q);
+                queue.push(q);
+            }
+        }
+    }
+    found
+}
+
+// The block a piston's drill or saw is wearing away this tick, if one stands in front of one (`front` is the cell
+// in front of the head, `carried` whether the blocks are out of the world with the head). True while it digs.
+fn piston_dig(
+    game: &mut Game<'_>,
+    pos: [i32; 3],
+    nbt: &mut Compound,
+    dir: [i32; 3],
+    front: [i32; 3],
+    speed: f32,
+    rate: f32,
+) -> bool {
+    let mut members: Vec<([i32; 3], String, [i32; 3])> = Vec::new();
+    if piston_has_pc(nbt) {
+        if get_int(nbt, "pcd", 0) > 0 {
+            let k = get_int(nbt, "pcs", 0);
+            for m in moved_decode(&get_text(nbt, "pcb")) {
+                let f = m
+                    .props
+                    .iter()
+                    .find(|(a, _)| a == "facing")
+                    .and_then(|(_, v)| parse_dir(v))
+                    .unwrap_or([0; 3]);
+                members.push((
+                    [
+                        pos[0] + m.at[0] + dir[0] * k,
+                        pos[1] + m.at[1] + dir[1] * k,
+                        pos[2] + m.at[2] + dir[2] * k,
+                    ],
+                    m.name,
+                    f,
+                ));
+            }
+        }
+    } else {
+        for (p, name) in piston_collect_loose(game, front, dir) {
+            let f = game
+                .native_block_property(p, "facing")
+                .and_then(|v| parse_dir(&v))
+                .unwrap_or([0; 3]);
+            members.push((p, name, f));
+        }
+    }
+    let cells: HashSet<[i32; 3]> = members.iter().map(|m| m.0).collect();
+    let mut target: Option<([i32; 3], bool)> = None;
+    for (p, name, f) in members.iter() {
+        let saw = name == SAW_BLOCK;
+        if (name != DRILL_BLOCK && !saw) || *f != dir {
+            continue;
+        }
+        let q = add3(*p, dir);
+        if !cells.contains(&q) && !piston_free(game, q) && actor_can_break(game, q, saw) {
+            target = Some((q, saw));
+            break;
+        }
+    }
+    let id = drill_id([pos[0], pos[1] + 7919, pos[2]]);
+    let Some((q, saw)) = target else {
+        if get_int(nbt, "bp", 0) > 0 {
+            let old = [
+                get_int(nbt, "bx", pos[0]),
+                get_int(nbt, "by", pos[1]),
+                get_int(nbt, "bz", pos[2]),
+            ];
+            game.destroy_block_progress(id, old, -1);
+            put_int(nbt, "bp", 0);
+            put_int(nbt, "bt", 0);
+            game.native_block_entity_sync(pos);
+        }
+        return false;
+    };
+    let same = get_int(nbt, "bx", i32::MIN) == q[0]
+        && get_int(nbt, "by", i32::MIN) == q[1]
+        && get_int(nbt, "bz", i32::MIN) == q[2];
+    if !same {
+        put_int(nbt, "bx", q[0]);
+        put_int(nbt, "by", q[1]);
+        put_int(nbt, "bz", q[2]);
+        put_int(nbt, "bp", 0);
+        put_int(nbt, "bt", 0);
+    }
+    let wait = get_int(nbt, "bt", 0);
+    if wait > 0 {
+        put_int(nbt, "bt", wait - 1);
+        let stage = get_int(nbt, "bp", 0);
+        if stage > 0 {
+            game.destroy_block_progress(id, q, stage.clamp(1, 10) - 1);
+        }
+        return true;
+    }
+    let state = game.world.block(q[0], q[1], q[2]);
+    let facts = game.res.facts().get(state).clone();
+    let hardness = if saw {
+        facts.hardness.max(0.05)
+    } else {
+        facts.hardness.max(0.05)
+    };
+    let break_speed = if saw {
+        (speed.abs() / 100.0).clamp(1.0 / 128.0, 16.0)
+    } else {
+        actor_break_speed(f64::from(rate.abs()))
+    };
+    let stage = get_int(nbt, "bp", 0);
+    let step = ((break_speed / hardness) as i32).clamp(1, (10 - stage).max(1));
+    let stage = stage + step;
+    let heard = [
+        f64::from(q[0]) + 0.5,
+        f64::from(q[1]) + 0.5,
+        f64::from(q[2]) + 0.5,
+    ];
+    let _ = game.native_play_local_sound(&facts.sounds.hit.to_string(), heard, 0.25, 1.0, 0);
+    if stage >= 10 {
+        game.destroy_block_progress(id, q, -1);
+        actor_destroy(game, q, &mut Compound::new(), &[], false, true);
+        put_int(nbt, "bp", 0);
+        put_int(nbt, "bt", 0);
+    } else {
+        put_int(nbt, "bp", stage);
+        let w = (hardness / break_speed) as i32;
+        put_int(nbt, "bt", if saw { w.max(2) } else { w });
+        game.destroy_block_progress(id, q, stage.clamp(1, 10) - 1);
+    }
+    game.native_block_entity_sync(pos);
+    true
+}
+
 fn piston_tick(
     game: &mut Game<'_>,
     pos: [i32; 3],
@@ -25692,6 +25928,17 @@ fn piston_tick(
         // the whole chain of poles: those behind and those already out in front
         let range = piston_range(game, pos, dir) + ext;
         prog += rate;
+        // a drill or saw in the way of the head: it wears the block ahead away first, the head waits
+        if rate > 0.0 && pack_ok && ext < range {
+            let carried = piston_has_pc(nbt) && get_int(nbt, "pcd", 0) > 0;
+            if (carried && prog >= 0.5) || (!carried && prog > 0.0) {
+                let front = pcell(pos, dir, ext + 1);
+                if piston_dig(game, pos, nbt, dir, front, speed, rate) {
+                    prog = if carried { prog.min(0.98) } else { 0.0 };
+                    changed = true;
+                }
+            }
+        }
         if prog >= 1.0 {
             // the head is over the next whole block: blocks it was pushing are set down one on, blocks it was
             // pulling go back where they were
@@ -26555,6 +26802,7 @@ fn drill_preview(game: &Game<'_>, p: [i32; 3], look: [f64; 3]) {
     // towards the player, away from them when sneaking
     let away = sneaking(game);
     facing[axis] = if (look[axis] < 0.0) == away { -1 } else { 1 };
+    let mut found = false;
     if !away {
         'seek: for a in 0..3 {
             for s in [-1, 1] {
@@ -26564,11 +26812,16 @@ fn drill_preview(game: &Game<'_>, p: [i32; 3], look: [f64; 3]) {
                 if let Some(n) = node_at(game, nb) {
                     if n.has_end(neg(d)) {
                         facing = neg(d);
+                        found = true;
                         break 'seek;
                     }
                 }
             }
         }
+    }
+    if !found {
+        // Create shows no ghost for a drill put anywhere: only where a shaft end shows which way it goes
+        return;
     }
     let name = dir_name(facing);
     game.native_set_ghost(at, DRILL_BLOCK, &[("facing", name)]);
@@ -27617,6 +27870,30 @@ fn extras_click(
         *canceled = true;
         return true;
     }
+    if name == "create:mechanical_bearing" && held_s.is_none() && !sneaking(game) {
+        // an empty hand toggles the bearing, as in Create: running puts the blocks back, otherwise it assembles
+        if let Some(me) = node_at(game, pos) {
+            let run = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "run", 0) == 1)
+                .unwrap_or(false);
+            let mut nbt = game
+                .native_with_mod_block_entity(pos, |e| e.nbt.clone())
+                .unwrap_or_default();
+            if run {
+                bearing_put_back(game, pos, &mut nbt, &me);
+            } else {
+                put_int(&mut nbt, "man", 1);
+                bearing_assemble(game, pos, &mut nbt, &me);
+                if get_int(&nbt, "run", 0) != 1 {
+                    put_int(&mut nbt, "man", 0);
+                }
+            }
+            let _ = game.native_with_mod_block_entity(pos, move |e| e.nbt = nbt);
+            game.native_block_entity_sync(pos);
+            *canceled = true;
+            return true;
+        }
+    }
     if name == "create:mechanical_bearing" && held_s == Some("create:wrench") && !sneaking(game) {
         // the wrench puts a stopped contraption's blocks back where they came from, at the nearest square angle
         if let Some(me) = node_at(game, pos) {
@@ -28075,10 +28352,7 @@ fn ctrl_submit(
         );
         draw.pop();
     }
-    // (a still picture is kept only without the bracket: a kept one was made before the cogwheel was put on top)
-    if speed == 0.0 && !bracket {
-        draw.keep();
-    }
+    // (never kept: a kept picture made before the cogwheel was put on top would hide the bracket until the shaft turns)
 }
 
 // The creative fluid tank: its fluid fills it to the top.
@@ -29807,6 +30081,17 @@ fn ctrl_tick(game: &mut Game<'_>) {
                         let mut list = freq_list(game, &s);
                         list[i] = key;
                         hand_set_freq(game, off, &list);
+                        // the stack the server holds gets it too (the screen reads that one)
+                        if let Some(pl) = game
+                            .native_acting_player()
+                            .or_else(|| game.native_host_player())
+                        {
+                            let at = if off { -106 } else { game.selected as i32 };
+                            if let Ok(mut p) = FPENDING.lock() {
+                                p.retain(|(u, sl, _)| !(*u == pl.uuid && *sl == at));
+                                p.push((pl.uuid, at, list.clone()));
+                            }
+                        }
                         c.freq = list;
                     }
                 }
