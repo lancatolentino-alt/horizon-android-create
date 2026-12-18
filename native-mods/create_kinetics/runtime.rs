@@ -25598,7 +25598,7 @@ fn piston_collect(
         if found.len() >= BEARING_MAX_BLOCKS {
             return Err(());
         }
-        found.push((p, name));
+        found.push((p, name.clone()));
         let mut next: Vec<([i32; 3], bool)> = Vec::new();
         if push {
             // a drill or saw facing the way of the push wears away what is ahead of it instead of pushing it; what
@@ -25933,7 +25933,7 @@ fn piston_collect_loose(
         if name == PISTON_HEAD || name == PISTON_POLE {
             continue;
         }
-        found.push((p, name));
+        found.push((p, name.clone()));
         let tool_ahead = (name == DRILL_BLOCK || name == SAW_BLOCK)
             && game
                 .native_block_property(p, "facing")
