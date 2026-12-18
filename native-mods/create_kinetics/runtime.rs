@@ -3673,7 +3673,7 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             }
         }
         // with a filter and a count set it takes exactly that many, and waits until the inventory holds them
-        let exact = brass && !filter.is_empty();
+        let exact = brass && (!filter.is_empty() || get_int(nbt, "cnt", -1) >= 0);
         let taken_now = if exact {
             storage_take_exact(game, attached, amount, direction_of(facing), &filter)
         } else {
@@ -3695,9 +3695,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             let out = if facing[1] == 0 {
                 (
                     [
-                        f64::from(pos[0]) + 0.5,
-                        f64::from(pos[1]) + 0.25,
-                        f64::from(pos[2]) + 0.5,
+                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.25,
+                        f64::from(pos[1]) + 0.05,
+                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.25,
                     ],
                     [0.0, 0.0, 0.0],
                 )
@@ -6174,7 +6174,7 @@ const VALVE: &str = "create:fluid_valve";
 const TANK_CAP: i32 = 8000;
 const SPOUT_CAP: i32 = 1000;
 const BASIN_CAP: i32 = 2000;
-const PUMP_CAP: i32 = 2000;
+const PUMP_CAP: i32 = 8000;
 const BUCKET: i32 = 1000;
 const DRAIN: &str = "create:item_drain";
 const GLASS: &str = "create:glass_fluid_pipe";
@@ -6586,7 +6586,8 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                     stack.push((q, d));
                 }
             }
-            BASIN_BLOCK => {}
+            // the basin is a fluid port on every side and holds fluid (pool_of)
+            BASIN_BLOCK => ends.tanks.push(q),
             DRAIN => {
                 if d != [0, -1, 0] {
                     ends.tanks.push(q);
@@ -6983,7 +6984,7 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(2) != 0 {
         return;
     }
-    let rate = ((rpm * 4.0) as i32).clamp(4, BUCKET);
+    let rate = ((rpm * 16.0) as i32).clamp(8, 4 * BUCKET);
     let flow = pump_flow(me.front, speed);
     let outs = walk(game, pos, flow);
     let ins = walk(game, pos, neg(flow));
@@ -7024,7 +7025,7 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     }
     // draw in a source block from an open end at the back, paced by the speed
     let pace = ((BUCKET / rate).max(1)) as i64;
-    if PUMP_CAP - amt >= BUCKET && (game.ticks as i64 / 2).rem_euclid(pace) == 0 {
+    if PUMP_CAP - amt >= BUCKET && (amt == 0 || (game.ticks as i64 / 2).rem_euclid(pace) == 0) {
         let dim = game.dim.id().to_string();
         for c in ins.worlds.iter() {
             if out_cells.contains(c) {
@@ -7128,7 +7129,17 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             }
             None => (String::new(), -1),
         };
-        if ba > 0 || amt > 0 {
+        if ba > 0 || amt > 0 || !ins.worlds.is_empty() {
+            let mut cells = String::new();
+            for c in ins.worlds.iter() {
+                cells += &format!(
+                    " [{} {:?} level {:?} source {:?}]",
+                    game.native_block(*c),
+                    c,
+                    game.native_block_property(*c, "level").map(|v| v.to_string()),
+                    world_source(game, *c)
+                );
+            }
             let line = "Create pump: not moving. back tank '".to_string()
                 + &bf
                 + "' "
@@ -7145,7 +7156,8 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
                 + &ins.tanks.len().to_string()
                 + " tanks, "
                 + &ins.worlds.len().to_string()
-                + " open";
+                + " open"
+                + &cells;
             say(game, &line);
         }
     }
@@ -10708,7 +10720,6 @@ fn glue_flash(b: GlueBox) {
     }
 }
 
-#[allow(dead_code)]
 fn glue_dust(game: &mut Game<'_>, rgb: [f32; 3], scale: f32, at: [f64; 3]) {
     use horizon_client::particles::ParticleOptions;
     game.particles.add_with(
@@ -10937,6 +10948,7 @@ fn glue_fx(game: &mut Game<'_>) {
 // The belt connector in hand, as Create shows it: the shaft that was clicked first is outlined, and while the
 // crosshair is on another shaft the whole belt that would be made is outlined, green when it can be made and
 // red when it cannot (not on one axis, too far, or something in the way). Same line style as the glue.
+#[allow(dead_code)]
 const BELT_FAIL: [f32; 3] = [0.620, 0.169, 0.169];
 
 fn belt_preview_fx(game: &mut Game<'_>) {
@@ -10964,30 +10976,32 @@ fn belt_preview_fx(game: &mut Game<'_>) {
         }
         t += 0.05;
     }
-    let mut budget = 160;
-    if let Some(a) = first {
-        glue_outline(
-            game,
-            &GlueBox::new(a, a),
-            GLUE_HIGHLIGHT,
-            0.55,
-            tick,
-            &mut budget,
-        );
-    }
-    let Some(pos) = aimed else { return };
-    let Some((axis, _)) = connector_axis(game, pos) else {
+    // BeltConnectorHandler: nothing is outlined; green dust is let loose now and then around the shaft that was
+    // clicked first, and between it and the shaft looked at a trail of dust (a point every sixteenth of a block, one
+    // in ten shown), green where the belt can be made and red where it cannot
+    let Some(a) = first else { return };
+    let mix = |i: i32| -> i32 {
+        ((i as u32).wrapping_mul(2_654_435_761) ^ (tick as u32).wrapping_mul(40_503) ^ 0x9E37_79B9)
+            .wrapping_mul(2_246_822_519)
+            .rotate_left(13) as i32
+    };
+    let Some(pos) = aimed else {
+        if mix(1).rem_euclid(50) == 0 {
+            let o = |k: i32| f64::from(mix(k).rem_euclid(1000)) / 1000.0 * 0.5 - 0.25;
+            glue_dust(
+                game,
+                [0.3, 0.9, 0.5],
+                1.0,
+                [
+                    f64::from(a[0]) + 0.5 + o(2),
+                    f64::from(a[1]) + 0.5 + o(3),
+                    f64::from(a[2]) + 0.5 + o(4),
+                ],
+            );
+        }
         return;
     };
-    let Some(a) = first else {
-        glue_outline(
-            game,
-            &GlueBox::new(pos, pos),
-            GLUE_PASSIVE,
-            0.45,
-            tick,
-            &mut budget,
-        );
+    let Some((axis, _)) = connector_axis(game, pos) else {
         return;
     };
     if a == pos {
@@ -11020,28 +11034,31 @@ fn belt_preview_fx(game: &mut Game<'_>) {
             }
         }
     }
-    let rgb = if ok { GLUE_HIGHLIGHT } else { BELT_FAIL };
-    glue_outline(game, &GlueBox::new(a, pos), rgb, 0.55, tick, &mut budget);
-    // the line along the belt, from shaft to shaft
-    let c = [
-        f64::from(a[0]) + 0.5,
-        f64::from(a[1]) + 0.5,
-        f64::from(a[2]) + 0.5,
+    let rgb = if ok { [0.3, 0.9, 0.5] } else { [0.9, 0.3, 0.5] };
+    let dv = [
+        f64::from(delta[0].signum()),
+        f64::from(delta[1].signum()),
+        f64::from(delta[2].signum()),
     ];
-    let e = [
-        f64::from(pos[0]) + 0.5,
-        f64::from(pos[1]) + 0.5,
-        f64::from(pos[2]) + 0.5,
-    ];
-    glue_line(
-        game,
-        c,
-        e,
-        if ok { GLUE_LINK } else { BELT_FAIL },
-        0.45,
-        tick,
-        &mut budget,
-    );
+    let total = delta.iter().map(|v| v.abs()).max().unwrap_or(0) as f32;
+    let mut s = 0.0f32;
+    let mut i = 0;
+    while s < total {
+        i += 1;
+        if mix(10 + i).rem_euclid(10) == 0 {
+            glue_dust(
+                game,
+                rgb,
+                1.0,
+                [
+                    f64::from(a[0]) + dv[0] * f64::from(s) + 0.5,
+                    f64::from(a[1]) + dv[1] * f64::from(s) + 0.5,
+                    f64::from(a[2]) + dv[2] * f64::from(s) + 0.5,
+                ],
+            );
+        }
+        s += 0.0625;
+    }
 }
 
 fn with_glue<R>(game: &Game<'_>, f: impl FnOnce(&mut GlueStore) -> R) -> Option<R> {
@@ -15454,23 +15471,7 @@ fn deployer_submit(
         }
         draw.pop();
     }
-    // a kept picture would freeze the slot frame (it follows the crosshair): while the frame is up, and for the one
-    // picture after it goes, nothing is kept
-    let aimed = filter_slot_aimed(game, pos, "create:deployer").is_some();
-    let framed = DEPLOYER_FRAMED
-        .lock()
-        .map(|mut g| {
-            let set = g.get_or_insert_with(HashSet::new);
-            let was = set.remove(&pos);
-            if aimed {
-                set.insert(pos);
-            }
-            was
-        })
-        .unwrap_or(false);
-    if speed == 0.0 && !aimed && !framed {
-        draw.keep();
-    }
+    // (no `keep` here: a kept picture is not asked for again, so the slot frame that follows the crosshair never showed)
 }
 
 static DEPLOYER_FRAMED: Mutex<Option<HashSet<[i32; 3]>>> = Mutex::new(None);
@@ -17743,6 +17744,7 @@ pub fn submit(
         return;
     }
     if block == "create:mechanical_piston" || block == "create:sticky_mechanical_piston" {
+        fx_register(pos, &entity.nbt);
         let Some(value) = game.native_block_state_property(state, "facing") else {
             return;
         };
@@ -17874,7 +17876,18 @@ pub fn submit(
                         m.at[1] as f32 + d[1] * off,
                         m.at[2] as f32 + d[2] * off,
                     ]);
-                    game.native_draw_block(draw, &m.name, &props);
+                    let body = if m.name == HARVESTER_BLOCK {
+                        "create:harvester_body_part"
+                    } else {
+                        m.name.as_str()
+                    };
+                    game.native_draw_block(draw, body, &props);
+                    let drive = if get_int(&entity.nbt, "pmv", 0) == 1 {
+                        speed
+                    } else {
+                        0.0
+                    };
+                    draw_actor_parts(game, draw, &m.name, &m.props, drive);
                     draw.pop();
                 }
             }
@@ -18144,6 +18157,8 @@ fn bearing_submit(
     entity: &ModBlockEntity,
     draw: &mut BlockEntityDraw,
 ) {
+    // the window game shows the cracks (and takes them away) from what this drawing hands over
+    fx_register(pos, &entity.nbt);
     let Some(value) = game.native_block_state_property(state, "facing") else {
         return;
     };
@@ -18401,6 +18416,73 @@ fn bearing_submit(
     }
     if drive == 0.0 && crk.is_empty() {
         draw.keep();
+    }
+}
+
+// The moving parts of a drill, saw or harvester carried by a piston: the bit, the blade, the wheel. They spin while
+// `drive` (rpm) is not 0, and stand still otherwise.
+fn draw_actor_parts(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    name: &str,
+    props: &[(String, String)],
+    drive: f64,
+) {
+    let t = draw.game_time as f64 + f64::from(draw.partial);
+    let prop = |k: &str, d: &str| -> String {
+        props
+            .iter()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| d.to_string())
+    };
+    if name == SAW_BLOCK {
+        let mode = if drive > 0.5 {
+            "active"
+        } else if drive < -0.5 {
+            "reversed"
+        } else {
+            "inactive"
+        };
+        let first = prop("axis_along_first", "false");
+        let flipped = prop("flipped", "false");
+        let face = prop("facing", "north");
+        game.native_draw_block(
+            draw,
+            "create:saw_blade_part",
+            &[
+                ("axis_along_first", first.as_str()),
+                ("facing", face.as_str()),
+                ("flipped", flipped.as_str()),
+                ("mode", mode),
+            ],
+        );
+    } else if name == DRILL_BLOCK {
+        let face = prop("facing", "north");
+        if let Some(front) = parse_dir(&face) {
+            let mut about = [0.0f32; 3];
+            about[axis_of(front)] = 1.0;
+            draw.push();
+            let deg = if drive != 0.0 {
+                (drive * 0.3 * t) % 360.0
+            } else {
+                0.0
+            };
+            draw.rotate_about(about, deg as f32, [0.5, 0.5, 0.5]);
+            game.native_draw_block(draw, "create:drill_head_part", &[("facing", face.as_str())]);
+            draw.pop();
+        }
+    } else if name == HARVESTER_BLOCK {
+        let face = prop("facing", "north");
+        if let Some(front) = parse_dir(&face) {
+            let deg = if drive != 0.0 { (drive * 0.3 * t) % 360.0 } else { 0.0 };
+            let back = neg(front);
+            let center = [0.5 + back[0] as f32 * 0.0625, 0.375, 0.5 + back[2] as f32 * 0.0625];
+            draw.push();
+            draw.rotate_about([front[2] as f32, 0.0, -front[0] as f32], deg as f32, center);
+            game.native_draw_block(draw, "create:harvester_blade_part", &[("facing", face.as_str())]);
+            draw.pop();
+        }
     }
 }
 
@@ -25519,7 +25601,22 @@ fn piston_collect(
         found.push((p, name));
         let mut next: Vec<([i32; 3], bool)> = Vec::new();
         if push {
-            next.push((add3(p, dir), true));
+            // a drill or saw facing the way of the push wears away what is ahead of it instead of pushing it; what
+            // it cannot wear away stops the piston
+            let ahead = add3(p, dir);
+            let tool = name == DRILL_BLOCK || name == SAW_BLOCK;
+            let faces = tool
+                && game
+                    .native_block_property(p, "facing")
+                    .and_then(|v| parse_dir(&v))
+                    == Some(dir);
+            if faces && !piston_free(game, ahead) && !found.iter().any(|f| f.0 == ahead) {
+                if !actor_can_break(game, ahead, name == SAW_BLOCK) {
+                    return Err(());
+                }
+            } else {
+                next.push((ahead, true));
+            }
         }
         for a in 0..3 {
             for d in [-1, 1] {
@@ -25837,7 +25934,16 @@ fn piston_collect_loose(
             continue;
         }
         found.push((p, name));
-        let mut next: Vec<[i32; 3]> = vec![add3(p, dir)];
+        let tool_ahead = (name == DRILL_BLOCK || name == SAW_BLOCK)
+            && game
+                .native_block_property(p, "facing")
+                .and_then(|v| parse_dir(&v))
+                == Some(dir);
+        let mut next: Vec<[i32; 3]> = if tool_ahead {
+            Vec::new()
+        } else {
+            vec![add3(p, dir)]
+        };
         for a in 0..3 {
             for d in [-1, 1] {
                 let mut q = p;
