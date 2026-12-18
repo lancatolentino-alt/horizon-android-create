@@ -8,11 +8,20 @@ use glam::{DVec3, Mat4};
 use horizon_client::{block_entity_render::vertex_light, mesher::Vertex};
 use horizon_world::registry::BlockStateId;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 type Ghost = ([i32; 3], Vec<BlockStateId>);
 
 static LOGGED: Mutex<Option<([i32; 3], Vec<BlockStateId>)>> = Mutex::new(None);
 static GHOST: Mutex<Option<Ghost>> = Mutex::new(None);
+
+/// A solid straight stick (the outline of a glue box): from, to, rgb, width, shown until.
+type Line = ([f64; 3], [f64; 3], [f32; 3], f32, Instant);
+static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
+
+/// How long a stick stays after it was last asked for: a little over two ticks, so a mod that asks every tick
+/// shows it steadily.
+const LINE_LIFE: Duration = Duration::from_millis(140);
 
 /// How solid the copy is, 0 to 255.
 const GHOST_ALPHA: u32 = 120;
@@ -71,8 +80,66 @@ impl Game<'_> {
         false
     }
 
+    /// A solid stick along one axis from `from` to `to`, `width` thick, in colour `rgb` (0 to 1). Ask again every
+    /// tick to keep it on show; it goes by itself shortly after the asking stops.
+    pub(super) fn native_add_line(&self, from: [f64; 3], to: [f64; 3], rgb: [f32; 3], width: f32) {
+        if let Ok(mut l) = LINES.lock() {
+            let now = Instant::now();
+            l.retain(|e| e.4 > now);
+            if let Some(e) = l.iter_mut().find(|e| e.0 == from && e.1 == to && e.2 == rgb) {
+                e.4 = now + LINE_LIFE;
+                return;
+            }
+            if l.len() < 600 {
+                l.push((from, to, rgb, width, now + LINE_LIFE));
+            }
+        }
+    }
+
+    fn native_line_geometry(&self, camera: DVec3, out: &mut Vec<Vertex>) {
+        let lines: Vec<Line> = match LINES.lock() {
+            Ok(mut l) => {
+                let now = Instant::now();
+                l.retain(|e| e.4 > now);
+                l.clone()
+            }
+            Err(_) => return,
+        };
+        if lines.is_empty() {
+            return;
+        }
+        let Some(id) = self.ghost_state("create:glue_line_part", &[]) else {
+            return;
+        };
+        for (from, to, rgb, width, _) in lines {
+            let w = f64::from(width);
+            let lo = DVec3::new(from[0].min(to[0]), from[1].min(to[1]), from[2].min(to[2])) - w * 0.5;
+            let size = DVec3::new(
+                (from[0] - to[0]).abs(),
+                (from[1] - to[1]).abs(),
+                (from[2] - to[2]).abs(),
+            ) + w;
+            if (lo + size * 0.5).distance_squared(camera) >= 64.0 * 64.0 {
+                continue;
+            }
+            let origin = (lo - camera).as_vec3();
+            let cell = [lo.x.floor() as i32, lo.y.floor() as i32, lo.z.floor() as i32];
+            let light = vertex_light(self.world.light(cell[0], cell[1], cell[2]));
+            let start = out.len();
+            let m = Mat4::from_translation(origin) * Mat4::from_scale(size.as_vec3());
+            self.block_model_vertices(id, 43, m, light, true, out);
+            let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
+            let color = 0xff00_0000 | (c(rgb[2]) << 16) | (c(rgb[1]) << 8) | c(rgb[0]);
+            for v in &mut out[start..] {
+                v.layer = (v.layer & !0xffff) | horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
+                v.color = color;
+            }
+        }
+    }
+
     /// The frame's ghost, camera-relative, into `out` (the entity vertices).
     pub(super) fn native_ghost_geometry(&self, camera: DVec3, out: &mut Vec<Vertex>) {
+        self.native_line_geometry(camera, out);
         let Some((pos, parts)) = GHOST.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
