@@ -2844,6 +2844,66 @@ fn storage_take(
     storage_take_one(game, p, amount, face, filter)
 }
 
+// How many items passing `filter` the containers at `p` (all the vaults of one block) hold on the side `face`.
+fn container_count(game: &mut Game<'_>, p: [i32; 3], face: Direction, filter: &str) -> u32 {
+    let dim = game.native_dimension().to_string();
+    let mut total = 0u32;
+    for m in vault_members(game, p) {
+        if let Some(slots) = game.native_container_slots(&dim, m, face) {
+            for slot in slots {
+                if !slot.can_take {
+                    continue;
+                }
+                if let Some(st) = slot.stack.as_ref() {
+                    if filter_ok_stack(filter, st) {
+                        total += st.count;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+// ExtractionCountMode.EXACTLY: nothing is taken unless `amount` can be taken at once (storages other than plain
+// containers keep giving what they have).
+fn storage_take_exact(
+    game: &mut Game<'_>,
+    p: [i32; 3],
+    amount: u32,
+    face: Direction,
+    filter: &str,
+) -> Option<ItemStack> {
+    if funnel_storage(game, p) != 0 {
+        return storage_take(game, p, amount, face, filter);
+    }
+    if container_count(game, p, face, filter) < amount {
+        return None;
+    }
+    let mut got: Option<ItemStack> = None;
+    let mut left = amount;
+    for _ in 0..16 {
+        if left == 0 {
+            break;
+        }
+        let Some(st) = storage_take(game, p, left, face, filter) else {
+            break;
+        };
+        left = left.saturating_sub(st.count);
+        match got.as_mut() {
+            Some(g) if cid(g) == cid(&st) => g.count += st.count,
+            Some(g) => {
+                // a different kind turned up: put it back where it came from
+                let _ = game.native_insert_item(p, face, st);
+                let _ = g;
+                break;
+            }
+            None => got = Some(st),
+        }
+    }
+    got
+}
+
 fn storage_take_one(
     game: &mut Game<'_>,
     p: [i32; 3],
@@ -3368,7 +3428,7 @@ fn funnel_deliver_one(
     }
     let leftover = game.native_insert_item(p, face, stack.clone());
     let rest = leftover.map(|st| st.count).unwrap_or(0).min(count);
-    if rest > 0 && drop_ok && is_air(&game.native_block(p)) {
+    if rest > 0 && drop_ok {
         let (at, vel) = drop_at.unwrap_or((
             [
                 f64::from(p[0]) + 0.5,
@@ -3596,7 +3656,30 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         1
     };
     if extracting {
-        if let Some(taken) = storage_take(game, attached, amount, direction_of(facing), &filter) {
+        // FunnelBlockEntity.activateExtractor: while an item it let go is still lying at the funnel it waits
+        if !on_belt {
+            let (lo, hi) = if facing[1] > 0 {
+                (f64::from(pos[1]), f64::from(pos[1]) + 1.0)
+            } else {
+                (f64::from(pos[1]) - 1.0, f64::from(pos[1]) + 1.0)
+            };
+            let lying = game.native_item_entities(
+                &dim,
+                [f64::from(pos[0]), lo, f64::from(pos[2])],
+                [f64::from(pos[0]) + 1.0, hi, f64::from(pos[2]) + 1.0],
+            );
+            if lying.iter().any(|e| e.stack.count > 0) {
+                return false;
+            }
+        }
+        // with a filter and a count set it takes exactly that many, and waits until the inventory holds them
+        let exact = brass && !filter.is_empty();
+        let taken_now = if exact {
+            storage_take_exact(game, attached, amount, direction_of(facing), &filter)
+        } else {
+            storage_take(game, attached, amount, direction_of(facing), &filter)
+        };
+        if let Some(taken) = taken_now {
             let count = taken.count;
             // What the funnel cannot hand on drops where its flaps hang (a horizontal funnel's flaps are 0.094 behind
             // the middle of the block, in the open side) and falls straight down; a vertical funnel drops its
@@ -3612,9 +3695,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             let out = if facing[1] == 0 {
                 (
                     [
-                        f64::from(pos[0]) + 0.5 + f64::from(facing[0]) * 0.25,
-                        f64::from(pos[1]) + 0.05,
-                        f64::from(pos[2]) + 0.5 + f64::from(facing[2]) * 0.25,
+                        f64::from(pos[0]) + 0.5,
+                        f64::from(pos[1]) + 0.25,
+                        f64::from(pos[2]) + 0.5,
                     ],
                     [0.0, 0.0, 0.0],
                 )
@@ -8726,13 +8809,12 @@ fn window_cracks(game: &mut Game<'_>, pos: [i32; 3], name: &str, nbt: &Compound)
         } else {
             None
         };
+        if bp > 0 && game.ticks % 40 == 0 {
+            log::info!("create: {name} {pos:?} shows a crack: stage {bp}, running {running}, want {want:?} (window game)");
+        }
         win_crack(game, drill_id(pos), want);
     } else if name == "create:mechanical_bearing" || name == "create:windmill_bearing" {
-        let crk = if get_int(nbt, "run", 0) == 1 {
-            get_text(nbt, "crk")
-        } else {
-            String::new()
-        };
+        let crk = get_text(nbt, "crk");
         let list: Vec<([i32; 3], i32)> = crk
             .split(';')
             .filter_map(|part| {
@@ -10626,6 +10708,7 @@ fn glue_flash(b: GlueBox) {
     }
 }
 
+#[allow(dead_code)]
 fn glue_dust(game: &mut Game<'_>, rgb: [f32; 3], scale: f32, at: [f64; 3]) {
     use horizon_client::particles::ParticleOptions;
     game.particles.add_with(
@@ -10648,25 +10731,13 @@ fn glue_line(
     phase: i32,
     budget: &mut i32,
 ) {
-    let len =
-        ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
-    // a point every sixteenth of a block, so the dust reads as one solid line like Create's outline
-    let gap = 0.125;
-    let n = (len / gap).ceil().max(1.0) as i32;
+    // a solid stick (the engine draws it; asked again every tick it stays), as the outlines of Create are
     let _ = phase;
-    for i in 0..=n {
-        if *budget <= 0 {
-            return;
-        }
-        let t = f64::from(i) / f64::from(n);
-        let at = [
-            from[0] + (to[0] - from[0]) * t,
-            from[1] + (to[1] - from[1]) * t,
-            from[2] + (to[2] - from[2]) * t,
-        ];
-        glue_dust(game, rgb, scale, at);
-        *budget -= 1;
+    if *budget <= 0 {
+        return;
     }
+    *budget -= 1;
+    game.native_add_line(from, to, rgb, scale * 0.08);
 }
 
 // The 12 edges of a box (min and max block, both inside it) as lines, a hair outside the blocks.
@@ -10762,9 +10833,9 @@ fn glue_fx(game: &mut Game<'_>) {
     let tick = game.ticks as i32;
     let holding = game.held().map(|h| &*h.item == GLUE_ITEM).unwrap_or(false);
     // the dust lasts a good while, so the picture is renewed every third tick (every tick was what made it lag)
-    let draw_now = tick.rem_euclid(3) == 0;
+    let draw_now = true;
     if holding && draw_now {
-        let mut budget = 320;
+        let mut budget = 560;
         let near = |b: &GlueBox| {
             let c = [
                 f64::from(b.min[0] + b.max[0]) * 0.5 + 0.5,
@@ -10808,6 +10879,36 @@ fn glue_fx(game: &mut Game<'_>) {
                     tick,
                     &mut own,
                 );
+                // and the box that the next click would make: from the marked corner to the block looked at
+                if let Some((o, dir)) = game.aim() {
+                    let mut aimed: Option<[i32; 3]> = None;
+                    let mut t = 0.0f64;
+                    while t < 6.0 {
+                        let q = [
+                            (o[0] + dir[0] * t).floor() as i32,
+                            (o[1] + dir[1] * t).floor() as i32,
+                            (o[2] + dir[2] * t).floor() as i32,
+                        ];
+                        if !is_air(&game.native_block(q)) {
+                            aimed = Some(q);
+                            break;
+                        }
+                        t += 0.05;
+                    }
+                    if let Some(q) = aimed {
+                        if q != a {
+                            let mut made = 420;
+                            glue_outline(
+                                game,
+                                &GlueBox::new(a, q),
+                                GLUE_HIGHLIGHT,
+                                0.5,
+                                tick,
+                                &mut made,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -10847,9 +10948,6 @@ fn belt_preview_fx(game: &mut Game<'_>) {
         return;
     }
     let tick = game.ticks as i32;
-    if tick.rem_euclid(3) != 0 {
-        return;
-    }
     let first = PENDING.lock().ok().and_then(|p| *p);
     let Some((o, d)) = game.aim() else { return };
     let mut aimed: Option<[i32; 3]> = None;
@@ -13265,6 +13363,9 @@ fn actors_drive(
         .collect();
     let crk = crk.join(";");
     if crk != get_text(nbt, "crk") {
+        if !crk.is_empty() {
+            log::info!("create: bearing {pos:?} actors crack now {crk}");
+        }
         put_text(nbt, "crk", &crk);
         game.native_block_entity_sync(pos);
     }
@@ -15353,10 +15454,26 @@ fn deployer_submit(
         }
         draw.pop();
     }
-    if speed == 0.0 {
+    // a kept picture would freeze the slot frame (it follows the crosshair): while the frame is up, and for the one
+    // picture after it goes, nothing is kept
+    let aimed = filter_slot_aimed(game, pos, "create:deployer").is_some();
+    let framed = DEPLOYER_FRAMED
+        .lock()
+        .map(|mut g| {
+            let set = g.get_or_insert_with(HashSet::new);
+            let was = set.remove(&pos);
+            if aimed {
+                set.insert(pos);
+            }
+            was
+        })
+        .unwrap_or(false);
+    if speed == 0.0 && !aimed && !framed {
         draw.keep();
     }
 }
+
+static DEPLOYER_FRAMED: Mutex<Option<HashSet<[i32; 3]>>> = Mutex::new(None);
 
 // The harvester stands where it is put: facing away from the block it is put on, or turned to the player when
 // put on a floor or ceiling, and it follows a harvester behind it. It has no contraption to ride here.
@@ -18145,7 +18262,13 @@ fn bearing_submit(
             .collect();
         draw.push();
         draw.translate([m.at[0] as f32, m.at[1] as f32, m.at[2] as f32]);
-        game.native_draw_block(draw, &m.name, &props);
+        // a harvester's blade is its own part here (it rolls), so the block is drawn without it
+        let body_name = if m.name == HARVESTER_BLOCK {
+            "create:harvester_body_part"
+        } else {
+            m.name.as_str()
+        };
+        game.native_draw_block(draw, body_name, &props);
         if m.name == SAW_BLOCK {
             // the blade, working while the contraption moves
             let prop = |k: &str, d: &str| -> String {
@@ -18194,7 +18317,7 @@ fn bearing_submit(
                 }
             }
         }
-        if m.name == HARVESTER_BLOCK && drive != 0.0 && !stalled {
+        if m.name == HARVESTER_BLOCK {
             if let Some(face) = m.props.iter().find(|(k, _)| k == "facing") {
                 if let Some(front) = parse_dir(&face.1) {
                     // the wheel rolls on its way: 0.375 blocks of radius, turned by the distance its block travels
@@ -18207,7 +18330,11 @@ fn bearing_submit(
                         }
                         q.sqrt() + 0.5
                     };
-                    let deg = (t * speed.abs() * 0.3 * rad / 0.375) % 360.0;
+                    let deg = if drive != 0.0 && !stalled {
+                        (t * speed.abs() * 0.3 * rad / 0.375) % 360.0
+                    } else {
+                        0.0
+                    };
                     let back = neg(front);
                     let center = [
                         0.5 + back[0] as f32 * 0.0625,
@@ -29887,7 +30014,29 @@ fn freq_list(game: &Game<'_>, stack: &ItemStack) -> [String; 6] {
             *slot = format!("{}|{}", parts[i * 2], parts[i * 2 + 1]);
         }
     }
+    if out.iter().all(|v| v.is_empty()) {
+        // the stack came back without what was bound (the inventory was synced from the server meanwhile): what was
+        // last set for this hand is still the answer
+        let slot = if game.held().map(|h| &*h.item == CONTROLLER).unwrap_or(false) {
+            game.selected as i32
+        } else {
+            -106
+        };
+        if let Ok(g) = HAND_FREQ.lock() {
+            if let Some(f) = g.as_ref().and_then(|m| m.get(&slot)) {
+                return f.clone();
+            }
+        }
+    }
     out
+}
+
+static HAND_FREQ: Mutex<Option<HashMap<i32, [String; 6]>>> = Mutex::new(None);
+
+fn freq_remember(slot: i32, f: &[String; 6]) {
+    if let Ok(mut g) = HAND_FREQ.lock() {
+        g.get_or_insert_with(HashMap::new).insert(slot, f.clone());
+    }
 }
 
 fn freq_store(game: &Game<'_>, stack: &mut ItemStack, f: &[String; 6]) {
@@ -29934,6 +30083,7 @@ fn hand_set_freq(game: &mut Game<'_>, off: bool, f: &[String; 6]) {
         game.held().cloned()
     };
     let Some(mut s) = cur else { return };
+    freq_remember(if off { -106 } else { game.selected as i32 }, f);
     freq_store(game, &mut s, f);
     if off {
         game.offhand = Some(s);
@@ -30090,6 +30240,7 @@ fn ctrl_tick(game: &mut Game<'_>) {
                             if let Ok(mut p) = FPENDING.lock() {
                                 p.retain(|(u, sl, _)| !(*u == pl.uuid && *sl == at));
                                 p.push((pl.uuid, at, list.clone()));
+                                freq_remember(at, &list);
                             }
                         }
                         c.freq = list;
@@ -32120,6 +32271,7 @@ fn menu_clicked_inner(
             if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
                 p.retain(|(u, s, _)| !(*u == uuid && *s == at));
                 p.push((uuid, at, Default::default()));
+                freq_remember(at, &Default::default());
             }
         } else if button == 1 {
             drop(guard);
@@ -32157,6 +32309,7 @@ fn menu_clicked_inner(
             .and_then(|s| s.iter().find(|(u, _)| *u == uuid).map(|(_, i)| *i));
         if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
             p.retain(|(u, s, _)| !(*u == uuid && *s == at));
+            freq_remember(at, &freq);
             p.push((uuid, at, freq));
         }
         return;
@@ -32188,6 +32341,7 @@ fn menu_clicked_inner(
             .and_then(|s| s.iter().find(|(u, _)| *u == uuid).map(|(_, i)| *i));
         if let (Some(at), Ok(mut p)) = (at, FPENDING.lock()) {
             p.retain(|(u, s, _)| !(*u == uuid && *s == at));
+            freq_remember(at, &freq);
             p.push((uuid, at, freq));
         }
     } else if let Some(i) = crate::game::native_menus::native_menu_inventory_slot(18, slot) {
