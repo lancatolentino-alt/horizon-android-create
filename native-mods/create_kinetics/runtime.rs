@@ -6546,6 +6546,8 @@ struct Ends {
     hoses: Vec<[i32; 3]>,
     // glass pipes passed, with the direction walked
     flows: Vec<([i32; 3], [i32; 3])>,
+    // the fluids the smart pipes on the way let through (none: all)
+    filters: Vec<String>,
 }
 
 // Walks the pipes from `from` in direction `dir` and collects the ends: tanks and spouts, and world
@@ -6556,6 +6558,7 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
         worlds: Vec::new(),
         hoses: Vec::new(),
         flows: Vec::new(),
+        filters: Vec::new(),
     };
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
     seen.insert(from);
@@ -6583,6 +6586,13 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
             TANK | CREATIVE_TANK | PFI_BLOCK => ends.tanks.push(q),
             SMART_PIPE => {
                 if smart_axis(game, q) == Some(axis_of(d)) {
+                    // its filter lets only that fluid through
+                    let flt = game
+                        .native_with_mod_block_entity(q, |e| get_text(&e.nbt, "flt"))
+                        .unwrap_or_default();
+                    if let Some(f) = bucket_fluid(base_id(&flt)) {
+                        ends.filters.push(f.to_string());
+                    }
                     stack.push((q, d));
                 }
             }
@@ -6965,11 +6975,11 @@ fn bucket_sfx(game: &mut Game<'_>, fluid: &str, fill: bool, pos: [i32; 3]) {
 // The way a pump sends its fluid: out of the front (the way it faces) while it turns forwards, out of the back when
 // it turns the other way (PumpBlockEntity: it pulls on the side that is not the front unless it is reversed).
 fn pump_flow(front: [i32; 3], speed: f32) -> [i32; 3] {
-    // reversed from Create's rule on request: out of the back while it turns forwards
+    // Create's rule: out of the front (where the arrow points) while it turns forwards
     if speed >= 0.0 {
-        neg(front)
-    } else {
         front
+    } else {
+        neg(front)
     }
 }
 
@@ -6999,6 +7009,10 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     let mut fluid = get_text(nbt, "fl");
     let mut amt = get_int(nbt, "fa", 0);
     let mut moved = false;
+    // smart pipes on the way only pass their fluid: a pump holding another fluid hands nothing on through them, and
+    // takes only that fluid in from behind
+    let out_blocked =
+        !fluid.is_empty() && amt > 0 && outs.filters.iter().any(|f| *f != fluid);
     // draw in from tanks and spouts at the back
     let mut want = rate.min(PUMP_CAP - amt);
     for c in ins.tanks.iter() {
@@ -7013,6 +7027,9 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             continue;
         }
         if pool.amount <= 0 || (amt > 0 && pool.fluid != fluid) {
+            continue;
+        }
+        if ins.filters.iter().any(|f| *f != pool.fluid) {
             continue;
         }
         let got = pool_take(game, &pool, want);
@@ -7034,7 +7051,7 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
             let Some(wf) = world_source(game, *c) else {
                 continue;
             };
-            if amt > 0 && fluid != wf {
+            if (amt > 0 && fluid != wf) || ins.filters.iter().any(|f| f != wf) {
                 continue;
             }
             if !(wf == "water" && infinite_water(game, *c)) {
@@ -7073,6 +7090,7 @@ fn pump_step(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, 
     let targets: Vec<[i32; 3]> = outs
         .tanks
         .iter()
+        .filter(|_| !out_blocked)
         .filter(|c| !in_cells.contains(*c))
         .copied()
         .collect();
@@ -10387,7 +10405,13 @@ fn windmill_rpm(nbt: &Compound) -> f32 {
     if get_int(nbt, "run", 0) != 1 {
         return 0.0;
     }
-    (get_int(nbt, "sails", 0) / SAILS_PER_RPM).clamp(1, WINDMILL_MAX_RPM) as f32
+    let rpm = (get_int(nbt, "sails", 0) / SAILS_PER_RPM).clamp(1, WINDMILL_MAX_RPM) as f32;
+    // the direction box: clockwise by default, counter-clockwise turns the speed negative
+    if get_int(nbt, "wdir", 1) >= 0 {
+        rpm
+    } else {
+        -rpm
+    }
 }
 
 fn put_text(n: &mut Compound, k: &str, v: &str) {
@@ -11483,6 +11507,7 @@ fn bearing_clear(nbt: &mut Compound) {
     put_text(nbt, "psx", "");
     nbt.insert(JavaString::from("bes"), Tag::Compound(Compound::new()));
     put_text(nbt, "cb", "");
+    put_text(nbt, "cflt", "");
     put_text(nbt, "gl", "");
     put_text(nbt, "bsup", "");
     put_int(nbt, "run", 0);
@@ -11629,8 +11654,21 @@ fn bearing_assemble(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: 
             let carried = carried_set(pos, &list);
             let gl = glue_boxes_encode(&glue_take(game, pos, &carried));
             let bes = bearing_entities(game, pos, &list);
+            // the filter of a contraption controls block picks which actors it switches off
+            let mut cflt = String::new();
+            for m in list.iter().filter(|m| m.name == CONTROLS_BLOCK) {
+                let p = [pos[0] + m.at[0], pos[1] + m.at[1], pos[2] + m.at[2]];
+                let f = game
+                    .native_with_mod_block_entity(p, |e| get_text(&e.nbt, "flt"))
+                    .unwrap_or_default();
+                if !f.is_empty() {
+                    cflt = f;
+                    break;
+                }
+            }
             bearing_remove(game, pos, &list);
             bearing_fill(nbt, &list, sails, &gl, bes);
+            put_text(nbt, "cflt", &cflt);
             game.native_block_entity_sync(pos);
             sfx(game, "create:contraption_assemble", pos, 0.6, 1.0);
             bearing_assembled(game, me, list.len(), sails);
@@ -13177,7 +13215,10 @@ fn actors_drive(
     let text = get_text(nbt, "cb");
     // switched off with the contraption controls
     let switched_off = get_int(nbt, "dis", 0) == 1;
-    if switched_off
+    // the filter of the contraption controls (taken when the bearing was assembled): only that kind of actor stops
+    let only = get_text(nbt, "cflt");
+    let only = base_id(&only).to_string();
+    if (switched_off && only.is_empty())
         || (!text.contains(DRILL_BLOCK)
             && !text.contains(SAW_BLOCK)
             && !text.contains(HARVESTER_BLOCK))
@@ -13218,6 +13259,9 @@ fn actors_drive(
         }
     }
     for (idx, m) in list.iter().enumerate() {
+        if switched_off && !only.is_empty() && m.name == only {
+            continue;
+        }
         if m.name == HARVESTER_BLOCK {
             let actor = mine.entry(idx).or_insert(Actor {
                 cell: [i32::MIN; 3],
@@ -15534,6 +15578,11 @@ pub fn block_entity(block: &str, entity: &mut Option<(String, Compound)>) {
         *entity = Some((TUNNEL_BE.to_string(), Compound::new()));
         return;
     }
+    if entity.is_none() && (block == SMART_PIPE || block == CONTROLS_BLOCK) {
+        // only holds a filter ("flt")
+        *entity = Some((FUNNEL_BE.to_string(), Compound::new()));
+        return;
+    }
     if entity.is_none() && block == BURNER_BLOCK {
         *entity = Some((BURNER_BE.to_string(), Compound::new()));
         return;
@@ -16611,11 +16660,89 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
         return;
     }
+    if name == "create:windmill_bearing"
+        && held_item.is_none()
+        && filter_box_hit(game, pos, &name)
+    {
+        // the direction box: a click turns the sails the other way round
+        if fresh_click(game, pos) {
+            let now = game
+                .native_with_mod_block_entity(pos, |e| {
+                    let d = if get_int(&e.nbt, "wdir", 1) >= 0 { -1 } else { 1 };
+                    put_int(&mut e.nbt, "wdir", d);
+                    d
+                })
+                .unwrap_or(1);
+            game.native_block_entity_sync(pos);
+            sfx(game, "minecraft:block.wooden_button.click_on", pos, 0.4, 1.4);
+            say(
+                game,
+                if now >= 0 {
+                    "Windmill bearing: clockwise"
+                } else {
+                    "Windmill bearing: counter-clockwise"
+                },
+            );
+        }
+        *canceled = true;
+        return;
+    }
     if (name == "create:mechanical_bearing" || name == "create:windmill_bearing")
         && held_item.is_none()
     {
         if fresh_click(game, pos) {
             bearing_toggle(game, pos);
+        }
+        *canceled = true;
+        return;
+    }
+    if (name == PIPE || name == GLASS)
+        && held_item.as_deref() == Some("create:wrench")
+        && !crouching(game)
+    {
+        // Create: a wrench turns a straight pipe into a glass pipe, and a glass pipe back into a pipe
+        if fresh_click(game, pos) {
+            let dim = game.dim.id().to_string();
+            if name == PIPE {
+                let mut open = [[false; 2]; 3];
+                let mut n = 0;
+                for d in DIRS.iter() {
+                    if pipe_open(game, pos, *d) {
+                        open[axis_of(*d)][usize::from(d[axis_of(*d)] > 0)] = true;
+                        n += 1;
+                    }
+                }
+                let straight = (0..3).find(|a| open[*a][0] && open[*a][1]);
+                match straight {
+                    Some(a) if n == 2 => {
+                        if let Some(st) = game.pack.assets.registry.default_state(GLASS) {
+                            if game.native_set_block(&dim, pos, st, 3) {
+                                game.native_set_block_property(pos, "axis", axis_char(a));
+                                sfx(game, "minecraft:block.glass.place", pos, 0.6, 1.0);
+                            }
+                        }
+                    }
+                    _ => say(game, "Fluid pipe: only a straight pipe can be made into glass"),
+                }
+            } else {
+                let a = game
+                    .native_block_property(pos, "axis")
+                    .and_then(|v| parse_axis(&v.to_string()))
+                    .unwrap_or(0);
+                if let Some(st) = game.pack.assets.registry.default_state(PIPE) {
+                    if game.native_set_block(&dim, pos, st, 3) {
+                        for d in DIRS.iter() {
+                            let on = axis_of(*d) == a;
+                            game.native_set_block_property(
+                                pos,
+                                dir_name(*d),
+                                if on { "true" } else { "false" },
+                            );
+                        }
+                        sfx(game, "minecraft:block.glass.break", pos, 0.6, 1.2);
+                    }
+                }
+            }
         }
         *canceled = true;
         return;
@@ -16719,6 +16846,45 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                 tunnel_info(game, pos);
             }
         }
+        return;
+    }
+    if (name == SMART_PIPE || name == CONTROLS_BLOCK) && filter_box_hit(game, pos, &name) {
+        // the filter box: an item sets it, a crouching click removes it
+        let what = if name == SMART_PIPE {
+            "Smart fluid pipe"
+        } else {
+            "Contraption controls"
+        };
+        if crouching(game) {
+            if fresh_click(game, pos) {
+                filter_clear(game, pos, what);
+            }
+            *canceled = true;
+            return;
+        }
+        if let Some(item) = held_item.as_deref() {
+            if fresh_click(game, pos) {
+                let held_id = item.to_string();
+                let item = held_filter(game, item);
+                let old = game
+                    .native_with_mod_block_entity(pos, move |e| {
+                        let old = get_text(&e.nbt, "flt");
+                        e.nbt.insert(
+                            JavaString::from("flt"),
+                            Tag::String(JavaString::from(item.as_str())),
+                        );
+                        old
+                    })
+                    .unwrap_or_default();
+                filter_swap(game, pos, &old, Some(&held_id));
+                sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
+                game.native_block_entity_sync(pos);
+                say(game, &(what.to_string() + ": filter set"));
+            }
+            *canceled = true;
+            return;
+        }
+        *canceled = true;
         return;
     }
     if let Some(brass) = funnel_brass(&name) {
@@ -16955,8 +17121,15 @@ pub fn submit(
         || block == "create:brass_funnel"
         || block == "create:brass_tunnel"
         || block == "create:deployer"
+        || block == "create:windmill_bearing"
+        || block == SMART_PIPE
+        || block == CONTROLS_BLOCK
     {
         slot_frame_submit(game, pos, block, draw);
+        if let Some((n, depth, y, _)) = single_slot_spec(game, pos, block) {
+            let flt = get_text(&entity.nbt, "flt");
+            filter_item_draw_at(game, draw, &flt, n, false, Some(y), Some(depth + 0.012));
+        }
     }
     if block == LINK_BLOCK {
         link_submit(game, pos, entity, draw);
@@ -17573,7 +17746,7 @@ pub fn submit(
             return;
         };
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
-        chain_shaft(game, axis, speed, draw);
+        chain_shaft(game, pos, axis, speed, draw);
         if speed == 0.0 {
             draw.keep();
         }
@@ -18205,7 +18378,8 @@ fn bearing_submit(
             }
         }
         game.native_draw_block(draw, plate, &[("facing", f.as_str())]);
-        if speed == 0.0 {
+        // (the windmill is submitted again every frame: its direction box frame follows the aim)
+        if speed == 0.0 && block != "create:windmill_bearing" {
             draw.keep();
         }
         return;
@@ -18512,12 +18686,19 @@ fn through_shaft(
 
 // The shaft of a chain drive: it turns without the half step the cogs need, so the shafts of linked
 // drives stay lined up with each other as in Create.
-fn chain_shaft(game: &Game<'_>, axis: usize, speed: f64, draw: &mut BlockEntityDraw) {
+fn chain_shaft(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    axis: usize,
+    speed: f64,
+    draw: &mut BlockEntityDraw,
+) {
     let mut about = [0.0f32; 3];
     about[axis] = 1.0;
-    let t = draw.game_time as f64 + f64::from(draw.partial);
     draw.push();
-    draw.rotate_about(about, ((speed * 0.3 * t) % 360.0) as f32, [0.5, 0.5, 0.5]);
+    // Java gives every kinetic block the same half step by position (KineticBlockEntityVisual.rotationOffset), so
+    // the shafts along one axis stay in step with the chain drive between them
+    draw.rotate_about(about, spin_degrees(pos, axis, speed, draw), [0.5, 0.5, 0.5]);
     game.native_draw_block(draw, "create:shaft_part", &[("axis", axis_char(axis))]);
     draw.pop();
 }
@@ -22336,8 +22517,14 @@ fn filter_item_draw_tilt(
     if tilt {
         draw.rotate_about([1.0, 0.0, 0.0], -22.5, [0.0, 0.0, 0.0]);
     }
-    draw.scale([0.5, 0.5, 0.5]);
-    game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(flt));
+    // the drill, saw and harvester are shown as their flat icon, not as the 3D model
+    if matches!(base_id(flt), DRILL_BLOCK | SAW_BLOCK | HARVESTER_BLOCK) {
+        draw.scale([0.5, 0.5, 0.03]);
+        game.native_draw_item(draw, &stack, DisplayContext::Gui, None, pos_seed(flt));
+    } else {
+        draw.scale([0.5, 0.5, 0.5]);
+        game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(flt));
+    }
     draw.pop();
 }
 
@@ -22368,6 +22555,27 @@ const LINK_SLOT_HALF: f64 = 0.15;
 // The slots of the block at `pos`: a brass funnel has one (on its front frame, or on its top or bottom if it
 // stands upright), a smart chute one on each of its four sides, 11/16 up; a brass tunnel one on each face along its
 // axis, 13/16 up, and the mode box on top.
+// The single filter box of the smart fluid pipe and of the contraption controls: (side it faces, how far from the
+// middle of the block, how high, half width).
+fn single_slot_spec(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([i32; 3], f32, f32, f64)> {
+    if name == SMART_PIPE {
+        let axis = smart_axis(game, pos).unwrap_or(0);
+        let n = match axis {
+            2 => [1, 0, 0],
+            _ => [0, 0, -1],
+        };
+        return Some((n, 0.3125, 0.5, 0.15));
+    }
+    if name == CONTROLS_BLOCK {
+        let n = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v))
+            .unwrap_or([0, 0, -1]);
+        return Some((n, 0.25, 0.3, 0.12));
+    }
+    None
+}
+
 fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
     let at = |x: f64, y: f64, z: f64| {
         [
@@ -22377,7 +22585,41 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
         ]
     };
     let mut out = Vec::new();
-    if name == SMART_CHUTE {
+    if let Some((n, depth, y, half)) = single_slot_spec(game, pos, name) {
+        out.push(FilterSlot {
+            center: at(
+                0.5 + f64::from(n[0]) * f64::from(depth),
+                f64::from(y),
+                0.5 + f64::from(n[2]) * f64::from(depth),
+            ),
+            normal: n,
+            top: false,
+            key: 0,
+            half,
+        });
+    } else if name == "create:windmill_bearing" {
+        // Create's rotation direction box: centred on every side of the bearing that does not face along its axis
+        let facing = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v))
+            .unwrap_or([0, 1, 0]);
+        for n in DIRS.iter() {
+            if axis_of(*n) == axis_of(facing) {
+                continue;
+            }
+            out.push(FilterSlot {
+                center: at(
+                    0.5 + f64::from(n[0]) * 0.5,
+                    0.5 + f64::from(n[1]) * 0.5,
+                    0.5 + f64::from(n[2]) * 0.5,
+                ),
+                normal: *n,
+                top: true,
+                key: 0,
+                half: SLOT_HALF,
+            });
+        }
+    } else if name == SMART_CHUTE {
         for n in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
             out.push(FilterSlot {
                 center: at(
@@ -22653,6 +22895,45 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     }
     let Some(pos) = hit else { return };
     let name = game.native_block(pos);
+    if name == "create:windmill_bearing" {
+        if filter_slot_aimed(game, pos, &name).is_some() {
+            let ccw = game
+                .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "wdir", 1) < 0)
+                .unwrap_or(false);
+            let lines: Vec<(String, u32)> = vec![
+                ("Rotation direction".to_string(), 0xFFFFFFFF),
+                (
+                    if ccw {
+                        "Counter-clockwise (<-)".to_string()
+                    } else {
+                        "Clockwise (->)".to_string()
+                    },
+                    0xFFFFFF55,
+                ),
+                ("Click with empty hand to change".to_string(), 0xFF55AAFF),
+            ];
+            let mut width = 0.0f32;
+            for (text, _) in &lines {
+                width = width.max(game.native_text_width(text));
+            }
+            let x = batch.width / 2.0 + 12.0;
+            let y = batch.height / 2.0 - 4.0;
+            let h = lines.len() as f32 * 10.0 + 6.0;
+            game.native_fill(batch, [x - 1.0, y - 1.0, width + 10.0, h + 2.0], 0xF0100010);
+            game.native_fill(batch, [x, y, width + 8.0, h], 0xF0230A3C);
+            game.native_fill(batch, [x + 1.0, y + 1.0, width + 6.0, h - 2.0], 0xF0100010);
+            for (i, (text, color)) in lines.iter().enumerate() {
+                game.native_text(
+                    batch,
+                    text,
+                    [x + 4.0, y + 4.0 + i as f32 * 10.0],
+                    *color,
+                    false,
+                );
+            }
+        }
+        return;
+    }
     if name == "create:brass_tunnel" {
         if let Some(slot) = filter_slot_aimed(game, pos, &name) {
             let (title, body, hint) = if slot.top {
@@ -26168,6 +26449,8 @@ fn piston_tick(
                 let front = pcell(pos, dir, ext + 1);
                 if piston_dig(game, pos, nbt, dir, front, speed, rate) {
                     prog = if carried { prog.min(0.98) } else { 0.0 };
+                    // a piston that is still breaking something does not set what it carries down: the age clock waits
+                    put_int(nbt, "pcage", 0);
                     changed = true;
                 }
             }
