@@ -813,6 +813,10 @@ fn node_at(game: &Game<'_>, p: [i32; 3]) -> Option<Node> {
         node.first = first;
         return Some(node);
     }
+    if kind == Kind::Backtank {
+        // the backtank's shaft is on its top, whatever way it faces (hasShaftTowards: UP; rotation axis Y)
+        return Some(Node::new(kind, 1, [0, -1, 0]));
+    }
     if kind.uses_facing() {
         let front = parse_dir(&game.native_block_property(p, "facing")?)?;
         let mut node = Node::new(kind, axis_of(front), front);
@@ -1597,7 +1601,11 @@ fn tunnel_give(
         count,
         ..item.clone()
     };
-    belt_hand_over(game, below, &out, 1.0, &part, 0.0, 16.0)
+    let ok = belt_hand_over(game, below, &out, 1.0, &part, 0.0, 16.0);
+    if ok {
+        slide_in_mark(game, at, neg(dir));
+    }
+    ok
 }
 
 // One place a tunnel group can send a stack: the belt, depot or machine beside the belt cell `from`, in direction `dir`.
@@ -1645,6 +1653,9 @@ fn tunnel_give_dir(
         ..item.clone()
     };
     let ok = belt_hand_over(game, from, &out, sign, &part, 0.0, 16.0);
+    if ok {
+        slide_in_mark(game, at, neg(dir));
+    }
     tunnel_marker(
         game,
         [
@@ -2877,8 +2888,39 @@ fn storage_take_exact(
     if funnel_storage(game, p) != 0 {
         return storage_take(game, p, amount, face, filter);
     }
-    if container_count(game, p, face, filter) < amount {
-        return None;
+    // ItemHelper.extract: the first stack that passes the filter decides what is taken; only that kind counts
+    // (two of one thing and fifteen of other things are not sixteen)
+    {
+        let dim = game.native_dimension().to_string();
+        let mut kind: Option<String> = None;
+        let mut total = 0u32;
+        for m in vault_members(game, p) {
+            if let Some(slots) = game.native_container_slots(&dim, m, face) {
+                for slot in slots {
+                    if !slot.can_take {
+                        continue;
+                    }
+                    let Some(st) = slot.stack.as_ref() else {
+                        continue;
+                    };
+                    if !filter_ok_stack(filter, st) {
+                        continue;
+                    }
+                    let key = cid(st);
+                    match kind.as_ref() {
+                        None => {
+                            kind = Some(key);
+                            total += st.count;
+                        }
+                        Some(k) if *k == key => total += st.count,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if total < amount {
+            return None;
+        }
     }
     let mut got: Option<ItemStack> = None;
     let mut left = amount;
@@ -2899,6 +2941,13 @@ fn storage_take_exact(
                 break;
             }
             None => got = Some(st),
+        }
+    }
+    if let Some(g) = got.as_ref() {
+        if g.count < amount {
+            // it could not be had in one piece: nothing is taken
+            let _ = game.native_insert_item(p, face, g.clone());
+            return None;
         }
     }
     got
@@ -3443,6 +3492,167 @@ fn funnel_deliver_one(
     count - rest
 }
 
+// ---- items sliding through a funnel or tunnel, and onto a depot ----
+// The server notes on the block entity what just passed (item, the side it came in by and the side it went out by);
+// each client starts a short slide of its own when it sees the counter change.
+const SLIDE_TICKS: f64 = 7.0;
+
+fn slide_put(nbt: &mut Compound, item: &str, src: [i32; 3], dst: [i32; 3]) {
+    put_text(nbt, "sli", item);
+    for k in 0..3 {
+        put_int(nbt, ["ssx", "ssy", "ssz"][k], src[k]);
+        put_int(nbt, ["sdx", "sdy", "sdz"][k], dst[k]);
+    }
+    put_int(nbt, "sln", (get_int(nbt, "sln", 0) + 1) % 1000000);
+}
+
+fn slide_copy(c: &mut Compound, from: &Compound) {
+    put_text(c, "sli", &get_text(from, "sli"));
+    for key in ["ssx", "ssy", "ssz", "sdx", "sdy", "sdz", "sln"] {
+        put_int(c, key, get_int(from, key, 0));
+    }
+}
+
+fn slide_mark(game: &mut Game<'_>, pos: [i32; 3], item: &str, src: [i32; 3], dst: [i32; 3]) {
+    let item = item.to_string();
+    let done = game
+        .native_with_mod_block_entity(pos, move |e| slide_put(&mut e.nbt, &item, src, dst))
+        .is_some();
+    if done {
+        game.native_block_entity_sync(pos);
+    }
+}
+
+// A stack handed to a depot or a belt slides in from the side it came from (`from` points from it to there).
+fn slide_in_mark(game: &mut Game<'_>, p: [i32; 3], from: [i32; 3]) {
+    let name = game.native_block(p).to_string();
+    if name == DEPOT_BLOCK {
+        let _ = game.native_with_mod_block_entity(p, move |e| {
+            for k in 0..3 {
+                put_int(&mut e.nbt, ["dsx", "dsy", "dsz"][k], from[k]);
+            }
+            put_int(&mut e.nbt, "dsn", (get_int(&e.nbt, "dsn", 0) + 1) % 1000000);
+        });
+        game.native_block_entity_sync(p);
+    } else if name == "create:belt" {
+        let _ = game.native_with_mod_block_entity(p, move |e| {
+            let at = belt_items(&e.nbt).last().map_or(0.5, |b| b.p);
+            put_int(&mut e.nbt, "bsp", (at * 1000.0) as i32);
+            for k in 0..3 {
+                put_int(&mut e.nbt, ["bsx", "bsy", "bsz"][k], from[k]);
+            }
+            put_int(&mut e.nbt, "bsn", (get_int(&e.nbt, "bsn", 0) + 1) % 1000000);
+        });
+        game.native_block_entity_sync(p);
+    }
+}
+
+// A stack taken off a depot or a belt slides away from it towards the one that took it (`toward` points from it there).
+fn slide_out_mark(game: &mut Game<'_>, p: [i32; 3], toward: [i32; 3], item: &str) {
+    let name = game.native_block(p).to_string();
+    if name != DEPOT_BLOCK && name != "create:belt" {
+        return;
+    }
+    let item = item.to_string();
+    let _ = game.native_with_mod_block_entity(p, move |e| {
+        put_text(&mut e.nbt, "xoi", &item);
+        for k in 0..3 {
+            put_int(&mut e.nbt, ["xox", "xoy", "xoz"][k], toward[k]);
+        }
+        put_int(&mut e.nbt, "xon", (get_int(&e.nbt, "xon", 0) + 1) % 1000000);
+    });
+    game.native_block_entity_sync(p);
+}
+
+// The ghost of a stack that was just taken: it goes on from where it lay towards whoever took it.
+fn slide_out_draw(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    nbt: &Compound,
+    base: [f32; 3],
+    draw: &mut BlockEntityDraw,
+) -> bool {
+    let item = get_text(nbt, "xoi");
+    if item.is_empty() {
+        return false;
+    }
+    let now = draw.game_time as f64 + f64::from(draw.partial);
+    let t = slide_progress(&OUT_SLIDES, pos, get_int(nbt, "xon", 0), now);
+    if t >= 1.0 {
+        return false;
+    }
+    let mut at = base;
+    for k in 0..3 {
+        at[k] += get_int(nbt, ["xox", "xoy", "xoz"][k], 0) as f32 * 0.7 * t as f32;
+    }
+    let stack = stack_of(&item, 1);
+    draw.push();
+    draw.translate(at);
+    if flat_item(game, &stack) {
+        draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
+    }
+    game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2]);
+    draw.pop();
+    true
+}
+
+thread_local! {
+    static SLIDES: std::cell::RefCell<std::collections::HashMap<[i32; 3], (i32, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static OUT_SLIDES: std::cell::RefCell<std::collections::HashMap<[i32; 3], (i32, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static BELT_SLIDES: std::cell::RefCell<std::collections::HashMap<[i32; 3], (i32, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static DEPOT_SLIDES: std::cell::RefCell<std::collections::HashMap<[i32; 3], (i32, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+// 0 to 1 along a slide that started when the counter last changed (1 for one never seen change).
+fn slide_progress(
+    map: &'static std::thread::LocalKey<
+        std::cell::RefCell<std::collections::HashMap<[i32; 3], (i32, f64)>>,
+    >,
+    pos: [i32; 3],
+    counter: i32,
+    now: f64,
+) -> f64 {
+    map.with(|m| {
+        let mut m = m.borrow_mut();
+        let slot = m.entry(pos).or_insert((counter, now - 1000.0));
+        if slot.0 != counter {
+            *slot = (counter, now);
+        }
+        ((now - slot.1) / SLIDE_TICKS).clamp(0.0, 1.0)
+    })
+}
+
+// The item that just came through a funnel or tunnel, drawn travelling from the face it came in by to the face it
+// leaves by.
+fn slide_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+    let item = get_text(&entity.nbt, "sli");
+    if item.is_empty() {
+        return;
+    }
+    let now = draw.game_time as f64 + f64::from(draw.partial);
+    let t = slide_progress(&SLIDES, pos, get_int(&entity.nbt, "sln", 0), now);
+    if t >= 1.0 {
+        return;
+    }
+    let mut at = [0.5f32; 3];
+    for k in 0..3 {
+        let a = f64::from(get_int(&entity.nbt, ["ssx", "ssy", "ssz"][k], 0));
+        let b = f64::from(get_int(&entity.nbt, ["sdx", "sdy", "sdz"][k], 0));
+        at[k] = (0.5 + 0.45 * (a + (b - a) * t)) as f32;
+    }
+    // (a little lower in the middle of a sideways funnel, so it travels along its floor)
+    let stack = stack_of(&item, 1);
+    draw.push();
+    draw.translate(at);
+    draw.scale([0.6, 0.6, 0.6]);
+    game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2]);
+    draw.pop();
+}
+
 // FunnelBlockEntity.flap: the flaps swing and the funnel clicks. `inward` is items coming in (the flaps start
 // at -1), otherwise items going out (1). The client reads the counter to start its own swing.
 fn funnel_flap(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, inward: bool) {
@@ -3673,7 +3883,9 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             }
         }
         // with a filter and a count set it takes exactly that many, and waits until the inventory holds them
-        let exact = brass && (!filter.is_empty() || get_int(nbt, "cnt", -1) >= 0);
+        let exact = brass
+            && get_int(nbt, "ut", 0) == 0
+            && (!filter.is_empty() || get_int(nbt, "cnt", -1) >= 0);
         let taken_now = if exact {
             storage_take_exact(game, attached, amount, direction_of(facing), &filter)
         } else {
@@ -3734,6 +3946,10 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             if accepted > 0 {
                 sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.6);
                 funnel_flap(game, pos, nbt, false);
+                // the stack leaves what it was in (towards the funnel) and slides onto what it was handed to
+                let out_side = if on_belt { [0, -1, 0] } else { facing };
+                slide_out_mark(game, attached, facing, &cid(&taken));
+                slide_in_mark(game, mouth, neg(out_side));
                 return true;
             }
         }
@@ -3782,6 +3998,7 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
             let _ = game.native_set_item_entity(&dim, e.id, rest);
             sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.6);
             funnel_flap(game, pos, nbt, true);
+            slide_in_mark(game, attached, facing);
             return true;
         }
     }
@@ -3802,6 +4019,8 @@ fn funnel_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
         if accepted > 0 {
             sfx(game, "minecraft:entity.item.pickup", pos, 0.2, 1.6);
             funnel_flap(game, pos, nbt, true);
+            slide_out_mark(game, mouth, if on_belt { [0, 1, 0] } else { neg(facing) }, &cid(&taken));
+            slide_in_mark(game, attached, facing);
             return true;
         }
     }
@@ -6305,6 +6524,20 @@ fn add3(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
 }
 
 // The axis a valve turns on, from the axis of its pipe and its axis_along_first flag.
+// The axis a valve's pipe runs along (FluidValveBlock.getPipeAxis): of the two axes that are not its facing axis,
+// the first one, or the second when axis_along_first is set. (The facing axis itself is the window with the
+// open/closed indicator.)
+fn valve_pipe_axis(game: &Game<'_>, p: [i32; 3]) -> Option<usize> {
+    let f = game
+        .native_block_property(p, "facing")
+        .and_then(|v| parse_dir(&v.to_string()))?;
+    let first = game
+        .native_block_property(p, "axis_along_first")
+        .map_or(false, |v| v == "true");
+    let others: Vec<usize> = (0..3).filter(|k| *k != axis_of(f)).collect();
+    Some(if first { others[1] } else { others[0] })
+}
+
 fn valve_axis(pipe: usize, first: bool) -> usize {
     match pipe {
         0 => {
@@ -6406,7 +6639,8 @@ fn fluid_port(game: &Game<'_>, p: [i32; 3], d: [i32; 3]) -> bool {
             Some(f) => d == neg(cw(f)),
             None => false,
         },
-        PUMP | VALVE => match game
+        VALVE => valve_pipe_axis(game, p) == Some(axis_of(d)),
+        PUMP => match game
             .native_block_property(p, "facing")
             .and_then(|v| parse_dir(&v.to_string()))
         {
@@ -6748,17 +6982,12 @@ fn walk(game: &mut Game<'_>, from: [i32; 3], dir: [i32; 3]) -> Ends {
                 }
             }
             VALVE => {
-                let f = game
-                    .native_block_property(q, "facing")
-                    .and_then(|v| parse_dir(&v.to_string()));
                 let on = game
                     .native_block_property(q, "enabled")
                     .map(|v| v == "true")
                     .unwrap_or(false);
-                if let Some(f) = f {
-                    if on && axis_of(f) == axis_of(d) {
-                        stack.push((q, d));
-                    }
+                if on && valve_pipe_axis(game, q) == Some(axis_of(d)) {
+                    stack.push((q, d));
                 }
             }
             _ => ends.worlds.push(q),
@@ -15889,6 +16118,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
         entity.data.clear();
         entity.data.push(get_int(&entity.nbt, "cnt", 16));
+        entity.data.push(get_int(&entity.nbt, "ut", 0));
         return;
     }
     if entity.id == BURNER_BE {
@@ -16152,6 +16382,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             JavaString::from("ex"),
             Tag::String(JavaString::from(ex.as_str())),
         );
+        put_text(&mut c, "xoi", &get_text(&entity.nbt, "xoi"));
+        for key in ["dsx", "dsy", "dsz", "dsn", "xox", "xoy", "xoz", "xon"] {
+            put_int(&mut c, key, get_int(&entity.nbt, key, 0));
+        }
         *tag = Some(c);
         return;
     }
@@ -16167,6 +16401,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
                 Tag::String(JavaString::from(text.as_str())),
             );
         }
+        slide_copy(&mut c, &entity.nbt);
         *tag = Some(c);
         return;
     }
@@ -16181,6 +16416,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         // the flaps swing on the client by these two
         put_int(&mut c, "fa", get_int(&entity.nbt, "fa", 0));
         put_int(&mut c, "fd", get_int(&entity.nbt, "fd", 1));
+        slide_copy(&mut c, &entity.nbt);
         *tag = Some(c);
         return;
     }
@@ -16309,6 +16545,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_f32(&mut c, "ppg", get_f32(&entity.nbt, "ppg"));
         put_int(&mut c, "psm", get_int(&entity.nbt, "psm", 0));
         put_int(&mut c, "pmv", get_int(&entity.nbt, "pmv", 0));
+        put_int(&mut c, "pdig", get_int(&entity.nbt, "pdig", 0));
         put_int(&mut c, "prr", get_int(&entity.nbt, "prr", 0));
         // (always, an empty one too: a left-out key kept the last carried blocks on show after they were set down)
         put_text(&mut c, "pcb", &get_text(&entity.nbt, "pcb"));
@@ -16323,6 +16560,13 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             Tag::String(JavaString::from(bi.as_str())),
         );
         put_int(&mut c, "sp", get_int(&entity.nbt, "sp", 0));
+        // an item put on or taken off slides: where from, where to, and a counter the client starts its slide by
+        put_text(&mut c, "xoi", &get_text(&entity.nbt, "xoi"));
+        for key in [
+            "bsn", "bsp", "bsx", "bsy", "bsz", "xon", "xox", "xoy", "xoz",
+        ] {
+            put_int(&mut c, key, get_int(&entity.nbt, key, 0));
+        }
         for key in ["cp", "cr", "ch", "cs", "bp", "bx", "by", "bz"] {
             put_int(&mut c, key, get_int(&entity.nbt, key, 0));
         }
@@ -17336,9 +17580,14 @@ pub fn submit(
                 );
             }
         }
-        if let Some((n, depth, y, _)) = single_slot_spec(game, pos, block) {
+        if let Some((c, n, _)) = single_slot_geo(game, pos, block) {
             let flt = get_text(&entity.nbt, "flt");
-            filter_item_draw_at(game, draw, &flt, n, false, Some(y), Some(depth + 0.012));
+            tilted_item_draw(game, draw, &flt, c, n);
+        }
+        if block == SMART_PIPE || block == CONTROLS_BLOCK {
+            // the block itself is a plain model; only the box follows the aim, so never let a later
+            // "nothing moves, keep the old picture" path freeze it
+            return;
         }
     }
     if block == LINK_BLOCK {
@@ -17437,6 +17686,16 @@ pub fn submit(
         for (k, (item, count)) in list.iter().take(n).enumerate() {
             let stack = stack_of(item, *count);
             let [dx, dz] = depot_spot(n, k);
+            // the newest stack slides in from the side it came from
+            let (mut sx, mut sz) = (0.0f32, 0.0f32);
+            if k + 1 == n {
+                let now = draw.game_time as f64 + f64::from(draw.partial);
+                let t = slide_progress(&DEPOT_SLIDES, pos, get_int(&entity.nbt, "dsn", 0), now);
+                let left = (1.0 - t) as f32 * 0.75;
+                sx = get_int(&entity.nbt, "dsx", 0) as f32 * left;
+                sz = get_int(&entity.nbt, "dsz", 0) as f32 * left;
+            }
+            let (dx, dz) = (dx + sx, dz + sz);
             let flat = flat_item(game, &stack);
             // a flat item lies on the depot as in Create; a solid item sits on its top (13 of 16)
             let top = if flat {
@@ -17464,6 +17723,7 @@ pub fn submit(
                 draw.pop();
             }
         }
+        slide_out_draw(game, pos, &entity.nbt, [0.5, 0.86, 0.5], draw);
         return;
     }
     if block == SPOUT {
@@ -17868,7 +18128,21 @@ pub fn submit(
         let now = draw.game_time as f64 + f64::from(draw.partial);
         let (shown, seen) = belt_view(pos, &entity.nbt, now);
         let elapsed = (now - seen).clamp(0.0, 30.0);
-        for b in shown {
+        // the stack that was just put on slides in from the side it came from
+        let in_t = slide_progress(&BELT_SLIDES, pos, get_int(&entity.nbt, "bsn", 0), now);
+        let in_p = get_int(&entity.nbt, "bsp", 500) as f32 / 1000.0;
+        let newest = shown
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                (a.1.p - in_p)
+                    .abs()
+                    .partial_cmp(&(b.1.p - in_p).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|x| x.0);
+        let sliding = in_t < 1.0 || get_int(&entity.nbt, "xon", 0) != 0;
+        for (bi, b) in shown.into_iter().enumerate() {
             let mut pf = f64::from(b.p);
             if b.moving {
                 pf += speed / 480.0 * flip_v * elapsed;
@@ -17890,6 +18164,12 @@ pub fn submit(
                     at[1] = p;
                 }
                 _ => {}
+            }
+            if in_t < 1.0 && Some(bi) == newest && slope != "vertical" {
+                let left = (1.0 - in_t) as f32 * 0.8;
+                at[0] += get_int(&entity.nbt, "bsx", 0) as f32 * left;
+                at[2] += get_int(&entity.nbt, "bsz", 0) as f32 * left;
+                at[1] += get_int(&entity.nbt, "bsy", 0) as f32 * left * 0.6;
             }
             let stack = ItemStack {
                 item: Arc::from(b.item.as_str()),
@@ -17940,7 +18220,8 @@ pub fn submit(
                 draw.pop();
             }
         }
-        if speed == 0.0 {
+        let out = slide_out_draw(game, pos, &entity.nbt, [0.5, BELT_TOP + 0.05, 0.5], draw);
+        if speed == 0.0 && !out && !(sliding && in_t < 1.0) {
             draw.keep();
         }
         return;
@@ -18186,7 +18467,10 @@ pub fn submit(
                 let mut shown = target;
                 if let Ok(mut g) = PSHOWN.lock() {
                     let map = g.get_or_insert_with(HashMap::new);
-                    if let Some(&(t0, e0)) = map.get(&pos) {
+                    if get_int(&entity.nbt, "pdig", 0) == 1 {
+                        // wearing a block away: the head stands where the piston says, it is not run on
+                        shown = target;
+                    } else if let Some(&(t0, e0)) = map.get(&pos) {
                         if (e0 - target).abs() < 0.75 {
                             let dt = (now - t0).clamp(0.0, 4.0);
                             let run = e0 + rate * dt;
@@ -19065,6 +19349,9 @@ fn node_from_state(level: &GameLevel<'_>, state: BlockStateId) -> Option<Node> {
         node.first = first;
         return Some(node);
     }
+    if kind == Kind::Backtank {
+        return Some(Node::new(kind, 1, [0, -1, 0]));
+    }
     if kind.uses_facing() {
         let front = parse_dir(props.get("facing")?)?;
         let mut node = Node::new(kind, axis_of(front), front);
@@ -19940,7 +20227,15 @@ const AS_Y: f32 = 44.0;
 const AS_W: f32 = 144.0;
 const AS_H: f32 = 18.0;
 
-const AMOUNT_BUTTONS: [AmtBtn; 0] = [];
+// (brass funnel only) Exactly <-> Up to, the two rows of Create's amount board
+const AMOUNT_BUTTONS: [AmtBtn; 1] = [AmtBtn {
+    id: 105,
+    label: "Switch Exactly / Up to",
+    x: 16.0,
+    y: 66.0,
+    w: 144.0,
+    h: 12.0,
+}];
 
 static AMT_DRAG: AtomicBool = AtomicBool::new(false);
 static AMT_AT: Mutex<Option<[i32; 3]>> = Mutex::new(None);
@@ -20011,6 +20306,18 @@ fn amount_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
         *at = Some(pos);
     }
     let tunnel = entity.id == TUNNEL_BE;
+    if id == 105 {
+        if entity.id == FUNNEL_BE {
+            let v = 1 - get_int(&entity.nbt, "ut", 0);
+            put_int(&mut entity.nbt, "ut", v);
+            let c = get_int(&entity.nbt, "cnt", 16);
+            entity.data.clear();
+            entity.data.push(c);
+            entity.data.push(v);
+            game.native_block_entity_sync(pos);
+        }
+        return;
+    }
     let (field, lo, hi) = if tunnel {
         ("mode", 0, 6)
     } else {
@@ -20031,6 +20338,9 @@ fn amount_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
     }
     entity.data.clear();
     entity.data.push(next);
+    if entity.id == FUNNEL_BE {
+        entity.data.push(get_int(&entity.nbt, "ut", 0));
+    }
     game.native_block_entity_sync(pos);
 }
 
@@ -20061,7 +20371,11 @@ fn amount_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch,
         if tunnel {
             "Distribution Mode"
         } else {
-            "Extraction Stack Size"
+            if data.get(1).copied().unwrap_or(0) == 1 {
+                "Extraction Stack Size: Up to"
+            } else {
+                "Extraction Stack Size: Exactly"
+            }
         },
         ox + 88.0,
         oy + 18.0,
@@ -20074,6 +20388,9 @@ fn amount_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch,
     };
     centred(game, batch, &shown, ox + 88.0, oy + 29.0, 0xFFF3E3B8);
     for b in AMOUNT_BUTTONS.iter() {
+        if b.id == 105 && block != "create:brass_funnel" {
+            continue;
+        }
         let on = false;
         let over = amount_hit([cursor[0] - ox, cursor[1] - oy], lo, hi) == Some(b.id);
         let face = if on {
@@ -21073,6 +21390,16 @@ fn fan_depot(game: &mut Game<'_>, depot: [i32; 3], kind: u8) {
     if left == -2 {
         return;
     }
+    // the washing, smoking, blasting or haunting shows on the item lying on the depot (as it does on a dropped one)
+    fan_process_particles(
+        game,
+        kind,
+        [
+            f64::from(depot[0]) + 0.5,
+            f64::from(depot[1]) + 0.85,
+            f64::from(depot[2]) + 0.5,
+        ],
+    );
     if left > 0 {
         set(Some((kind, left)));
         return;
@@ -21130,6 +21457,15 @@ fn fan_belt(game: &mut Game<'_>, belt: [i32; 3], kind: u8) {
             i += 1;
             continue;
         }
+        fan_process_particles(
+            game,
+            kind,
+            [
+                f64::from(belt[0]) + 0.5,
+                f64::from(belt[1]) + BELT_TOP as f64 + 0.05,
+                f64::from(belt[2]) + 0.5,
+            ],
+        );
         if left > 0 {
             items[i].pt = kind;
             items[i].pm = left;
@@ -22754,6 +23090,8 @@ struct FilterSlot {
     top: bool,
     key: u8,
     half: f64,
+    // a tilted box (the smart pipe's and the contraption controls'): its unit normal
+    nvec: Option<[f64; 3]>,
 }
 
 const SLOT_HALF: f64 = 0.25;
@@ -22767,23 +23105,106 @@ const LINK_SLOT_HALF: f64 = 0.15;
 // axis, 13/16 up, and the mode box on top.
 // The single filter box of the smart fluid pipe and of the contraption controls: (side it faces, how far from the
 // middle of the block, how high, half width).
-fn single_slot_spec(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([i32; 3], f32, f32, f64)> {
+// Where Create puts the single filter box of a smart fluid pipe (SmartPipeFilterSlot) and of contraption controls
+// (ControlsSlot), read from the jar: the middle of the box (block fractions), the unit normal it faces (up and towards
+// the front, tilted 45 / 67.5 degrees) and its half size.
+fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 3], [f64; 3], f64)> {
+    let tilted = |front: [i32; 3], elev_deg: f64| -> [f64; 3] {
+        let e = elev_deg.to_radians();
+        [
+            f64::from(front[0]) * e.cos(),
+            e.sin(),
+            f64::from(front[2]) * e.cos(),
+        ]
+    };
     if name == SMART_PIPE {
-        let axis = smart_axis(game, pos).unwrap_or(0);
-        let n = match axis {
-            2 => [1, 0, 0],
-            _ => [0, 0, -1],
+        let face = game
+            .native_block_property(pos, "face")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let dir = game
+            .native_block_property(pos, "facing")
+            .and_then(|v| parse_dir(&v.to_string()))
+            .unwrap_or([0, 0, -1]);
+        let wall = face == "wall";
+        let ceiling = face == "ceiling";
+        let front = if wall {
+            [-dir[0], 0, -dir[2]]
+        } else {
+            dir
         };
-        return Some((n, 0.3125, 0.5, 0.15));
+        let (y, z) = if ceiling {
+            (0.55, 4.6)
+        } else if wall {
+            (11.4, 0.55)
+        } else {
+            (15.45, 4.625)
+        };
+        let back = z / 16.0 - 0.5;
+        let c = [
+            0.5 + f64::from(front[0]) * back,
+            y / 16.0,
+            0.5 + f64::from(front[2]) * back,
+        ];
+        let n = tilted(front, if ceiling { -45.0 } else { 45.0 });
+        return Some((c, n, 0.255));
     }
     if name == CONTROLS_BLOCK {
-        let n = game
+        let front = game
             .native_block_property(pos, "facing")
-            .and_then(|v| parse_dir(&v))
+            .and_then(|v| parse_dir(&v.to_string()))
             .unwrap_or([0, 0, -1]);
-        return Some((n, 0.25, 0.3, 0.12));
+        let back = 5.5 / 16.0 - 0.5;
+        let c = [
+            0.5 + f64::from(front[0]) * back,
+            14.0 / 16.0,
+            0.5 + f64::from(front[2]) * back,
+        ];
+        return Some((c, tilted(front, 67.5), 0.254));
     }
     None
+}
+
+// The turns that lay a picture facing -z (an item's front) or a flat frame onto the tilted normal `n`.
+fn tilt_turns(n: [f64; 3]) -> (f32, f32) {
+    let e = n[1].clamp(-1.0, 1.0).asin();
+    let yaw = (-n[0]).atan2(-n[2]);
+    (e.to_degrees() as f32, yaw.to_degrees() as f32)
+}
+
+fn tilted_item_draw(
+    game: &Game<'_>,
+    draw: &mut BlockEntityDraw,
+    flt: &str,
+    c: [f64; 3],
+    n: [f64; 3],
+) {
+    if flt.is_empty() {
+        return;
+    }
+    let stack = ItemStack {
+        item: Arc::from(filter_icon(flt)),
+        count: 1,
+        damage: 0,
+        extra: None,
+    };
+    let (pitch, yaw) = tilt_turns(n);
+    draw.push();
+    draw.translate([
+        (c[0] + n[0] * 0.012) as f32,
+        (c[1] + n[1] * 0.012) as f32,
+        (c[2] + n[2] * 0.012) as f32,
+    ]);
+    draw.rotate_about([0.0, 1.0, 0.0], yaw, [0.0, 0.0, 0.0]);
+    draw.rotate_about([1.0, 0.0, 0.0], pitch, [0.0, 0.0, 0.0]);
+    if matches!(base_id(flt), DRILL_BLOCK | SAW_BLOCK | HARVESTER_BLOCK) {
+        draw.scale([0.5, 0.5, 0.03]);
+        game.native_draw_item(draw, &stack, DisplayContext::Gui, None, pos_seed(flt));
+    } else {
+        draw.scale([0.5, 0.5, 0.5]);
+        game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(flt));
+    }
+    draw.pop();
 }
 
 fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
@@ -22795,17 +23216,14 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
         ]
     };
     let mut out = Vec::new();
-    if let Some((n, depth, y, half)) = single_slot_spec(game, pos, name) {
+    if let Some((c, n, half)) = single_slot_geo(game, pos, name) {
         out.push(FilterSlot {
-            center: at(
-                0.5 + f64::from(n[0]) * f64::from(depth),
-                f64::from(y),
-                0.5 + f64::from(n[2]) * f64::from(depth),
-            ),
-            normal: n,
+            center: at(c[0], c[1], c[2]),
+            normal: [0, 1, 0],
             top: false,
             key: 0,
             half,
+            nvec: Some(n),
         });
     } else if name == "create:windmill_bearing" {
         // Create's rotation direction box: centred on every side of the bearing that does not face along its axis
@@ -22817,7 +23235,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
             if axis_of(*n) == axis_of(facing) {
                 continue;
             }
-            out.push(FilterSlot {
+            out.push(FilterSlot {nvec: None, 
                 center: at(
                     0.5 + f64::from(n[0]) * 0.5,
                     0.5 + f64::from(n[1]) * 0.5,
@@ -22831,7 +23249,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
         }
     } else if name == SMART_CHUTE {
         for n in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
-            out.push(FilterSlot {
+            out.push(FilterSlot {nvec: None, 
                 center: at(
                     0.5 + f64::from(n[0]) * 0.5,
                     11.0 / 16.0,
@@ -22857,7 +23275,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
             .map(|v| v.to_string() == "true")
             .unwrap_or(false);
         for (n, o, y, _) in funnel_slot_spec(f, on_belt, inline) {
-            out.push(FilterSlot {
+            out.push(FilterSlot {nvec: None, 
                 center: at(
                     0.5 + f64::from(n[0]) * f64::from(o),
                     f64::from(y),
@@ -22883,7 +23301,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
             .and_then(|v| tunnel_side_axis(&v.to_string()))
         {
             for (key, n) in tunnel_filter_faces(game, pos, axis) {
-                out.push(FilterSlot {
+                out.push(FilterSlot {nvec: None, 
                     center: at(
                         0.5 + f64::from(n[0]) * 0.5,
                         13.0 / 16.0,
@@ -22896,7 +23314,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                 });
             }
         }
-        out.push(FilterSlot {
+        out.push(FilterSlot {nvec: None, 
             center: at(0.5, 1.094, 0.5),
             normal: [0, 1, 0],
             top: true,
@@ -22916,7 +23334,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                 for s in [-1, 1] {
                     let mut n = [0i32; 3];
                     n[a] = s;
-                    out.push(FilterSlot {
+                    out.push(FilterSlot {nvec: None, 
                         center: at(
                             0.5 + f64::from(n[0]) * 0.5 - f64::from(me.front[0]) * 0.125,
                             0.5 + f64::from(n[1]) * 0.5 - f64::from(me.front[1]) * 0.125,
@@ -22939,6 +23357,39 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
     let (o, d) = game.aim()?;
     let mut best: Option<(f64, FilterSlot)> = None;
     for slot in filter_slots(game, pos, name) {
+        if let Some(n) = slot.nvec {
+            let dn = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+            if dn >= -1e-9 {
+                continue;
+            }
+            let t = ((slot.center[0] - o[0]) * n[0]
+                + (slot.center[1] - o[1]) * n[1]
+                + (slot.center[2] - o[2]) * n[2])
+                / dn;
+            if t <= 0.0 {
+                continue;
+            }
+            let hit = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+            let r = [
+                hit[0] - slot.center[0],
+                hit[1] - slot.center[1],
+                hit[2] - slot.center[2],
+            ];
+            // in-plane axes: u horizontal, v up the slope
+            let hl = (n[0] * n[0] + n[2] * n[2]).sqrt().max(1e-9);
+            let u = [-n[2] / hl, 0.0, n[0] / hl];
+            let vv = [
+                -n[1] * n[0] / hl,
+                hl,
+                -n[1] * n[2] / hl,
+            ];
+            let ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+            let rv = r[0] * vv[0] + r[1] * vv[1] + r[2] * vv[2];
+            if ru.abs() <= slot.half && rv.abs() <= slot.half && best.map_or(true, |b| t < b.0) {
+                best = Some((t, slot));
+            }
+            continue;
+        }
         let a = axis_of(slot.normal);
         if d[a].abs() < 1e-9 || d[a] * f64::from(slot.normal[a]) >= 0.0 {
             continue;
@@ -22979,6 +23430,24 @@ fn slot_frame_submit_icon(
     let Some(slot) = filter_slot_aimed(game, pos, name) else {
         return;
     };
+    if let Some(n) = slot.nvec {
+        let (pitch, yaw) = tilt_turns(n);
+        draw.push();
+        draw.translate([
+            (slot.center[0] - f64::from(pos[0]) - 0.5 + n[0] * 0.012) as f32,
+            (slot.center[1] - f64::from(pos[1]) - 0.5 + n[1] * 0.012) as f32,
+            (slot.center[2] - f64::from(pos[2]) - 0.5 + n[2] * 0.012) as f32,
+        ]);
+        draw.rotate_about([0.0, 1.0, 0.0], yaw, [0.5, 0.5, 0.5]);
+        draw.rotate_about([1.0, 0.0, 0.0], pitch, [0.5, 0.5, 0.5]);
+        let k = (slot.half / SLOT_HALF) as f32;
+        draw.translate([0.5, 0.5, 0.5]);
+        draw.scale([k, k, k]);
+        draw.translate([-0.5, -0.5, -0.5]);
+        game.native_draw_block(draw, "create:slot_frame_part", &[("axis", "z")]);
+        draw.pop();
+        return;
+    }
     let a = axis_of(slot.normal);
     let mut off = [0.0f32; 3];
     for k in 0..3 {
@@ -26665,6 +27134,8 @@ fn piston_tick(
         }
     }
     let mut moving = false;
+    // true on a tick the drill or saw is wearing a block away: the client must not run the head on meanwhile
+    let mut digging = false;
     PISTON_NEW_HIDDEN.store(pack_ok && rate != 0.0, std::sync::atomic::Ordering::Relaxed);
     if rate != 0.0 {
         // the whole chain of poles: those behind and those already out in front
@@ -26676,6 +27147,7 @@ fn piston_tick(
             if prog > 0.0 {
                 let front = pcell(pos, dir, ext + 1);
                 if piston_dig(game, pos, nbt, dir, front, speed, rate) {
+                    digging = true;
                     prog = if carried { prog.min(0.02) } else { 0.0 };
                     // a piston that is still breaking something does not set what it carries down: the age clock waits
                     put_int(nbt, "pcage", 0);
@@ -26842,6 +27314,10 @@ fn piston_tick(
         && (has_pc || moving || piston_free(game, pcell(pos, dir, ext + 1)));
     put_int(nbt, "pext", ext);
     put_f32(nbt, "ppg", prog);
+    if get_int(nbt, "pdig", 0) != i32::from(digging) {
+        changed = true;
+    }
+    put_int(nbt, "pdig", i32::from(digging));
     put_int(nbt, "psm", i32::from(smooth));
     put_int(nbt, "pmv", i32::from(smooth && moving));
     if smooth != was_smooth || (smooth && moving) || has_pc != had_pc {
@@ -30245,7 +30721,7 @@ fn link_slots(game: &Game<'_>, pos: [i32; 3]) -> Vec<FilterSlot> {
     let mut out = Vec::new();
     for (key, z) in [(0u8, 5.5f32), (1u8, 10.5f32)] {
         let c = mc_rot([0.0, (3.5 - 8.0) / 16.0, (z - 8.0) / 16.0], tx, ty);
-        out.push(FilterSlot {
+        out.push(FilterSlot {nvec: None, 
             center: [
                 f64::from(pos[0]) + 0.5 + f64::from(c[0]),
                 f64::from(pos[1]) + 0.5 + f64::from(c[1]),
@@ -32197,7 +32673,21 @@ fn backtank_submit(
     draw.rotate_about([0.0, 1.0, 0.0], degrees, pivot);
     game.native_draw_block(draw, part, &[("facing", f.as_str())]);
     draw.pop();
-    half_shaft(game, pos, neg(front), speed, draw);
+    // the shaft stands on top and turns about the vertical (BacktankRenderer: the shaft partial, axis Y)
+    let shaft = if block.contains("netherite") {
+        "create:netherite_backtank_shaft_part"
+    } else {
+        "create:copper_backtank_shaft_part"
+    };
+    draw.push();
+    draw.rotate_about(
+        [0.0, 1.0, 0.0],
+        spin_degrees(pos, 1, speed, draw),
+        [0.5, 0.5, 0.5],
+    );
+    game.native_draw_block(draw, shaft, &[("facing", "north")]);
+    draw.pop();
+    let _ = front;
     if speed == 0.0 {
         draw.keep();
     }
