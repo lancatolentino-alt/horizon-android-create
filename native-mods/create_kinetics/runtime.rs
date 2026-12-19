@@ -4269,7 +4269,84 @@ fn mixing_recipes() -> Vec<MixRecipe> {
             fluid_out: Some(("lava", 50)),
             heat: 2,
         },
+        MixRecipe {
+            inputs: vec![
+                (alts(&["minecraft:sugar"]), 1),
+                (alts(&["minecraft:cocoa_beans"]), 1),
+            ],
+            outputs: vec![],
+            fluid_in: Some(("milk", 250)),
+            fluid_out: Some(("chocolate", 250)),
+            heat: 1,
+        },
+        MixRecipe {
+            inputs: vec![(alts(&["create:bar_of_chocolate"]), 1)],
+            outputs: vec![],
+            fluid_in: None,
+            fluid_out: Some(("chocolate", 250)),
+            heat: 1,
+        },
+        MixRecipe {
+            inputs: vec![(alts(&["minecraft:honey_block"]), 1)],
+            outputs: vec![],
+            fluid_in: None,
+            fluid_out: Some(("honey", 1000)),
+            heat: 1,
+        },
     ]
+}
+
+// The compacting recipes (a press two blocks over a basin); none needs heat.
+fn compacting_recipes() -> Vec<MixRecipe> {
+    let lava = Some(("lava", 100));
+    let mut v = Vec::new();
+    let thirds: [(&'static [&'static str], &'static str); 3] = [
+        (&["minecraft:gravel"], "minecraft:andesite"),
+        (&["minecraft:calcite"], "minecraft:diorite"),
+        (&["minecraft:red_sand"], "minecraft:granite"),
+    ];
+    for (third_alts, out) in thirds {
+        v.push(MixRecipe {
+            inputs: vec![(alts(&["minecraft:flint"]), 2), (third_alts, 1)],
+            outputs: vec![(out, 1)],
+            fluid_in: lava,
+            fluid_out: None,
+            heat: 0,
+        });
+    }
+    v.push(MixRecipe {
+        inputs: vec![(alts(&["minecraft:snow_block"]), 9)],
+        outputs: vec![("minecraft:ice", 1)],
+        fluid_in: None,
+        fluid_out: None,
+        heat: 0,
+    });
+    v.push(MixRecipe {
+        inputs: vec![],
+        outputs: vec![("minecraft:honey_block", 1)],
+        fluid_in: Some(("honey", 1000)),
+        fluid_out: None,
+        heat: 0,
+    });
+    v.push(MixRecipe {
+        inputs: vec![],
+        outputs: vec![("create:bar_of_chocolate", 1)],
+        fluid_in: Some(("chocolate", 250)),
+        fluid_out: None,
+        heat: 0,
+    });
+    v.push(MixRecipe {
+        inputs: vec![
+            (alts(&["minecraft:egg"]), 1),
+            (alts(&["minecraft:sugar"]), 1),
+            (alts(&["create:cinder_flour"]), 1),
+        ],
+        outputs: vec![("create:blaze_cake_base", 1)],
+        fluid_in: None,
+        fluid_out: None,
+        heat: 0,
+    });
+    v
 }
 
 fn alts(list: &'static [&'static str]) -> &'static [&'static str] {
@@ -4328,7 +4405,17 @@ fn find_mixing(
     tank: (&str, i32),
     heat: u8,
 ) -> Option<MixRecipe> {
-    for r in mixing_recipes() {
+    find_in(mixing_recipes(), inb, outb, tank, heat)
+}
+
+fn find_in(
+    list: Vec<MixRecipe>,
+    inb: &[(String, u32)],
+    outb: &[(String, u32)],
+    tank: (&str, i32),
+    heat: u8,
+) -> Option<MixRecipe> {
+    for r in list {
         if r.heat > heat {
             continue;
         }
@@ -4511,7 +4598,7 @@ fn basin_submit(
 ) {
     let fl = get_text(&entity.nbt, "fl");
     let amt = get_int(&entity.nbt, "fa", 0);
-    if amt > 0 && matches!(fl.as_str(), "water" | "lava" | "milk") {
+    if amt > 0 && drawable_fluid(fl.as_str()) {
         let level = ((amt * 8 + BASIN_CAP - 1) / BASIN_CAP)
             .clamp(1, 8)
             .to_string();
@@ -4880,6 +4967,9 @@ fn pressing_fixed(item: &str) -> Option<&'static str> {
 
 // Whether something pressable lies under the press: on a depot one or two blocks down, or on the ground.
 fn pressable_below(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    if compact_pick(game, pos).is_some() {
+        return true;
+    }
     for below in [1, 2] {
         let p = [pos[0], pos[1] - below, pos[2]];
         if game.native_block(p) == DEPOT_BLOCK {
@@ -5045,6 +5135,55 @@ fn press_target(game: &mut Game<'_>, pos: [i32; 3]) -> Option<(String, i32, bool
         .map(|e| (e.stack.item.to_string(), 2, false))
 }
 
+// The recipe a press over a basin would run now.
+fn compact_pick(game: &mut Game<'_>, pos: [i32; 3]) -> Option<MixRecipe> {
+    let basin = [pos[0], pos[1] - 2, pos[2]];
+    if game.native_block(basin) != BASIN_BLOCK {
+        return None;
+    }
+    let (inb, outb, tf, ta) = game.native_with_mod_block_entity(basin, |e| {
+        (
+            bag_read(&e.nbt, "in"),
+            bag_read(&e.nbt, "out"),
+            get_text(&e.nbt, "fl"),
+            get_int(&e.nbt, "fa", 0),
+        )
+    })?;
+    find_in(compacting_recipes(), &inb, &outb, (tf.as_str(), ta), 2)
+}
+
+// Presses what lies in the basin two blocks under the press. True when a recipe ran.
+fn compact_now(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let Some(recipe) = compact_pick(game, pos) else {
+        return false;
+    };
+    let basin = [pos[0], pos[1] - 2, pos[2]];
+    let _ = game.native_with_mod_block_entity(basin, |e| {
+        let mut inb = bag_read(&e.nbt, "in");
+        let mut outb = bag_read(&e.nbt, "out");
+        for (alts, n) in recipe.inputs.iter() {
+            alt_take(&mut inb, alts, *n);
+        }
+        for (item, n) in recipe.outputs.iter() {
+            bag_add(&mut outb, item, *n);
+        }
+        bag_write(&mut e.nbt, "in", &inb);
+        bag_write(&mut e.nbt, "out", &outb);
+        let mut fluid = get_text(&e.nbt, "fl");
+        let mut amount = get_int(&e.nbt, "fa", 0);
+        if let Some((_, n)) = recipe.fluid_in {
+            amount -= n;
+        }
+        if let Some((f, n)) = recipe.fluid_out {
+            fluid = f.to_string();
+            amount += n;
+        }
+        fluid_put(&mut e.nbt, &fluid, amount.max(0));
+    });
+    game.native_block_entity_sync(basin);
+    true
+}
+
 fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     // the head hits: the belt sound on a belt, the heavy one otherwise (also on an empty strike); the window game
     // shows the item particles from the counter "ph" and the item "pi" (client_fx)
@@ -5064,6 +5203,9 @@ fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         put_int(nbt, "ph", strikes);
         put_int(nbt, "pd", depth);
         put_text(nbt, "pi", &item);
+    }
+    if compact_now(game, pos) {
+        return;
     }
     for below in [1, 2] {
         if press_one(game, [pos[0], pos[1] - below, pos[2]]) {
@@ -5440,7 +5582,7 @@ fn belt_hand_over(
         f64::from(along[2]) * s * v,
     ];
     if item.count == 1 && game.native_block(next) == DRAIN {
-        if bucket_fluid(&item.item).is_some() && drain_accept(game, next, &item.item) {
+        if drain_content(&item.item).is_some() && drain_accept(game, next, &item.item) {
             return true;
         }
     }
@@ -6579,8 +6721,44 @@ fn fluid_bucket(fluid: &str) -> Option<&'static str> {
         "water" => Some("minecraft:water_bucket"),
         "lava" => Some("minecraft:lava_bucket"),
         "milk" => Some("minecraft:milk_bucket"),
+        "honey" => Some("create:honey_bucket"),
+        "chocolate" => Some("create:chocolate_bucket"),
         _ => None,
     }
+}
+
+// The fluids that have a picture (fluid_level_part and the others of the hmod).
+fn drawable_fluid(fl: &str) -> bool {
+    matches!(fl, "water" | "lava" | "milk" | "honey" | "chocolate" | "tea")
+}
+
+// What a full item gives an item drain: the fluid, how much, and what is left in the hand.
+fn drain_content(item: &str) -> Option<(&'static str, i32, &'static str)> {
+    if let Some(f) = bucket_fluid(item) {
+        return Some((f, BUCKET, "minecraft:bucket"));
+    }
+    match item {
+        "minecraft:honey_bottle" => Some(("honey", 250, "minecraft:glass_bottle")),
+        "create:builders_tea" => Some(("tea", 250, "minecraft:glass_bottle")),
+        _ => None,
+    }
+}
+
+// Spout fillings: (item, fluid, amount, result).
+const FILLINGS: &[(&str, &str, i32, &str)] = &[
+    ("minecraft:glass_bottle", "honey", 250, "minecraft:honey_bottle"),
+    ("minecraft:glass_bottle", "tea", 250, "create:builders_tea"),
+    ("minecraft:apple", "honey", 250, "create:honeyed_apple"),
+    ("minecraft:sweet_berries", "chocolate", 250, "create:chocolate_glazed_berries"),
+    ("minecraft:bread", "milk", 250, "create:sweet_roll"),
+    ("create:blaze_cake_base", "lava", 250, "create:blaze_cake"),
+];
+
+fn filling_of(item: &str, fluid: &str, amt: i32) -> Option<(i32, &'static str)> {
+    FILLINGS
+        .iter()
+        .find(|f| f.0 == item && f.1 == fluid && amt >= f.2)
+        .map(|f| (f.2, f.3))
 }
 
 fn bucket_fluid(item: &str) -> Option<&'static str> {
@@ -6588,6 +6766,8 @@ fn bucket_fluid(item: &str) -> Option<&'static str> {
         "minecraft:water_bucket" => Some("water"),
         "minecraft:lava_bucket" => Some("lava"),
         "minecraft:milk_bucket" => Some("milk"),
+        "create:honey_bucket" => Some("honey"),
+        "create:chocolate_bucket" => Some("chocolate"),
         _ => None,
     }
 }
@@ -6597,6 +6777,9 @@ fn fluid_title(fluid: &str) -> &'static str {
         "water" => "Water",
         "lava" => "Lava",
         "milk" => "Milk",
+        "honey" => "Honey",
+        "chocolate" => "Chocolate",
+        "tea" => "Builder's Tea",
         _ => "Fluid",
     }
 }
@@ -7793,7 +7976,7 @@ const DRAIN_TIME: i32 = 30;
 
 // Loads a full bucket into the drain: it is held for a while, tipped and emptied, then given back.
 fn drain_load(nbt: &mut Compound, item: &str, now: i32) -> bool {
-    let Some(fl) = bucket_fluid(item) else {
+    let Some((fl, amount, _)) = drain_content(item) else {
         return false;
     };
     if !get_text(nbt, "hi").is_empty() {
@@ -7801,7 +7984,7 @@ fn drain_load(nbt: &mut Compound, item: &str, now: i32) -> bool {
     }
     let cur = get_int(nbt, "fa", 0);
     let cf = get_text(nbt, "fl");
-    if cur + BUCKET > SPOUT_CAP || (cur > 0 && cf != fl) {
+    if cur + amount > SPOUT_CAP || (cur > 0 && cf != fl) {
         return false;
     }
     nbt.insert(JavaString::from("hi"), Tag::String(JavaString::from(item)));
@@ -7817,7 +8000,7 @@ fn drain_accept(game: &mut Game<'_>, pos: [i32; 3], item: &str) -> bool {
         .unwrap_or(false);
     if ok {
         game.native_block_entity_sync(pos);
-        let fl = bucket_fluid(item).unwrap_or("water");
+        let fl = drain_content(item).map(|c| c.0).unwrap_or("water");
         bucket_sfx(game, fl, false, pos);
     }
     ok
@@ -7828,10 +8011,11 @@ fn drain_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     let held = get_text(nbt, "hi");
     if !held.is_empty() {
         if now.wrapping_sub(get_int(nbt, "ht", now)) >= DRAIN_TIME {
-            if let Some(fl) = bucket_fluid(&held) {
+            let left = drain_content(&held).map(|(fl, a, left)| {
                 let amt = get_int(nbt, "fa", 0);
-                fluid_put(nbt, fl, amt + BUCKET);
-            }
+                fluid_put(nbt, fl, amt + a);
+                left
+            });
             nbt.remove(&JavaString::from("hi"));
             nbt.remove(&JavaString::from("ht"));
             let at = [
@@ -7839,7 +8023,12 @@ fn drain_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
                 f64::from(pos[1]) + 1.0,
                 f64::from(pos[2]) + 0.5,
             ];
-            game.spawn_item(stack_of("minecraft:bucket", 1), at, [0.0, 0.15, 0.0], 10);
+            game.spawn_item(
+                stack_of(left.unwrap_or("minecraft:bucket"), 1),
+                at,
+                [0.0, 0.15, 0.0],
+                10,
+            );
             game.native_block_entity_sync(pos);
         }
         return;
@@ -7848,7 +8037,7 @@ fn drain_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     let (x, y, z) = (f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
     let found = game.native_item_entities(&dim, [x, y + 0.6, z], [x + 1.0, y + 1.9, z + 1.0]);
     for e in found {
-        if e.stack.count == 0 || bucket_fluid(&e.stack.item).is_none() {
+        if e.stack.count == 0 || drain_content(&e.stack.item).is_none() {
             continue;
         }
         let mut probe = nbt.clone();
@@ -7953,7 +8142,39 @@ fn spout_holds(game: &mut Game<'_>, belt: [i32; 3], item: &str) -> bool {
     if item == "minecraft:bucket" {
         return amt >= BUCKET && fluid_bucket(&fluid).is_some();
     }
+    if filling_of(item, &fluid, amt).is_some() {
+        return true;
+    }
     item == "create:powdered_obsidian" && fluid == "lava" && amt >= 500
+}
+
+// A filling of the table for the item under the spout: (the item, what it becomes, the fluid it takes, 1 depot / 2 belt).
+fn spout_fill_job(
+    game: &mut Game<'_>,
+    below: [i32; 3],
+    fluid: &str,
+    amt: i32,
+) -> Option<(String, String, i32, u8)> {
+    if amt <= 0 || fluid.is_empty() {
+        return None;
+    }
+    let mut cands: Vec<(String, u8)> = Vec::new();
+    if let Some(Some((item, _))) = depot_at(game, below) {
+        cands.push((item, 1));
+    }
+    if let Some(items) = belt_items_at(game, below) {
+        for b in items.iter() {
+            if (b.p - 0.5).abs() < 0.12 {
+                cands.push((b.item.clone(), 2));
+            }
+        }
+    }
+    for (item, kind) in cands {
+        if let Some((need, to)) = filling_of(&item, fluid, amt) {
+            return Some((item, to.to_string(), need, kind));
+        }
+    }
+    None
 }
 
 // A filling step of a sequenced assembly recipe for the item under the spout: (the item, what it becomes, the fluid it
@@ -8034,6 +8255,7 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     }
     let seq_job = if job.is_none() {
         spout_seq_job(game, below, &fluid, amt)
+            .or_else(|| spout_fill_job(game, below, &fluid, amt))
     } else {
         None
     };
@@ -8277,7 +8499,7 @@ fn bucket_click(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     let Some(item) = game.held().map(|h| h.item.to_string()) else {
         return false;
     };
-    if game.native_block(pos) == DRAIN && bucket_fluid(&item).is_some() {
+    if game.native_block(pos) == DRAIN && drain_content(&item).is_some() {
         if drain_accept(game, pos, &item) {
             if !game.creative {
                 game.consume_held();
@@ -17188,7 +17410,7 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if name == TANK || name == SPOUT || name == DRAIN {
         let bucket = held_item
             .as_deref()
-            .map(|h| h == "minecraft:bucket" || bucket_fluid(h).is_some())
+            .map(|h| h == "minecraft:bucket" || bucket_fluid(h).is_some() || (name == DRAIN && drain_content(h).is_some()))
             .unwrap_or(false);
         if bucket {
             // Every click event of a tap is cancelled, so the bucket never places water beside the block.
@@ -17729,7 +17951,7 @@ pub fn submit(
     if block == SPOUT {
         let fl = get_text(&entity.nbt, "fl");
         let amt = get_int(&entity.nbt, "fa", 0);
-        if matches!(fl.as_str(), "water" | "lava" | "milk") && amt > 0 {
+        if drawable_fluid(fl.as_str()) && amt > 0 {
             // the fluid inside the spout, seen through its window (SpoutRenderer: x and z 2.5 to 13.5 pixels, from 2.5 pixels up 7 pixels at most)
             let level = (amt as f32 / SPOUT_CAP as f32).clamp(0.175, 1.0);
             let sy = 7.0 * level / 15.98;
@@ -17813,7 +18035,7 @@ pub fn submit(
             draw.pop();
         }
         if working
-            && matches!(sf.as_str(), "water" | "lava" | "milk")
+            && drawable_fluid(sf.as_str())
             && radius < -0.001
             && left >= 0.0
         {
@@ -17878,14 +18100,14 @@ pub fn submit(
             draw.rotate_about([0.0, 0.0, 1.0], -tilt, [0.0, 0.0, 0.0]);
             game.native_draw_item(draw, &stack, DisplayContext::Ground, None, pos[0] ^ pos[2]);
             draw.pop();
-            if let Some(f) = bucket_fluid(&hi) {
+            if let Some((f, a, _)) = drain_content(&hi) {
                 if el >= 8.0 {
                     game.native_draw_block(draw, "create:pour_part", &[("fluid", f)]);
                 }
                 if fl.is_empty() {
                     fl = f.to_string();
                 }
-                amt += (BUCKET as f32 * prog) as i32;
+                amt += (a as f32 * prog) as i32;
             }
         }
         if amt > 0 && !fl.is_empty() {
@@ -34857,6 +35079,8 @@ fn attr_fluid_of(id: &str) -> Option<&'static str> {
         "water" => Some("minecraft:water"),
         "lava" => Some("minecraft:lava"),
         "milk" => Some("neoforge:milk"),
+        "honey" => Some("create:honey"),
+        "chocolate" => Some("create:chocolate"),
         _ => None,
     }
 }
