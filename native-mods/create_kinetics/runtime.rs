@@ -4538,7 +4538,116 @@ fn sect() -> String {
 // presses every item lying in the two blocks under the press (put a block two below it and drop
 // the items on it). The recipes are Create pressing recipes.
 
-fn pressing(item: &str) -> Option<&'static str> {
+// The sequenced assembly recipes, kept for the machines that look items up without a game at hand (the press tests
+// items inside block entity closures): (transitional item, steps in the sequence, loops, kinds of the steps, results).
+struct SeqRec {
+    trans: String,
+    loops: usize,
+    kinds: Vec<String>,
+    results: Vec<(String, u32, f32)>,
+}
+
+static SEQ_CACHE: Mutex<Option<Vec<SeqRec>>> = Mutex::new(None);
+
+fn seq_cache_fill(game: &Game<'_>) {
+    let Ok(mut g) = SEQ_CACHE.lock() else { return };
+    if g.is_some() {
+        return;
+    }
+    let mut out = Vec::new();
+    for r in game.native_recipes_of_type("create:sequenced_assembly") {
+        let j: &serde_json::Value = &r.json;
+        let trans = j
+            .get("transitional_item")
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kinds: Vec<String> = j
+            .get("sequence")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|s| s.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let results: Vec<(String, u32, f32)> = j
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|o| {
+                        (
+                            o.get("id")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| o.get("item").and_then(|v| v.as_str()))
+                                .unwrap_or("minecraft:air")
+                                .to_string(),
+                            o.get("count").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32,
+                            o.get("chance").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let loops = j.get("loops").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        if !trans.is_empty() && !kinds.is_empty() {
+            out.push(SeqRec {
+                trans,
+                loops,
+                kinds,
+                results,
+            });
+        }
+    }
+    *g = Some(out);
+}
+
+// What a transitional item becomes when the machine of `kind` does the step it waits for (None: it does not wait for
+// that machine).
+fn seq_machine_result(item: &str, kind: &str) -> Option<String> {
+    let (base, n) = seq_state(base_id(item))?;
+    let g = SEQ_CACHE.lock().ok()?;
+    let rec = g.as_ref()?.iter().find(|r| r.trans == base)?;
+    if rec.kinds.get(n % rec.kinds.len())?.as_str() != kind {
+        return None;
+    }
+    if (n + 1) / rec.kinds.len() >= rec.loops {
+        let total: f32 = rec.results.iter().map(|r| r.2).sum();
+        let mut number = fan_rand() * total;
+        let mut last = "minecraft:air".to_string();
+        for r in rec.results.iter() {
+            last = r.0.clone();
+            number -= r.2;
+            if number < 0.0 {
+                return Some(last);
+            }
+        }
+        return Some(last);
+    }
+    Some(format!("{}_s{}", base, n + 1))
+}
+
+fn seq_machine_waits(item: &str, kind: &str) -> bool {
+    let Some((base, n)) = seq_state(base_id(item)) else {
+        return false;
+    };
+    let Ok(g) = SEQ_CACHE.lock() else { return false };
+    g.as_ref()
+        .and_then(|v| v.iter().find(|r| r.trans == base))
+        .and_then(|r| r.kinds.get(n % r.kinds.len()))
+        .map_or(false, |k| k == kind)
+}
+
+fn pressing(item: &str) -> Option<String> {
+    if let Some(r) = pressing_fixed(item) {
+        return Some(r.to_string());
+    }
+    seq_machine_result(item, "create:pressing")
+}
+
+fn pressing_fixed(item: &str) -> Option<&'static str> {
     match item {
         "minecraft:iron_ingot" => Some("create:iron_sheet"),
         "minecraft:copper_ingot" => Some("create:copper_sheet"),
@@ -4546,9 +4655,6 @@ fn pressing(item: &str) -> Option<&'static str> {
         "create:brass_ingot" => Some("create:brass_sheet"),
         "create:pulp" => Some("create:cardboard"),
         "minecraft:sugar_cane" => Some("minecraft:paper"),
-        // sequenced assembly: the pressing steps of the sturdy sheet
-        "create:unprocessed_obsidian_sheet_s1" => Some("create:unprocessed_obsidian_sheet_s2"),
-        "create:unprocessed_obsidian_sheet_s2" => Some("create:sturdy_sheet"),
         _ => None,
     }
 }
@@ -4755,7 +4861,7 @@ fn press_now(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
         let mut rest = e.stack.clone();
         rest.count = e.stack.count.saturating_sub(1);
         if game.native_set_item_entity(&dim, e.id, rest) {
-            game.spawn_item(stack_of(result, 1), e.position, [0.0, 0.1, 0.0], 10);
+            game.spawn_item(stack_of(&result, 1), e.position, [0.0, 0.1, 0.0], 10);
             return;
         }
     }
@@ -4768,6 +4874,7 @@ fn press_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
     }
+    seq_cache_fill(game);
     let rpm = speed.abs();
     let phase = get_f32(nbt, "pp");
     if rpm < 1.0 {
@@ -7620,6 +7727,56 @@ fn spout_holds(game: &mut Game<'_>, belt: [i32; 3], item: &str) -> bool {
     item == "create:powdered_obsidian" && fluid == "lava" && amt >= 500
 }
 
+// A filling step of a sequenced assembly recipe for the item under the spout: (the item, what it becomes, the fluid it
+// takes, 1 for a depot and 2 for a belt).
+fn spout_seq_job(
+    game: &mut Game<'_>,
+    below: [i32; 3],
+    fluid: &str,
+    amt: i32,
+) -> Option<(String, String, i32, u8)> {
+    if amt <= 0 || fluid.is_empty() {
+        return None;
+    }
+    let mut cands: Vec<(String, u8)> = Vec::new();
+    if let Some(Some((item, _))) = depot_at(game, below) {
+        cands.push((item, 1));
+    }
+    if let Some(items) = belt_items_at(game, below) {
+        for b in items.iter() {
+            if (b.p - 0.5).abs() < 0.12 {
+                cands.push((b.item.clone(), 2));
+            }
+        }
+    }
+    for (item, kind) in cands {
+        let Some((j, step)) = seq_find(game, &item) else {
+            continue;
+        };
+        let Some(st) = seq_step(&j, step) else {
+            continue;
+        };
+        if st.get("type").and_then(|v| v.as_str()) != Some("create:filling") {
+            continue;
+        }
+        let Some(f) = st
+            .get("ingredients")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(1))
+        else {
+            continue;
+        };
+        let id = f.get("fluid").and_then(|v| v.as_str()).unwrap_or("");
+        let need = f.get("amount").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let name = id.rsplit(':').next().unwrap_or(id);
+        if name == fluid && need > 0 && amt >= need {
+            let (to, _) = seq_advance(&j, step);
+            return Some((item, to, need, kind));
+        }
+    }
+    None
+}
+
 fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
     let fluid = get_text(nbt, "fl");
     let amt = get_int(nbt, "fa", 0);
@@ -7646,6 +7803,16 @@ fn spout_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
             ));
         }
     }
+    let seq_job = if job.is_none() {
+        spout_seq_job(game, below, &fluid, amt)
+    } else {
+        None
+    };
+    let job = job.or_else(|| {
+        seq_job
+            .as_ref()
+            .map(|(a, b, c, d)| (a.as_str(), b.as_str(), *c, *d))
+    });
     let Some((from, to, cost, kind)) = job else {
         if working {
             // SpoutBlockEntity: the item is filled 15 ticks in and the stream goes on until the 20th
@@ -9274,6 +9441,7 @@ fn saw_top(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, sp
             }
         }
     }
+    seq_cache_fill(game);
     let off = if speed < 0.0 { -1 } else { 1 };
     let mdir = if me.first { [0, 0, -off] } else { [off, 0, 0] };
     if speed.abs() >= 1.0 {
@@ -9310,7 +9478,17 @@ fn saw_top(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, me: &Node, sp
             if timer <= 0 {
                 outs = match &rec {
                     Some(r) => roll_outputs(game, pos, r, count),
-                    None => vec![(item, count)],
+                    None => match seq_machine_result(&item, "create:cutting") {
+                        // a sequenced assembly step: one item moves on, the rest of the stack is left as it is
+                        Some(to) => {
+                            let mut v = vec![(to, 1)];
+                            if count > 1 {
+                                v.push((item, count - 1));
+                            }
+                            v
+                        }
+                        None => vec![(item, count)],
+                    },
                 };
                 input.clear();
                 timer = -1;
@@ -15641,6 +15819,7 @@ pub fn ticks(block: &str, ticks: &mut bool) {
 }
 
 pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    seq_cache_fill(game);
     attr_ensure(game);
     if game.native_window() {
         client_fx(game, pos, &entity.nbt);
@@ -16250,9 +16429,24 @@ fn stack_of(item: &str, count: u32) -> ItemStack {
     ItemStack {
         item: Arc::from(item),
         count,
-        damage: 0,
+        damage: seq_damage(item),
         extra: None,
     }
+}
+
+// The durability bar of a half-finished sequenced assembly item, as in Java: it fills as the steps are done. The
+// stack has `total - steps done` damage of `total`, so the bar shows the steps done.
+fn seq_damage(item: &str) -> u32 {
+    let Ok(g) = SEQ_CACHE.lock() else { return 0 };
+    let Some(list) = g.as_ref() else { return 0 };
+    if let Some((base, n)) = seq_state(item) {
+        if let Some(r) = list.iter().find(|r| r.trans == base) {
+            return (r.kinds.len() * r.loops).saturating_sub(n) as u32;
+        }
+    }
+    list.iter()
+        .find(|r| r.trans == item)
+        .map_or(0, |r| (r.kinds.len() * r.loops) as u32)
 }
 
 // Where taken items appear: at the player eyes, so they are picked up at once.
@@ -17125,7 +17319,23 @@ pub fn submit(
         || block == SMART_PIPE
         || block == CONTROLS_BLOCK
     {
-        slot_frame_submit(game, pos, block, draw);
+        if block == "create:windmill_bearing" {
+            let ccw = get_int(&entity.nbt, "wdir", 1) < 0;
+            slot_frame_submit_icon(game, pos, block, draw, Some(if ccw { "ccw" } else { "cw" }));
+        } else {
+            slot_frame_submit(game, pos, block, draw);
+        }
+        if block == SMART_PIPE || block == CONTROLS_BLOCK {
+            // (for the log: does the drawing of these two boxes run at all?)
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 600 == 0 {
+                log::info!(
+                    "create: slot box {block} {pos:?} slots {} aimed {}",
+                    filter_slots(game, pos, block).len(),
+                    filter_slot_aimed(game, pos, block).is_some()
+                );
+            }
+        }
         if let Some((n, depth, y, _)) = single_slot_spec(game, pos, block) {
             let flt = get_text(&entity.nbt, "flt");
             filter_item_draw_at(game, draw, &flt, n, false, Some(y), Some(depth + 0.012));
@@ -22616,7 +22826,7 @@ fn filter_slots(game: &Game<'_>, pos: [i32; 3], name: &str) -> Vec<FilterSlot> {
                 normal: *n,
                 top: true,
                 key: 0,
-                half: SLOT_HALF,
+                half: 0.15,
             });
         }
     } else if name == SMART_CHUTE {
@@ -22755,6 +22965,17 @@ fn filter_box_hit(game: &Game<'_>, pos: [i32; 3], name: &str) -> bool {
 // Create outlines a filter or settings box only while the crosshair is on that very box. This draws the same
 // thin frame, as a model, around the slot being aimed at; nothing shows for the other slots of the block.
 fn slot_frame_submit(game: &Game<'_>, pos: [i32; 3], name: &str, draw: &mut BlockEntityDraw) {
+    slot_frame_submit_icon(game, pos, name, draw, None);
+}
+
+// The frame of the aimed box and, inside it, a small picture (the windmill's turning direction).
+fn slot_frame_submit_icon(
+    game: &Game<'_>,
+    pos: [i32; 3],
+    name: &str,
+    draw: &mut BlockEntityDraw,
+    icon: Option<&str>,
+) {
     let Some(slot) = filter_slot_aimed(game, pos, name) else {
         return;
     };
@@ -22782,6 +23003,13 @@ fn slot_frame_submit(game: &Game<'_>, pos: [i32; 3], name: &str, draw: &mut Bloc
         draw.translate([-0.5, -0.5, -0.5]);
     }
     game.native_draw_block(draw, "create:slot_frame_part", &[("axis", axis)]);
+    if let Some(dir) = icon {
+        game.native_draw_block(
+            draw,
+            "create:windmill_dir_part",
+            &[("axis", axis), ("dir", dir)],
+        );
+    }
     draw.pop();
 }
 
@@ -26445,10 +26673,10 @@ fn piston_tick(
         // a drill or saw in the way of the head: it wears the block ahead away first, the head waits
         if rate > 0.0 && pack_ok && ext < range {
             let carried = piston_has_pc(nbt) && get_int(nbt, "pcd", 0) > 0;
-            if (carried && prog >= 0.5) || (!carried && prog > 0.0) {
+            if prog > 0.0 {
                 let front = pcell(pos, dir, ext + 1);
                 if piston_dig(game, pos, nbt, dir, front, speed, rate) {
-                    prog = if carried { prog.min(0.98) } else { 0.0 };
+                    prog = if carried { prog.min(0.02) } else { 0.0 };
                     // a piston that is still breaking something does not set what it carries down: the age clock waits
                     put_int(nbt, "pcage", 0);
                     changed = true;
@@ -27612,8 +27840,8 @@ mod tests {
 
     #[test]
     fn pressing_recipes() {
-        assert_eq!(pressing("minecraft:iron_ingot"), Some("create:iron_sheet"));
-        assert_eq!(pressing("minecraft:sugar_cane"), Some("minecraft:paper"));
+        assert_eq!(pressing("minecraft:iron_ingot").as_deref(), Some("create:iron_sheet"));
+        assert_eq!(pressing("minecraft:sugar_cane").as_deref(), Some("minecraft:paper"));
         assert_eq!(pressing("minecraft:dirt"), None);
     }
 
@@ -33145,6 +33373,85 @@ fn fmenu_hit(at: [f32; 2]) -> Option<i32> {
 
 // A filled ghost slot's tooltip gets "Keybind: <key>, Freq. #n" in gold (LinkedControllerScreen.getTooltipFromContainerItem:
 // slots 0 to 11 (game slots 300 to 311), the key of ControlsUtil.standardControls[slot / 2], the frequency 1 + slot % 2).
+// "iron nuggets" from an id or a tag ("c:nuggets/iron"), in title case.
+fn seq_words(v: &serde_json::Value) -> String {
+    let first = match v {
+        serde_json::Value::Array(a) => a.first().unwrap_or(v),
+        _ => v,
+    };
+    let raw = first
+        .get("item")
+        .and_then(|x| x.as_str())
+        .or_else(|| first.get("tag").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let path = raw.rsplit(':').next().unwrap_or(raw);
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.reverse();
+    let text = parts.join(" ").replace('_', " ");
+    text.split(' ')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// SequencedAssemblyItem's tooltip: the steps done of all of them and what the next one is (the lines of
+// create.recipe.assembly.progress and .next).
+fn seq_tooltip(
+    game: &Game<'_>,
+    stack: &ItemStack,
+    lines: &mut Vec<(horizon_client::text::Text, u32)>,
+) {
+    let Some((j, step)) = seq_find(game, &stack.item) else {
+        return;
+    };
+    let len = j
+        .get("sequence")
+        .and_then(|v| v.as_array())
+        .map_or(0, |a| a.len());
+    let loops = j.get("loops").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    if len == 0 {
+        return;
+    }
+    let Some(st) = seq_step(&j, step) else { return };
+    let next = match st.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "create:pressing" => "Process in Press".to_string(),
+        "create:cutting" => "Cut with Saw".to_string(),
+        "create:filling" => {
+            let f = st
+                .get("ingredients")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|f| f.get("fluid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            "Spout ".to_string() + fluid_title(f.rsplit(':').next().unwrap_or(f))
+        }
+        "create:deploying" => {
+            let what = st
+                .get("ingredients")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .map(seq_words)
+                .unwrap_or_default();
+            "Deploy ".to_string() + &what
+        }
+        _ => return,
+    };
+    let text = |s: String| horizon_client::text::Text::literal(s);
+    lines.push((
+        text(format!("Progress: {}/{}", step, len * loops)),
+        0xAAAAAAFF,
+    ));
+    lines.push((text(format!("Next: {next}")), 0xAAAAAAFF));
+}
+
 pub fn tooltip(
     game: &Game<'_>,
     stack: &ItemStack,
@@ -33156,6 +33463,10 @@ pub fn tooltip(
     }
     if &*stack.item == ATTR_FILTER {
         att_tooltip(game, stack, lines);
+        return;
+    }
+    if seq_state(&stack.item).is_some() {
+        seq_tooltip(game, stack, lines);
         return;
     }
     if !game.native_screen_shown()
