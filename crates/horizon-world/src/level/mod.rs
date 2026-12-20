@@ -1119,6 +1119,20 @@ impl Behaviours {
     ) -> i32 {
         self.sim(level, ticks).best_neighbor_signal(pos)
     }
+    /// `SignalGetter.getSignal(pos.relative(direction), direction)`: the
+    /// signal the neighbour on `direction` gives toward `pos`, as a repeater
+    /// reads its input from behind.
+    pub fn signal_from<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        direction: Direction,
+    ) -> i32 {
+        let n = direction.normal();
+        self.sim(level, ticks)
+            .signal(pos.offset(n[0], n[1], n[2]), direction)
+    }
     /// `BlockState.onProjectileHit` of a target block (`TargetBlock`) hit by
     /// a projectile at `location` on the face with normal `face`; `arrow`
     /// for an `AbstractArrow`. Returns the output strength, or None when the
