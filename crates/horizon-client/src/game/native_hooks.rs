@@ -2946,6 +2946,26 @@ impl Game<'_> {
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         self.with_level(|b, level, ticks| b.best_neighbor_signal(level, ticks, at))
     }
+    /// The redstone signal the neighbour of the block at `pos` on its `face`
+    /// (a unit vector, `[0, 0, 1]` for south) gives toward it, 0 to 15
+    /// (`SignalGetter.getSignal(pos.relative(face), face)`), as a repeater
+    /// reads its input from behind and a latch its reset from the side. Unlike
+    /// `native_neighbor_signal` it leaves out the other five neighbours, so a
+    /// block that gives out signal on its front does not read it back. 0 on a
+    /// client's copy of the world, for another dimension and for a `face` that
+    /// is no unit vector. API @API:native_signal_from@.
+    pub(super) fn native_signal_from(&mut self, dimension: &str, pos: [i32; 3], face: [i32; 3]) -> i32 {
+        if (self.serving.is_none() && self.options.dedicated.is_none())
+            || dimension != self.dim.id()
+        {
+            return 0;
+        }
+        let Some(direction) = Direction::ALL.into_iter().find(|d| d.normal() == face) else {
+            return 0;
+        };
+        let at = BlockPos::new(pos[0], pos[1], pos[2]);
+        self.with_level(|b, level, ticks| b.signal_from(level, ticks, at, direction))
+    }
     /// The light at `pos` in the world in place, as `(block, sky)`, each 0 to
     /// 15 (`Level.getBrightness` for `LightLayer.BLOCK` and `LightLayer.SKY`).
     /// A solar panel checks for full sky light above it, a lamp or a mob farm
