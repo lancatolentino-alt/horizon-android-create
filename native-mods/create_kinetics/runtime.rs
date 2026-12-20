@@ -17480,6 +17480,8 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     saved_reapply(game);
     let held_item = game.held().map(|h| h.item.to_string());
+    let clicked = game.native_block(pos);
+    let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
     if game.native_block(pos) == LINK_BLOCK && held_item.as_deref() == Some(GAUGE_BLOCK) {
         if fresh_click(game, pos) && gauge_link_click(game, pos) {
             *canceled = true;
@@ -18163,7 +18165,6 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             game.native_chat(&line);
         }
     }
-    let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
     if clicked == GAUGE_BLOCK && game.held().map_or(false, |h| !name_text(h).is_empty()) {
         if fresh_click(game, pos) {
             let name = game.held().map(name_text).unwrap_or_default();
@@ -18279,7 +18280,7 @@ pub fn submit(
     }
     if panel_block(&block) {
         if block == GAUGE_BLOCK {
-            gauge_submit(game, pos, entity, draw);
+            factory_gauge_submit(game, pos, entity, draw);
         } else {
             panel_submit(game, pos, &block, entity, draw);
         }
@@ -37412,8 +37413,7 @@ fn diode_click(game: &mut Game<'_>, pos: [i32; 3], kind: usize) {
     let now = prop_on(game, pos, key);
     set_flag(game, pos, key, !now);
     game.native_update_signal_neighbors(&dim, pos);
-    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
-    game.native_play_sound("minecraft:block.lever.click", at, 4, 0.3, if now { 0.5 } else { 0.6 });
+    sfx(game, "minecraft:block.lever.click", pos, 0.3, if now { 0.5 } else { 0.6 });
 }
 
 // The delay board: the setting in ticks, shown as ticks, seconds or minutes as Create's does, 2 ticks up to 60 minutes.
@@ -37610,7 +37610,9 @@ fn detector_slots(game: &Game<'_>, pos: [i32; 3], has_bottom: bool) -> Vec<Filte
             normal: n,
             top: false,
             key: 120 + k as u8,
-        })
+            half: SLOT_HALF,
+    nvec: None,
+})
         .collect()
 }
 
@@ -38183,7 +38185,7 @@ fn panel_slot(game: &Game<'_>, pos: [i32; 3]) -> Vec<FilterSlot> {
         z = nz;
     }
     let center = [f64::from(pos[0]) + 0.5 + x, f64::from(pos[1]) + 0.5 + y, f64::from(pos[2]) + 0.5 + z];
-    vec![FilterSlot { center, normal, top: false, key: 110 }]
+    vec![FilterSlot { center, normal, top: false, key: 110 , half: SLOT_HALF, nvec: None }]
 }
 
 fn panel_submit(game: &Game<'_>, pos: [i32; 3], name: &str, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
@@ -40687,7 +40689,9 @@ fn gauge_slots(game: &Game<'_>, pos: [i32; 3]) -> Vec<FilterSlot> {
                 normal,
                 top: false,
                 key: 110 + s as u8,
-            }
+                half: SLOT_HALF,
+    nvec: None,
+}
         })
         .collect()
 }
@@ -41675,6 +41679,61 @@ pub fn block_signal_at(level: &GameLevel<'_>, state: BlockStateId, pos: BlockPos
         let n = face.normal();
         if powering != inverted && level.native_state_with_property(state, "facing", dir_name([-n[0], -n[1], -n[2]])) == Some(state) {
             *signal = 15;
+        }
+    }
+}
+
+
+fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+    slot_frame_submit(game, pos, GAUGE_BLOCK, draw);
+    let (xs, ys, normal) = gauge_orient(game, pos);
+    let present = gauge_present(&entity.nbt);
+    let waiting = get_int(&entity.nbt, "wt", 0);
+    let restocking = get_int(&entity.nbt, "rsb", 0);
+    let slots = gauge_slots(game, pos);
+    for s in 0..4usize {
+        if present >> s & 1 == 0 {
+            continue;
+        }
+        let (qx, qz) = ((s % 2) as f32, (s / 2) as f32);
+        let bulb = waiting >> s & 1 == 1;
+        let model = match (restocking >> s & 1 == 1, bulb) {
+            (false, false) => "create:gauge_panel_part",
+            (false, true) => "create:gauge_panel_bulb_part",
+            (true, false) => "create:gauge_panel_restocker_part",
+            (true, true) => "create:gauge_panel_restocker_bulb_part",
+        };
+        draw.push();
+        draw.rotate_about([0.0, 1.0, 0.0], (ys * 90) as f32, [0.5, 0.5, 0.5]);
+        draw.rotate_about([1.0, 0.0, 0.0], (xs * 90) as f32, [0.5, 0.5, 0.5]);
+        draw.translate([0.5 * qx, 0.0, 0.5 * qz]);
+        game.native_draw_block(draw, model, &[]);
+        draw.pop();
+        let item = get_text(&entity.nbt, &gk("i", s));
+        let Some(slot) = slots.get(s) else { continue };
+        let mut at = [0.0f32; 3];
+        for k in 0..3 {
+            at[k] = (slot.center[k] - f64::from(pos[k])) as f32 + normal[k] as f32 * 0.08;
+        }
+        draw_slot_item(game, draw, &item, at, normal, 0.35);
+        // a line from each ingredient panel to this one
+        for (sp, ss, _) in gauge_conns(&entity.nbt, s) {
+            let Some(from) = gauge_slots(game, sp).get(ss).map(|f| f.center) else { continue };
+            let lift = 0.1f64;
+            let to = [slot.center[0] + f64::from(normal[0]) * lift, slot.center[1] + f64::from(normal[1]) * lift, slot.center[2] + f64::from(normal[2]) * lift];
+            let from = [from[0] + f64::from(normal[0]) * lift, from[1] + f64::from(normal[1]) * lift, from[2] + f64::from(normal[2]) * lift];
+            let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let n = [f64::from(normal[0]), f64::from(normal[1]), f64::from(normal[2])];
+            let mut u = [d[1] * n[2] - d[2] * n[1], d[2] * n[0] - d[0] * n[2], d[0] * n[1] - d[1] * n[0]];
+            let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            if len < 1e-6 {
+                continue;
+            }
+            for c in &mut u {
+                *c = *c / len * 0.03;
+            }
+            let rel = |p: [f64; 3], sgn: f64| [(p[0] - f64::from(pos[0]) + u[0] * sgn) as f32, (p[1] - f64::from(pos[1]) + u[1] * sgn) as f32, (p[2] - f64::from(pos[2]) + u[2] * sgn) as f32];
+            game.native_draw_quad(draw, "block/white_concrete", [rel(from, 1.0), rel(from, -1.0), rel(to, -1.0), rel(to, 1.0)], [0.0, 0.0, 16.0, 16.0], 0xC9A04A);
         }
     }
 }
