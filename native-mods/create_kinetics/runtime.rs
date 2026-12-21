@@ -21700,7 +21700,7 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
 
 pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
     if block == GAUGE_BLOCK {
-        *screen = Some(NativeScreen { width: 176.0, height: 160.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        *screen = Some(NativeScreen { width: 200.0, height: 214.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
     }
     if port_like(block) {
@@ -21708,7 +21708,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
         return;
     }
     if block == ELEV_CONTACT || block == CONTROLS_BLOCK {
-        *screen = Some(NativeScreen { width: 176.0, height: 164.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        *screen = Some(NativeScreen { width: 233.0, height: 214.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
     }
     if block == TICKER_BLOCK {
@@ -40092,11 +40092,12 @@ fn contact_click(game: &mut Game<'_>, pos: [i32; 3]) {
 }
 
 const ELEV_COLS: usize = 2;
-const ELEV_BOX_SHORT: [f32; 4] = [8.0, 140.0, 36.0, 14.0];
-const ELEV_BOX_LONG: [f32; 4] = [48.0, 140.0, 120.0, 14.0];
+// the two fields of ELEVATOR_CONTACT (display_link.png at 20, 172, 233 x 82), measured in the sprite
+const ELEV_BOX_SHORT: [f32; 4] = [22.0, 26.0, 29.0, 17.0];
+const ELEV_BOX_LONG: [f32; 4] = [58.0, 26.0, 146.0, 17.0];
 
 fn elev_row(i: usize) -> [f32; 4] {
-    [8.0 + (i / 8) as f32 * 84.0, 26.0 + (i % 8) as f32 * 14.0, 80.0, 12.0]
+    [36.0 + (i / 8) as f32 * 84.0, 100.0 + (i % 8) as f32 * 14.0, 80.0, 12.0]
 }
 
 fn elev_hit(at: [f32; 2]) -> Option<i32> {
@@ -40114,11 +40115,15 @@ fn elev_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 
     let cursor = game.native_cursor();
     let count = data.first().copied().unwrap_or(0).clamp(0, 16) as usize;
     let here = data.get(1).copied().unwrap_or(-1);
-    game.native_fill(batch, [ox + 2.0, oy + 2.0, 172.0, 160.0], 0xFF1B100D);
-    centred(game, batch, if controls { "Elevator Controls" } else { "Elevator" }, ox + 88.0, oy + 7.0, 0xE9D3A0);
-    centred(game, batch, "Pick a floor", ox + 88.0, oy + 17.0, 0xCDBA8C);
+    if controls {
+        game.native_fill(batch, [ox + 30.0, oy + 2.0, 172.0, 160.0], 0xFF1B100D);
+    } else {
+        game.native_sprite(batch, "create:gui/display_link", [20.0, 172.0, 233.0, 82.0], [ox, oy, 233.0, 82.0]);
+    }
+    centred(game, batch, if controls { "Elevator Controls" } else { "Elevator Contact" }, ox + 116.0, oy + if controls { 7.0 } else { 3.0 }, if controls { 0xFFE9D3A0 } else { 0xFFFFFFFF });
+    centred(game, batch, "Pick a floor", ox + 116.0, oy + 88.0, if controls { 0xFFCDBA8C } else { 0xFF592424 });
     if count == 0 {
-        centred(game, batch, "No elevator found", ox + 88.0, oy + 60.0, 0xA89C78);
+        centred(game, batch, "No elevator found", ox + 116.0, oy + 120.0, 0xFFA89C78);
     }
     for i in 0..count {
         let b = elev_row(i);
@@ -40140,13 +40145,16 @@ fn elev_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 
     let long = LONG_BUF.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (k, (rect, text, hint)) in [(ELEV_BOX_SHORT, short, "ID"), (ELEV_BOX_LONG, long, "Description (optional)")].into_iter().enumerate() {
         let on = focus as usize == k;
-        game.native_fill(batch, [ox + rect[0], oy + rect[1], rect[2], rect[3]], if on { 0xFFF3E3B8 } else { GOLD_DARK });
-        game.native_fill(batch, [ox + rect[0] + 1.0, oy + rect[1] + 1.0, rect[2] - 2.0, rect[3] - 2.0], 0xFF2A1A12);
+        if on {
+            // the focused field: a light outline over the sprite's field
+            game.native_fill(batch, [ox + rect[0], oy + rect[1], rect[2], 1.0], 0xFFF3E3B8);
+            game.native_fill(batch, [ox + rect[0], oy + rect[1] + rect[3] - 1.0, rect[2], 1.0], 0xFFF3E3B8);
+        }
         if text.is_empty() && !on {
-            game.native_text(batch, hint, [ox + rect[0] + 3.0, oy + rect[1] + 3.0], 0xFF776A55, false);
+            game.native_text(batch, hint, [ox + rect[0] + 3.0, oy + rect[1] + 5.0], 0xFF666666, false);
         } else {
             let shown = if on { format!("{text}_") } else { text };
-            game.native_text(batch, &shown, [ox + rect[0] + 3.0, oy + rect[1] + 3.0], 0xFFF3E3B8, false);
+            game.native_text(batch, &shown, [ox + rect[0] + 3.0, oy + rect[1] + 5.0], 0xFFFFFFFF, true);
         }
     }
 }
@@ -40935,15 +40943,19 @@ const GAUGE_ENTER: i32 = 5011;
 const GAUGE_BACK: i32 = 5012;
 const GAUGE_UNITS: i32 = 5010;
 const GAUGE_STEPS: [(i32, &str); 6] = [(-64, "-64"), (-16, "-16"), (-1, "-1"), (1, "+1"), (16, "+16"), (64, "+64")];
-const GAUGE_BOX: [f32; 4] = [8.0, 62.0, 142.0, 14.0];
-const GAUGE_OK: [f32; 4] = [154.0, 62.0, 14.0, 14.0];
+// FactoryPanelScreen as Create draws it: FACTORY_GAUGE_RESTOCK on top (192 x 40 at x 4), the body, and FACTORY_GAUGE_BOTTOM
+// (200 x 64, at y 148): the address tag at (28, 12) 144 x 17 and the two check buttons at (148, 44) and (171, 44), 18 x 18.
+const GAUGE_BOX: [f32; 4] = [28.0, 160.0, 144.0, 17.0];
+const GAUGE_OK: [f32; 4] = [148.0, 192.0, 18.0, 18.0];
+const GAUGE_OK2: [f32; 4] = [171.0, 192.0, 18.0, 18.0];
+const GAUGE_UNITS_BOX: [f32; 4] = [146.0, 14.0, 44.0, 12.0];
 
 fn gauge_conn_button(k: usize, plus: bool) -> [f32; 4] {
-    [if plus { 150.0 } else { 128.0 }, 106.0 + k as f32 * 12.0, 18.0, 10.0]
+    [if plus { 172.0 } else { 150.0 }, 95.0 + k as f32 * 12.0, 20.0, 10.0]
 }
 
 fn gauge_button(k: usize) -> [f32; 4] {
-    [8.0 + k as f32 * 28.0, 30.0, 26.0, 14.0]
+    [12.0 + k as f32 * 30.0, 52.0, 28.0, 14.0]
 }
 
 fn gauge_hit(at: [f32; 2]) -> Option<i32> {
@@ -40961,13 +40973,14 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
             }
         }
     }
-    let u = [120.0f32, 14.0, 48.0, 12.0];
+    let u = GAUGE_UNITS_BOX;
     if at[0] >= u[0] && at[0] < u[0] + u[2] && at[1] >= u[1] && at[1] < u[1] + u[3] {
         return Some(GAUGE_UNITS);
     }
-    let r = GAUGE_OK;
-    if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
-        return Some(GAUGE_ENTER);
+    for r in [GAUGE_OK, GAUGE_OK2] {
+        if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
+            return Some(GAUGE_ENTER);
+        }
     }
     None
 }
@@ -40975,55 +40988,72 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
 fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     let (ox, oy) = (origin[0], origin[1]);
     let cursor = game.native_cursor();
+    let at = [cursor[0] - ox, cursor[1] - oy];
     let (item, amount, units, addr, buf, promised) = GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    game.native_fill(batch, [ox + 2.0, oy + 2.0, 172.0, 152.0], 0xFF1B100D);
-    game.native_text(batch, "Factory Gauge", [ox + 8.0, oy + 5.0], 0xE9D3A0, false);
-    let name = if item.is_empty() { "No item set (use one on the panel)".to_string() } else { pretty_name(&item) };
+    let fg = "create:gui/factory_gauge";
+    game.native_sprite(batch, fg, [32.0, 112.0, 192.0, 40.0], [ox + 4.0, oy, 192.0, 40.0]);
+    game.native_fill(batch, [ox + 4.0, oy + 40.0, 192.0, 108.0], 0xFF2B1A12);
+    game.native_sprite(batch, fg, [32.0, 176.0, 200.0, 64.0], [ox, oy + 148.0, 200.0, 64.0]);
+    game.native_text(batch, "Factory Gauge", [ox + 12.0, oy + 6.0], 0xFFFFFFFF, true);
+    let name = if item.is_empty() { "No item set".to_string() } else { pretty_name(&item) };
     if !item.is_empty() {
-        game.native_item(batch, &item, [ox + 8.0, oy + 13.0], 16.0);
+        game.native_item(batch, &item, [ox + 92.0, oy + 12.0], 16.0);
     }
-    game.native_text(batch, &name, [ox + if item.is_empty() { 8.0 } else { 28.0 }, oy + 16.0], 0xFFF3E3B8, false);
-    // the units
-    let hover_units = gauge_hit([cursor[0] - ox, cursor[1] - oy]) == Some(GAUGE_UNITS);
-    game.native_fill(batch, [ox + 120.0, oy + 14.0, 48.0, 12.0], GOLD_DARK);
-    game.native_fill(batch, [ox + 121.0, oy + 15.0, 46.0, 10.0], if hover_units { 0xFFD8BC83 } else { BEIGE });
-    game.native_text(batch, if units == 1 { "Items" } else { "Stacks" }, [ox + 126.0, oy + 16.0], 0x3A2412, false);
-    game.native_text(batch, &format!("Amount: {amount}"), [ox + 8.0, oy + 46.0], 0xCDBA8C, false);
+    game.native_text(batch, &name, [ox + 12.0, oy + 24.0], 0xFFFFFFFF, true);
+    let hover_units = gauge_hit(at) == Some(GAUGE_UNITS);
+    let u = GAUGE_UNITS_BOX;
+    game.native_fill(batch, [ox + u[0], oy + u[1], u[2], u[3]], GOLD_DARK);
+    game.native_fill(batch, [ox + u[0] + 1.0, oy + u[1] + 1.0, u[2] - 2.0, u[3] - 2.0], if hover_units { 0xFFD8BC83 } else { BEIGE });
+    let label = if units == 1 { "Items" } else { "Stacks" };
+    let w = game.native_text_width(label);
+    game.native_text(batch, label, [ox + u[0] + (u[2] - w) / 2.0, oy + u[1] + 2.0], 0xFF3A2412, false);
+    game.native_text(batch, &format!("Amount: {amount}"), [ox + 12.0, oy + 43.0], 0xFFCDBA8C, false);
     for (k, (_, text)) in GAUGE_STEPS.iter().enumerate() {
         let b = gauge_button(k);
-        let over = gauge_hit([cursor[0] - ox, cursor[1] - oy]) == Some(5001 + k as i32);
+        let over = gauge_hit(at) == Some(5001 + k as i32);
         game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], GOLD_DARK);
         game.native_fill(batch, [ox + b[0] + 1.0, oy + b[1] + 1.0, b[2] - 2.0, b[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
         let w = game.native_text_width(text);
-        game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 3.0], 0x3A2412, false);
+        game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 3.0], 0xFF3A2412, false);
     }
-    game.native_text(batch, &format!("Requests go to: {}", if addr.is_empty() { "anyone".to_string() } else { addr }), [ox + 8.0, oy + 54.0], 0xCDBA8C, false);
-    game.native_fill(batch, [ox + GAUGE_BOX[0], oy + GAUGE_BOX[1], GAUGE_BOX[2], GAUGE_BOX[3]], 0xFFF3E3B8);
-    game.native_fill(batch, [ox + GAUGE_BOX[0] + 1.0, oy + GAUGE_BOX[1] + 1.0, GAUGE_BOX[2] - 2.0, GAUGE_BOX[3] - 2.0], 0xFF2A1A12);
-    game.native_text(batch, &format!("{buf}_"), [ox + GAUGE_BOX[0] + 3.0, oy + GAUGE_BOX[1] + 3.0], 0xFFF3E3B8, false);
-    let ok = gauge_hit([cursor[0] - ox, cursor[1] - oy]) == Some(GAUGE_ENTER);
-    game.native_fill(batch, [ox + GAUGE_OK[0], oy + GAUGE_OK[1], GAUGE_OK[2], GAUGE_OK[3]], GOLD_DARK);
-    game.native_fill(batch, [ox + GAUGE_OK[0] + 1.0, oy + GAUGE_OK[1] + 1.0, GAUGE_OK[2] - 2.0, GAUGE_OK[3] - 2.0], if ok { 0xFF7CC66B } else { 0xFF4F9A43 });
-    game.native_text(batch, "+", [ox + GAUGE_OK[0] + 4.0, oy + GAUGE_OK[1] + 3.0], 0xFFFFFFFF, false);
-    game.native_text(batch, &format!("Promised: {promised}"), [ox + 8.0, oy + 80.0], 0xA89C78, false);
+    game.native_text(batch, &format!("Promised: {promised}"), [ox + 12.0, oy + 71.0], 0xFFA89C78, false);
     let conns = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if !conns.is_empty() {
-        game.native_text(batch, "Ingredients (per craft):", [ox + 8.0, oy + 94.0], 0xCDBA8C, false);
+        game.native_text(batch, "Ingredients (per craft):", [ox + 12.0, oy + 83.0], 0xFFCDBA8C, false);
     }
     for (k, (item, amount)) in conns.iter().take(4).enumerate() {
-        let y = oy + 107.0 + k as f32 * 12.0;
+        let y = oy + 96.0 + k as f32 * 12.0;
         let name = if item.is_empty() { "?".to_string() } else { pretty_name(item) };
         if !item.is_empty() {
-            game.native_item(batch, item, [ox + 8.0, y - 1.0], 10.0);
+            game.native_item(batch, item, [ox + 12.0, y - 1.0], 10.0);
         }
-        game.native_text(batch, &format!("{amount}x {name}"), [ox + if item.is_empty() { 8.0 } else { 21.0 }, y], 0xFFF3E3B8, false);
+        game.native_text(batch, &format!("{amount}x {name}"), [ox + if item.is_empty() { 12.0 } else { 25.0 }, y], 0xFFF3E3B8, false);
         for plus in [false, true] {
             let r = gauge_conn_button(k, plus);
             let id = 6000 + k as i32 * 2 + i32::from(plus);
-            let over = gauge_hit([cursor[0] - ox, cursor[1] - oy]) == Some(id);
+            let over = gauge_hit(at) == Some(id);
             game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], GOLD_DARK);
             game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
-            game.native_text(batch, if plus { "+" } else { "-" }, [ox + r[0] + 6.0, oy + r[1] + 1.0], 0x3A2412, false);
+            let w = game.native_text_width(if plus { "+" } else { "-" });
+            game.native_text(batch, if plus { "+" } else { "-" }, [ox + r[0] + (r[2] - w) / 2.0, oy + r[1] + 1.0], 0xFF3A2412, false);
+        }
+    }
+    // the address tag of the bottom panel: what is typed, or the address the requests go to now
+    let tag = if !buf.is_empty() {
+        format!("{buf}_")
+    } else if addr.is_empty() {
+        "Type an address".to_string()
+    } else {
+        addr.clone()
+    };
+    game.native_text(batch, &tag, [ox + GAUGE_BOX[0] + 8.0, oy + GAUGE_BOX[1] + 5.0], if buf.is_empty() && addr.is_empty() { 0xFF9A8F78 } else { 0xFF3A2412 }, false);
+    let to: String = if addr.is_empty() { "anyone".to_string() } else { addr.chars().take(9).collect() };
+    game.native_text(batch, &format!("To: {to}"), [ox + 8.0, oy + 197.0], 0xFF592424, false);
+    if gauge_hit(at) == Some(GAUGE_ENTER) {
+        for r in [GAUGE_OK, GAUGE_OK2] {
+            if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
+                game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], 0x40FFFFFF);
+            }
         }
     }
 }
