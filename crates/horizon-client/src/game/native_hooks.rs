@@ -1692,7 +1692,9 @@ impl Game<'_> {
         modifiers: u32,
         canceled: &mut bool,
     ) {
-        let _ = (screen, key, repeat, modifiers, canceled);
+        let _ = (repeat, modifiers);
+        // the Create port's address and name fields (postbox, frogport, factory gauge, elevator contact)
+        super::create_kinetics::key_pressed(screen.menu, key, canceled);
     }
     /// A character was typed at the open screen
     /// (`ScreenEvent.CharacterTyped.Pre`, vanilla's `Screen.charTyped`):
@@ -1724,7 +1726,8 @@ impl Game<'_> {
         modifiers: u32,
         canceled: &mut bool,
     ) {
-        let _ = (screen, c, modifiers, canceled);
+        let _ = modifiers;
+        super::create_kinetics::char_typed(screen.menu, c, canceled);
     }
     /// The open screen as a native mod sees it (`NativeScreenView`): its id,
     /// the open menu's type and title, its slot count, and its panel's
