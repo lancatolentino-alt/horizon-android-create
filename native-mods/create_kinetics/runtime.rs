@@ -17595,6 +17595,13 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
         return;
     }
+    {
+        let boxed = game.native_block(pos).to_string();
+        if (boxed == SMART_PIPE || boxed == CONTROLS_BLOCK) && filter_box_hit(game, pos, &boxed) {
+            filter_box_click(game, pos, &boxed, held_item.as_deref(), canceled);
+            return;
+        }
+    }
     if helper_click(game, pos, canceled) {
         return;
     }
@@ -17946,42 +17953,7 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         return;
     }
     if (name == SMART_PIPE || name == CONTROLS_BLOCK) && filter_box_hit(game, pos, &name) {
-        // the filter box: an item sets it, a crouching click removes it
-        let what = if name == SMART_PIPE {
-            "Smart fluid pipe"
-        } else {
-            "Contraption controls"
-        };
-        if crouching(game) {
-            if fresh_click(game, pos) {
-                filter_clear(game, pos, what);
-            }
-            *canceled = true;
-            return;
-        }
-        if let Some(item) = held_item.as_deref() {
-            if fresh_click(game, pos) {
-                let held_id = item.to_string();
-                let item = held_filter(game, item);
-                let old = game
-                    .native_with_mod_block_entity(pos, move |e| {
-                        let old = get_text(&e.nbt, "flt");
-                        e.nbt.insert(
-                            JavaString::from("flt"),
-                            Tag::String(JavaString::from(item.as_str())),
-                        );
-                        old
-                    })
-                    .unwrap_or_default();
-                filter_swap(game, pos, &old, Some(&held_id));
-                sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
-                game.native_block_entity_sync(pos);
-                say(game, &(what.to_string() + ": filter set"));
-            }
-            *canceled = true;
-            return;
-        }
-        *canceled = true;
+        filter_box_click(game, pos, &name, held_item.as_deref(), canceled);
         return;
     }
     if let Some(brass) = funnel_brass(&name) {
@@ -24524,7 +24496,7 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
             ];
             let ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
             let rv = r[0] * vv[0] + r[1] * vv[1] + r[2] * vv[2];
-            if ru.abs() <= slot.half && rv.abs() <= slot.half && best.map_or(true, |b| t < b.0) {
+            if ru.abs() <= slot.half + 0.03 && rv.abs() <= slot.half + 0.03 && best.map_or(true, |b| t < b.0) {
                 best = Some((t, slot));
             }
             continue;
@@ -28405,7 +28377,20 @@ fn piston_tick(
         if ext >= range && prog > 0.0 {
             prog = 0.0;
         }
-        moving = (rate > 0.0 && ext < range) || (rate < 0.0 && (ext > 0 || prog > 0.0));
+        // At the end of the poles a drill or saw on the head still wears the block ahead away. What the piston carries
+        // (piston head, drill) is not set down as blocks meanwhile: it only goes down when the block is gone.
+        let mut end_dig = false;
+        if rate > 0.0 && pack_ok && ext >= range {
+            let front = pcell(pos, dir, ext + 1);
+            if piston_dig(game, pos, nbt, dir, front, speed, rate) {
+                digging = true;
+                end_dig = true;
+                put_int(nbt, "pcage", 0);
+                put_int(nbt, "pidle", 0);
+                changed = true;
+            }
+        }
+        moving = end_dig || (rate > 0.0 && ext < range) || (rate < 0.0 && (ext > 0 || prog > 0.0));
         // setting off with something in front: it is taken along with the head and glides with it
         if pack_ok && rate > 0.0 && prog > 0.0 && ext < range && !piston_has_pc(nbt) {
             let front = pcell(pos, dir, ext + 1);
@@ -41737,3 +41722,45 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
         }
     }
 }
+
+// The single filter box of the smart fluid pipe and of the contraption controls: an item sets it (a block in the
+// hand too: it goes into the box and is not placed), a crouching click removes it.
+fn filter_box_click(game: &mut Game<'_>, pos: [i32; 3], name: &str, held_item: Option<&str>, canceled: &mut bool) {
+        // the filter box: an item sets it, a crouching click removes it
+        let what = if name == SMART_PIPE {
+            "Smart fluid pipe"
+        } else {
+            "Contraption controls"
+        };
+        if crouching(game) {
+            if fresh_click(game, pos) {
+                filter_clear(game, pos, what);
+            }
+            *canceled = true;
+            return;
+        }
+        if let Some(item) = held_item {
+            if fresh_click(game, pos) {
+                let held_id = item.to_string();
+                let item = held_filter(game, item);
+                let old = game
+                    .native_with_mod_block_entity(pos, move |e| {
+                        let old = get_text(&e.nbt, "flt");
+                        e.nbt.insert(
+                            JavaString::from("flt"),
+                            Tag::String(JavaString::from(item.as_str())),
+                        );
+                        old
+                    })
+                    .unwrap_or_default();
+                filter_swap(game, pos, &old, Some(&held_id));
+                sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.4, 1.6);
+                game.native_block_entity_sync(pos);
+                say(game, &(what.to_string() + ": filter set"));
+            }
+            *canceled = true;
+            return;
+        }
+        *canceled = true;
+        return;
+    }
