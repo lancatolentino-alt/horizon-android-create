@@ -17487,6 +17487,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         cloth_click(game, pos, canceled);
         return;
     }
+    if clicked == TICKER_BLOCK && game.held().map_or(false, |h| *h.item == *LIST_ITEM) {
+        ticker_checkout(game, pos, canceled);
+        return;
+    }
     if game.native_block(pos) == LINK_BLOCK && held_item.as_deref() == Some(GAUGE_BLOCK) {
         if fresh_click(game, pos) && gauge_link_click(game, pos) {
             *canceled = true;
@@ -40728,6 +40732,22 @@ fn gauge_orient(game: &Game<'_>, pos: [i32; 3]) -> (usize, usize, [i32; 3]) {
     }
 }
 
+// The reverse of gauge_rotate: a world offset in the panel's own (unrotated) frame.
+fn gauge_unrotate(p: [f64; 3], x_steps: usize, y_steps: usize) -> [f64; 3] {
+    let (mut x, mut y, mut z) = (p[0], p[1], p[2]);
+    for _ in 0..y_steps {
+        let (nx, nz) = (z, -x);
+        x = nx;
+        z = nz;
+    }
+    for _ in 0..x_steps {
+        let (ny, nz) = (-z, y);
+        y = ny;
+        z = nz;
+    }
+    [x, y, z]
+}
+
 fn gauge_rotate(p: [f64; 3], x_steps: usize, y_steps: usize) -> [f64; 3] {
     let (mut x, mut y, mut z) = (p[0], p[1], p[2]);
     for _ in 0..x_steps {
@@ -41809,6 +41829,34 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
         // a line from each ingredient panel to this one
         for (sp, ss, _) in gauge_conns(&entity.nbt, s) {
             let Some(from) = gauge_slots(game, sp).get(ss).map(|f| f.center) else { continue };
+            // FactoryPanelRenderer.renderPath: the connection runs over the wall in half block steps, along one axis and then
+            // the other, with the arrow as its last step into this panel (the partial models of factory_gauge/connections)
+            let d = gauge_unrotate([from[0] - slot.center[0], from[1] - slot.center[1], from[2] - slot.center[2]], xs, ys);
+            if d[1].abs() < 0.2 && (d[0].abs() > 0.2 || d[2].abs() > 0.2) && d[0].abs() + d[2].abs() <= 20.0 {
+                let end = [0.25 + 0.5 * f64::from(qx), 0.25 + 0.5 * f64::from(qz)];
+                let mut a = [end[0] + d[0], end[1] + d[2]];
+                let mut steps: Vec<([f64; 2], &str)> = Vec::new();
+                while (a[0] - end[0]).abs() > 0.25 {
+                    let up = end[0] > a[0];
+                    steps.push((a, if up { "east" } else { "west" }));
+                    a[0] += if up { 0.5 } else { -0.5 };
+                }
+                while (a[1] - end[1]).abs() > 0.25 {
+                    let up = end[1] > a[1];
+                    steps.push((a, if up { "south" } else { "north" }));
+                    a[1] += if up { 0.5 } else { -0.5 };
+                }
+                let last = steps.len().saturating_sub(1);
+                for (i, (at, facing)) in steps.iter().enumerate() {
+                    draw.push();
+                    draw.rotate_about([0.0, 1.0, 0.0], (ys * 90) as f32, [0.5, 0.5, 0.5]);
+                    draw.rotate_about([1.0, 0.0, 0.0], (xs * 90) as f32, [0.5, 0.5, 0.5]);
+                    draw.translate([at[0] as f32, 0.0, at[1] as f32]);
+                    game.native_draw_block(draw, "create:gauge_connection_part", &[("kind", if i == last { "arrow" } else { "line" }), ("facing", *facing)]);
+                    draw.pop();
+                }
+                continue;
+            }
             let lift = 0.1f64;
             let to = [slot.center[0] + f64::from(normal[0]) * lift, slot.center[1] + f64::from(normal[1]) * lift, slot.center[2] + f64::from(normal[2]) * lift];
             let from = [from[0] + f64::from(normal[0]) * lift, from[1] + f64::from(normal[1]) * lift, from[2] + f64::from(normal[2]) * lift];
@@ -42026,6 +42074,37 @@ fn cloth_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "sell"), get_int(&e.nbt, "sellc", 0), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 0)))
         .unwrap_or_default();
     let held = game.held().map(|h| (h.item.to_string(), h.count));
+    if held.as_ref().map_or(false, |h| h.0 == LIST_ITEM) {
+        // a shopping list in the hand: a click adds an order of this trade, a sneak-click throws the list away
+        if sneak {
+            take_held(game, 1);
+            say(game, "Shopping list discarded");
+            return;
+        }
+        if sell.is_empty() || pay.is_empty() {
+            say(game, "Shop owner must set a price first");
+            return;
+        }
+        let mut cost = String::new();
+        if let Some(h) = game.held_mut() {
+            let (mut goods, mut paid) = list_orders(h);
+            list_add(&mut goods, &sell, sell_n.max(1) as u32);
+            list_add(&mut paid, &pay, pay_n.max(1) as u32);
+            list_store(h, &goods, &paid);
+            cost = paid.iter().map(|(i, n)| format!("{n}x {}", pretty_name(i))).collect::<Vec<_>>().join(", ");
+        }
+        say(game, &format!("Total cost: {cost}"));
+        return;
+    }
+    if held.is_none() && !sneak && !sell.is_empty() && !pay.is_empty() {
+        // an empty hand starts a shopping list with one order of this trade
+        let mut st = stack_of(LIST_ITEM, 1);
+        list_store(&mut st, &[(sell.clone(), sell_n.max(1) as u32)], &[(pay.clone(), pay_n.max(1) as u32)]);
+        let at = at_player(game, pos);
+        game.spawn_item(st, at, [0.0, 0.0, 0.0], 0);
+        say(game, &format!("Shopping list started: {sell_n}x {} for {pay_n}x {}. Hand it to a shop keeper", pretty_name(&sell), pretty_name(&pay)));
+        return;
+    }
     if sneak {
         match held {
             None => {
@@ -42129,4 +42208,114 @@ fn cloth_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     give_player(game, pos, &[(sell.clone(), want)]);
     sfx(game, "minecraft:entity.experience_orb.pickup", pos, 0.5, 1.2);
     say(game, &format!("Bought {offer}"));
+}
+
+// ---- shopping lists ----
+// create:shopping_list keeps its orders in the stack's container component: the goods in slots 0 to 99 and what they cost in
+// slots 100 and up. A click on a table cloth starts or adds to one; handed to a stock ticker (a click on it) it is checked out:
+// the goods are sent from the network to the ticker's address and the payment is taken from the player and kept in the ticker.
+const LIST_ITEM: &str = "create:shopping_list";
+
+fn list_orders(stack: &ItemStack) -> (Vec<(String, u32)>, Vec<(String, u32)>) {
+    let (mut goods, mut paid) = (Vec::new(), Vec::new());
+    if let Some(d) = stack.extra.as_ref() {
+        for (slot, st) in &d.container {
+            let entry = (st.item.to_string(), st.count);
+            if *slot < 100 {
+                goods.push(entry);
+            } else {
+                paid.push(entry);
+            }
+        }
+    }
+    (goods, paid)
+}
+
+fn list_add(list: &mut Vec<(String, u32)>, item: &str, n: u32) {
+    match list.iter_mut().find(|e| e.0 == item) {
+        Some(e) => e.1 = (e.1 + n).min(9999),
+        None => list.push((item.to_string(), n.min(9999))),
+    }
+}
+
+fn list_store(stack: &mut ItemStack, goods: &[(String, u32)], paid: &[(String, u32)]) {
+    if stack.extra.is_none() {
+        stack.extra = Some(Box::new(Default::default()));
+    }
+    if let Some(d) = stack.extra.as_mut() {
+        d.container.clear();
+        for (i, (item, n)) in goods.iter().take(99).enumerate() {
+            d.container.push((i as u8, stack_of(item, *n)));
+        }
+        for (i, (item, n)) in paid.iter().take(99).enumerate() {
+            d.container.push((100 + i as u8, stack_of(item, *n)));
+        }
+    }
+}
+
+fn inventory_count(game: &Game<'_>, item: &str) -> u32 {
+    game.inventory.iter().flatten().filter(|st| *st.item == *item).map(|st| st.count).sum()
+}
+
+fn inventory_take(game: &mut Game<'_>, item: &str, mut n: u32) {
+    for slot in game.inventory.iter_mut() {
+        if n == 0 {
+            break;
+        }
+        let Some(st) = slot else { continue };
+        if *st.item != *item {
+            continue;
+        }
+        let k = st.count.min(n);
+        st.count -= k;
+        n -= k;
+        if st.count == 0 {
+            *slot = None;
+        }
+    }
+}
+
+fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return;
+    }
+    let Some((goods, paid)) = game.held().map(list_orders) else { return };
+    if goods.is_empty() {
+        say(game, "The shopping list is empty");
+        return;
+    }
+    for (item, n) in &paid {
+        if inventory_count(game, item) < *n {
+            say(game, &format!("Not enough payment: {n}x {} needed", pretty_name(item)));
+            return;
+        }
+    }
+    let (stock, dest) = game
+        .native_with_mod_block_entity(pos, |e| (parse_stock(&get_text(&e.nbt, "stock")), get_text(&e.nbt, "addr")))
+        .unwrap_or_default();
+    for (item, n) in &goods {
+        let have = stock.iter().find(|s| s.0 == *item).map_or(0, |s| s.1);
+        if have < *n {
+            say(game, &format!("Sold out: only {have}x {} left", pretty_name(item)));
+            return;
+        }
+    }
+    let dim = game.dim.id().to_string();
+    for (item, n) in &goods {
+        network_order(game, &dim, pos, item, *n, &dest);
+    }
+    for (item, n) in &paid {
+        inventory_take(game, item, *n);
+    }
+    game.native_with_mod_block_entity(pos, |e| {
+        let mut kept = pair_list(&e.nbt, "paid");
+        for (item, n) in &paid {
+            list_add(&mut kept, item, *n);
+        }
+        pair_store(&mut e.nbt, "paid", &kept);
+    });
+    take_held(game, 1);
+    game.native_block_entity_sync(pos);
+    say(game, "Order placed: the goods are on their way");
 }
