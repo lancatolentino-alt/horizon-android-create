@@ -14330,6 +14330,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     }
     flush_outbox(game);
     gauge_client(game);
+    requester_client(game);
     ride_tick(game);
     frog_client(game);
     ticker_client(game);
@@ -17482,6 +17483,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     let held_item = game.held().map(|h| h.item.to_string());
     let clicked = game.native_block(pos);
     let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
+    if is_cloth(&clicked) {
+        cloth_click(game, pos, canceled);
+        return;
+    }
     if game.native_block(pos) == LINK_BLOCK && held_item.as_deref() == Some(GAUGE_BLOCK) {
         if fresh_click(game, pos) && gauge_link_click(game, pos) {
             *canceled = true;
@@ -17551,7 +17556,14 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if packager_like(&clicked) || port_like(&clicked) || clicked == REQUESTER_BLOCK {
         let held = game.held().cloned();
         let named = held.as_ref().map_or(false, |h| !name_text(h).is_empty());
-        let handled = if port_like(&clicked) { named } else { clicked == REQUESTER_BLOCK || held.is_none() || named };
+        let handled = if port_like(&clicked) {
+            named
+        } else if clicked == REQUESTER_BLOCK {
+            // an item in the hand sets what it asks for (a named one its address); an empty hand opens its screen
+            held.is_some()
+        } else {
+            held.is_none() || named
+        };
         if handled {
             if fresh_click(game, pos) {
                 network_click(game, pos, &clicked, held);
@@ -21574,7 +21586,7 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         });
         return;
     }
-    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK {
+    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK || block == REQUESTER_BLOCK {
         *container = Some(ModContainer { slots: 1, menu: Some(block.to_string()), ..Default::default() });
         return;
     }
@@ -21589,11 +21601,11 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         return;
     }
     if port_like(block) {
-        let all: Vec<usize> = (0..PACKAGER_SLOTS).collect();
+        let all: Vec<usize> = (0..PORT_SLOTS).collect();
         *container = Some(ModContainer {
-            slots: PACKAGER_SLOTS,
+            slots: PORT_SLOTS,
             faces: [all.clone(), all.clone(), all.clone(), all.clone(), all.clone(), all.clone()],
-            inputs: (0..9).collect(),
+            inputs: port_inputs(PORT_SLOTS).collect(),
             outputs: Vec::new(),
             menu: Some(block.to_string()),
         });
@@ -21699,6 +21711,10 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
 }
 
 pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
+    if block == REQUESTER_BLOCK {
+        *screen = Some(NativeScreen { width: 232.0, height: 120.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        return;
+    }
     if block == GAUGE_BLOCK {
         *screen = Some(NativeScreen { width: 200.0, height: 214.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
@@ -21780,6 +21796,10 @@ pub fn screen_draw(
     batch: &mut HudBatch,
     origin: [f32; 2],
 ) {
+    if block == REQUESTER_BLOCK {
+        requester_draw(game, batch, origin);
+        return;
+    }
     if block == GAUGE_BLOCK {
         gauge_draw(game, batch, origin);
         return;
@@ -21968,6 +21988,12 @@ pub fn screen_draw(
 }
 
 pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
+    if block == REQUESTER_BLOCK {
+        if let Some(id) = requester_hit(at) {
+            *button = Some(id);
+        }
+        return;
+    }
     if block == GAUGE_BLOCK {
         if let Some(id) = gauge_hit(at) {
             *button = Some(id);
@@ -22050,6 +22076,10 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
 }
 
 pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
+    if entity.id == LOGIC_BE && game.native_block(pos) == REQUESTER_BLOCK {
+        requester_press(game, pos, entity, id);
+        return;
+    }
     if entity.id == LOGIC_BE && game.native_block(pos) == GAUGE_BLOCK {
         gauge_press(game, pos, entity, id);
         return;
@@ -37198,7 +37228,7 @@ const CONTACT_BLOCK: &str = "create:redstone_contact";
 const LAMP_GROUP_MAX: usize = 64;
 
 fn logic_block(block: &str) -> bool {
-    block == LAMP_BLOCK || block == CONTACT_BLOCK || packager_like(block) || panel_block(block) || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || port_like(block) || block == REQUESTER_BLOCK || block == STOCK_LINK_BLOCK || block == DISPLAY_LINK_BLOCK || block == BOARD_BLOCK || block == LINK_BLOCK || block == OBSERVER_BLOCK || block == SWITCH_BLOCK || diode_kind(block).is_some()
+    is_cloth(block) || block == LAMP_BLOCK || block == CONTACT_BLOCK || packager_like(block) || panel_block(block) || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || port_like(block) || block == REQUESTER_BLOCK || block == STOCK_LINK_BLOCK || block == DISPLAY_LINK_BLOCK || block == BOARD_BLOCK || block == LINK_BLOCK || block == OBSERVER_BLOCK || block == SWITCH_BLOCK || diode_kind(block).is_some()
 }
 
 // Blocks that read one side and give out on the opposite one, as a vanilla repeater does: `facing` points at the
@@ -37859,6 +37889,12 @@ fn draw_slot_item(game: &Game<'_>, draw: &mut BlockEntityDraw, item: &str, at: [
 
 const PACKAGER_BLOCK: &str = "create:packager";
 const PACKAGER_SLOTS: usize = 10;
+// A port (frogport, postbox) has two rows of nine package slots like Create's 18-slot inventory: slots 0 to 8, then 10 to 18;
+// slot 9 stays the package on its way, as in a packager.
+const PORT_SLOTS: usize = 19;
+fn port_inputs(len: usize) -> impl Iterator<Item = usize> {
+    (0..9).chain(10..len)
+}
 const PACKAGE_ITEM: &str = "create:cardboard_package_12x12";
 
 fn is_package(item: &str) -> bool {
@@ -38380,8 +38416,8 @@ fn frog_accept(game: &mut Game<'_>, port: [i32; 3], pkg: ItemStack) -> Option<It
     let mut slot = Some(pkg);
     let started = game
         .native_with_mod_block_entity(port, |e| {
-            if e.items.len() < PACKAGER_SLOTS {
-                e.items.resize(PACKAGER_SLOTS, None);
+            if e.items.len() < PORT_SLOTS {
+                e.items.resize(PORT_SLOTS, None);
             }
             if get_int(&e.nbt, "fan", 0) == 0 && e.items[9].is_none() {
                 e.items[9] = slot.take();
@@ -38415,8 +38451,8 @@ fn frog_export(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound, here: &[([i32
 }
 
 fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
-    if entity.items.len() < PACKAGER_SLOTS {
-        entity.items.resize(PACKAGER_SLOTS, None);
+    if entity.items.len() < PORT_SLOTS {
+        entity.items.resize(PORT_SLOTS, None);
     }
     let dim = game.dim.id().to_string();
     let addr = get_text(&entity.nbt, "addr");
@@ -38496,7 +38532,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             if !depositing {
                 // the caught package goes into the port
                 if let Some(pkg) = entity.items[9].take() {
-                    match (0..9).find(|k| entity.items[*k].is_none()) {
+                    match port_inputs(entity.items.len()).find(|k| entity.items[*k].is_none()) {
                         Some(free) => entity.items[free] = Some(pkg),
                         None => {
                             let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
@@ -38514,7 +38550,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         changed = true;
     } else if (now + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 0 {
         // idle: lazyTick
-        if let Some(i) = (0..9).find(|i| {
+        if let Some(i) = port_inputs(entity.items.len()).find(|i| {
             entity.items[*i].as_ref().map_or(false, |st| is_package(&st.item) && address_matches(&name_text(st), &addr))
         }) {
             // a package for this port goes into a container beside it
@@ -38536,7 +38572,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 is_package(&st.item) && !(addr.trim().is_empty() && to.trim().is_empty()) && (addr.trim().is_empty() || !address_matches(&to, &addr))
             };
             let mut start: Option<ItemStack> = None;
-            if let Some(i) = (0..9).find(|i| entity.items[*i].as_ref().map_or(false, |st| sendable(st))) {
+            if let Some(i) = port_inputs(entity.items.len()).find(|i| entity.items[*i].as_ref().map_or(false, |st| sendable(st))) {
                 start = entity.items[i].take();
             }
             if start.is_none() {
@@ -38580,8 +38616,8 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 }
 
 fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
-    if entity.items.len() < PACKAGER_SLOTS {
-        entity.items.resize(PACKAGER_SLOTS, None);
+    if entity.items.len() < PORT_SLOTS {
+        entity.items.resize(PORT_SLOTS, None);
     }
     let postbox = is_postbox(&game.native_block(pos));
     let mut changed_anim = false;
@@ -38605,7 +38641,7 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     // chain conveyor; with none here the port hands it to the port it is addressed to. A package with no address at a
     // port with none has nowhere to go, so it is left alone.
     if (now + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 0 {
-        if let Some(free) = (0..9).find(|k| entity.items[*k].is_none()) {
+        if let Some(free) = port_inputs(entity.items.len()).find(|k| entity.items[*k].is_none()) {
             for d in SIX {
                 let at = add3(pos, d);
                 let own = addr.clone();
@@ -38635,7 +38671,28 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
             }
         }
     }
-    for i in 0..9 {
+    // A package lying about (thrown) within the reach of a frogport that is addressed so is caught by it: PackagePortBlockEntity
+    // takes a package entity in range whose address matches, as it takes one from an adjacent container.
+    if !postbox && !addr.trim().is_empty() && (now + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 3 {
+        if let Some(free) = port_inputs(entity.items.len()).find(|k| entity.items[*k].is_none()) {
+            let r = 4.0;
+            let (x, y, z) = (f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5);
+            let lying = game.native_item_entities(&dim, [x - r, y - 2.0, z - r], [x + r, y + 3.0, z + r]);
+            if let Some(e) = lying.into_iter().find(|e| e.stack.count > 0 && is_package(&e.stack.item) && address_matches(&name_text(&e.stack), &addr)) {
+                let mut rest = e.stack.clone();
+                rest.count -= 1;
+                if game.native_set_item_entity(&dim, e.id, rest) {
+                    let mut one = e.stack.clone();
+                    one.count = 1;
+                    entity.items[free] = Some(one);
+                    put_int(&mut entity.nbt, "fano", 1);
+                    put_f32(&mut entity.nbt, "fa", 0.0);
+                    changed = true;
+                }
+            }
+        }
+    }
+    for i in port_inputs(entity.items.len()) {
         let Some(st) = entity.items[i].clone() else { continue };
         if !is_package(&st.item) {
             continue;
@@ -38715,7 +38772,7 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
         }
     }
     if postbox {
-        let holding = entity.items.iter().take(9).any(|st| st.is_some());
+        let holding = port_inputs(entity.items.len()).any(|k| entity.items[k].is_some());
         let target = i32::from(holding);
         let before = get_int(&entity.nbt, "ft", 0);
         if target != before {
@@ -40227,6 +40284,13 @@ const KEY_BACK_LONG: i32 = 3003;
 
 // A character typed while a contact's screen is open goes to the server as a press.
 pub fn char_typed(menu: Option<&str>, c: char, canceled: &mut bool) {
+    if menu == Some(REQUESTER_BLOCK) {
+        *canceled = true;
+        if !c.is_control() && (c as u32) < 100_000 {
+            queue_button(REQ_KEY + c as i32);
+        }
+        return;
+    }
     if menu == Some(GAUGE_BLOCK) {
         *canceled = true;
         if !c.is_control() && (c as u32) < 100_000 {
@@ -40255,6 +40319,15 @@ pub fn char_typed(menu: Option<&str>, c: char, canceled: &mut bool) {
 // Backspace takes a character off, Tab moves between the boxes, Enter saves both; no other key reaches the screen but
 // Escape (the inventory key would shut it as you typed an E), though what the keys type still comes.
 pub fn key_pressed(menu: Option<&str>, key: &str, canceled: &mut bool) {
+    if menu == Some(REQUESTER_BLOCK) && key != "key.keyboard.escape" {
+        *canceled = true;
+        match key {
+            "key.keyboard.backspace" => queue_button(REQ_BACK),
+            "key.keyboard.enter" | "key.keyboard.keypad.enter" => queue_button(REQ_ENTER),
+            _ => {}
+        }
+        return;
+    }
     if menu == Some(GAUGE_BLOCK) && key != "key.keyboard.escape" {
         *canceled = true;
         match key {
@@ -41492,8 +41565,10 @@ fn frog_client(game: &mut Game<'_>) {
 
 fn frog_screen() -> NativeScreen {
     // the slot grid of FROGPORT_BG: first slot at (26, 8) below the 17 px header, 18 apart
+    // FROGPORT_BG: two rows of nine, 18 apart (first slot at 26, 8 under the 17 px header); slot 9 is the package on its way
     let mut slots: Vec<Option<[f32; 2]>> = (0..9).map(|i| Some([27.0 + 18.0 * i as f32, 26.0])).collect();
     slots.push(None);
+    slots.extend((0..9).map(|i| Some([27.0 + 18.0 * i as f32, 44.0])));
     NativeScreen { width: 220.0, height: 206.0, slots, inventory_y: 124.0, inventory_x: 30.0, own_labels: true, ..Default::default() }
 }
 
@@ -41744,11 +41819,27 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
             if len < 1e-6 {
                 continue;
             }
+            let unit = [u[0] / len, u[1] / len, u[2] / len];
             for c in &mut u {
                 *c = *c / len * 0.03;
             }
             let rel = |p: [f64; 3], sgn: f64| [(p[0] - f64::from(pos[0]) + u[0] * sgn) as f32, (p[1] - f64::from(pos[1]) + u[1] * sgn) as f32, (p[2] - f64::from(pos[2]) + u[2] * sgn) as f32];
             game.native_draw_quad(draw, "block/white_concrete", [rel(from, 1.0), rel(from, -1.0), rel(to, -1.0), rel(to, 1.0)], [0.0, 0.0, 16.0, 16.0], 0xC9A04A);
+            // the arrow head at the end that takes the ingredient in: a triangle across the line, its tip on this panel
+            let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if dl > 0.35 {
+                let dir = [d[0] / dl, d[1] / dl, d[2] / dl];
+                let base = [to[0] - dir[0] * 0.16, to[1] - dir[1] * 0.16, to[2] - dir[2] * 0.16];
+                let wing = |sgn: f64| {
+                    [
+                        (base[0] - f64::from(pos[0]) + unit[0] * 0.08 * sgn) as f32,
+                        (base[1] - f64::from(pos[1]) + unit[1] * 0.08 * sgn) as f32,
+                        (base[2] - f64::from(pos[2]) + unit[2] * 0.08 * sgn) as f32,
+                    ]
+                };
+                let tip = rel(to, 0.0);
+                game.native_draw_quad(draw, "block/white_concrete", [tip, wing(1.0), wing(-1.0), tip], [0.0, 0.0, 16.0, 16.0], 0xE8C060);
+            }
         }
     }
 }
@@ -41794,3 +41885,248 @@ fn filter_box_click(game: &mut Game<'_>, pos: [i32; 3], name: &str, held_item: O
         *canceled = true;
         return;
     }
+
+// ---- the redstone requester's screen: REDSTONE_REQUESTER (requester.png at 16, 16, 232 x 120) ----
+// The sprite: the header band at the top, nine request slots (the first is the one this requester has) over the address tag at
+// (45, 64), and the gray bar at y 88 with the check at (200, 95). What it asks for is set by an item in the hand on the block;
+// here the amount is set, and the address typed.
+const REQ_KEY: i32 = 600_000;
+const REQ_CLEAR: i32 = 7010;
+const REQ_ENTER: i32 = 7011;
+const REQ_BACK: i32 = 7012;
+const REQ_TAG: [f32; 4] = [45.0, 64.0, 139.0, 15.0];
+const REQ_OK: [f32; 4] = [200.0, 95.0, 18.0, 18.0];
+const REQ_CLEAR_BOX: [f32; 4] = [186.0, 2.0, 40.0, 11.0];
+static REQ_VIEW: Mutex<(String, i32, String, String)> = Mutex::new((String::new(), 0, String::new(), String::new()));
+
+fn requester_step_button(k: usize) -> [f32; 4] {
+    [8.0 + k as f32 * 31.0, 97.0, 28.0, 14.0]
+}
+
+fn requester_hit(at: [f32; 2]) -> Option<i32> {
+    let inside = |r: [f32; 4]| at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3];
+    for k in 0..GAUGE_STEPS.len() {
+        if inside(requester_step_button(k)) {
+            return Some(7001 + k as i32);
+        }
+    }
+    if inside(REQ_OK) {
+        return Some(REQ_ENTER);
+    }
+    if inside(REQ_CLEAR_BOX) {
+        return Some(REQ_CLEAR);
+    }
+    None
+}
+
+fn requester_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let (ox, oy) = (origin[0], origin[1]);
+    let cursor = game.native_cursor();
+    let at = [cursor[0] - ox, cursor[1] - oy];
+    let (item, amount, addr, buf) = REQ_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    game.native_sprite(batch, "create:gui/requester", [16.0, 16.0, 232.0, 120.0], [ox, oy, 232.0, 120.0]);
+    game.native_text(batch, "Redstone Requester", [ox + 8.0, oy + 4.0], 0xFFFFFFFF, true);
+    let over_clear = requester_hit(at) == Some(REQ_CLEAR);
+    game.native_fill(batch, [ox + REQ_CLEAR_BOX[0], oy + REQ_CLEAR_BOX[1], REQ_CLEAR_BOX[2], REQ_CLEAR_BOX[3]], GOLD_DARK);
+    game.native_fill(batch, [ox + REQ_CLEAR_BOX[0] + 1.0, oy + REQ_CLEAR_BOX[1] + 1.0, REQ_CLEAR_BOX[2] - 2.0, REQ_CLEAR_BOX[3] - 2.0], if over_clear { 0xFFD8BC83 } else { BEIGE });
+    let w = game.native_text_width("Clear");
+    game.native_text(batch, "Clear", [ox + REQ_CLEAR_BOX[0] + (REQ_CLEAR_BOX[2] - w) / 2.0, oy + REQ_CLEAR_BOX[1] + 2.0], 0xFF3A2412, false);
+    if item.is_empty() || amount <= 0 {
+        game.native_text(batch, "Right-click the block with an item to set it", [ox + 24.0, oy + 54.0], 0xFFE9D3A0, false);
+    } else {
+        game.native_item(batch, &item, [ox + 24.0, oy + 28.0], 16.0);
+        game.native_text(batch, &format!("{amount}x {}", pretty_name(&item)), [ox + 24.0, oy + 54.0], 0xFFE9D3A0, false);
+    }
+    let tag = if !buf.is_empty() {
+        format!("{buf}_")
+    } else if addr.is_empty() {
+        "Type an address".to_string()
+    } else {
+        addr.clone()
+    };
+    let dim = buf.is_empty() && addr.is_empty();
+    game.native_text(batch, &tag, [ox + REQ_TAG[0] + 6.0, oy + REQ_TAG[1] + 4.0], if dim { 0xFF9A8F78 } else { 0xFF3A2412 }, false);
+    for (k, (_, text)) in GAUGE_STEPS.iter().enumerate() {
+        let b = requester_step_button(k);
+        let over = requester_hit(at) == Some(7001 + k as i32);
+        game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], GOLD_DARK);
+        game.native_fill(batch, [ox + b[0] + 1.0, oy + b[1] + 1.0, b[2] - 2.0, b[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
+        let w = game.native_text_width(text);
+        game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 3.0], 0xFF3A2412, false);
+    }
+    if requester_hit(at) == Some(REQ_ENTER) {
+        game.native_fill(batch, [ox + REQ_OK[0], oy + REQ_OK[1], REQ_OK[2], REQ_OK[3]], 0x40FFFFFF);
+    }
+}
+
+// On the client: what the open requester holds, for the screen.
+fn requester_client(game: &mut Game<'_>) {
+    if !game.remote_menu_type().map_or(false, |m| m == REQUESTER_BLOCK) {
+        return;
+    }
+    let Some(pos) = menu_pos(game, &|b| b == REQUESTER_BLOCK) else { return };
+    let view = game
+        .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "item"), get_int(&e.nbt, "amt", 0), get_text(&e.nbt, "addr"), get_text(&e.nbt, "rb")))
+        .unwrap_or_default();
+    *REQ_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
+}
+
+// On the server.
+fn requester_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
+    match id {
+        7001..=7006 => {
+            let step = GAUGE_STEPS[(id - 7001) as usize].0;
+            let now = get_int(&entity.nbt, "amt", 0);
+            put_int(&mut entity.nbt, "amt", (now + step).clamp(0, 9999));
+        }
+        REQ_KEY..=699_999 => {
+            if let Some(ch) = char::from_u32((id - REQ_KEY) as u32).filter(|c| !c.is_control()) {
+                let mut t = get_text(&entity.nbt, "rb");
+                if t.chars().count() < FROG_MAX {
+                    t.push(ch);
+                    put_text(&mut entity.nbt, "rb", &t);
+                }
+            }
+        }
+        REQ_BACK => {
+            let mut t = get_text(&entity.nbt, "rb");
+            t.pop();
+            put_text(&mut entity.nbt, "rb", &t);
+        }
+        REQ_ENTER => {
+            let t = get_text(&entity.nbt, "rb").trim().to_string();
+            put_text(&mut entity.nbt, "addr", &t);
+        }
+        REQ_CLEAR => {
+            put_text(&mut entity.nbt, "addr", "");
+            put_text(&mut entity.nbt, "item", "");
+            put_text(&mut entity.nbt, "rb", "");
+            put_int(&mut entity.nbt, "amt", 0);
+        }
+        _ => return,
+    }
+    game.native_block_entity_sync(pos);
+}
+
+// ---- table cloth shops ----
+// A table cloth lies on a chest or barrel (its table) and sells what is in it. Sneak-click with the item for sale (its
+// number is how many go in a sale), then sneak-click with the price item (its number is the price); a sneak-click with an
+// empty hand clears the shop. A click holding the price buys: the price goes into the chest, the goods come out of it.
+fn is_cloth(block: &str) -> bool {
+    block.starts_with("create:") && block.ends_with("_table_cloth")
+}
+
+fn cloth_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return;
+    }
+    let sneak = crouching(game);
+    let (sell, sell_n, pay, pay_n) = game
+        .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "sell"), get_int(&e.nbt, "sellc", 0), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 0)))
+        .unwrap_or_default();
+    let held = game.held().map(|h| (h.item.to_string(), h.count));
+    if sneak {
+        match held {
+            None => {
+                game.native_with_mod_block_entity(pos, |e| {
+                    put_text(&mut e.nbt, "sell", "");
+                    put_text(&mut e.nbt, "pay", "");
+                    put_int(&mut e.nbt, "sellc", 0);
+                    put_int(&mut e.nbt, "payc", 0);
+                });
+                say(game, "Shop cleared");
+            }
+            Some((item, count)) if sell.is_empty() => {
+                let count = count as i32;
+                game.native_with_mod_block_entity(pos, |e| {
+                    put_text(&mut e.nbt, "sell", &item);
+                    put_int(&mut e.nbt, "sellc", count);
+                });
+                say(game, &format!("Shop sells {count}x {}", pretty_name(&item)));
+            }
+            Some((item, count)) => {
+                let count = count as i32;
+                game.native_with_mod_block_entity(pos, |e| {
+                    put_text(&mut e.nbt, "pay", &item);
+                    put_int(&mut e.nbt, "payc", count);
+                });
+                say(game, &format!("Price: {count}x {}", pretty_name(&item)));
+            }
+        }
+        game.native_block_entity_sync(pos);
+        return;
+    }
+    if sell.is_empty() || pay.is_empty() {
+        say(game, "Sneak-click with the item for sale, then with the price");
+        return;
+    }
+    let offer = format!("{sell_n}x {} for {pay_n}x {}", pretty_name(&sell), pretty_name(&pay));
+    let Some((item, count)) = held else {
+        say(game, &offer);
+        return;
+    };
+    if item != pay || (count as i32) < pay_n {
+        say(game, &format!("{offer}: hold the price"));
+        return;
+    }
+    let below = [pos[0], pos[1] - 1, pos[2]];
+    let (want, price) = (sell_n.max(1) as u32, pay_n.max(1) as u32);
+    let sold = inv_slots(game, below, |v| {
+        let have: u32 = v.iter().flatten().filter(|st| *st.item == *sell).map(|st| st.count).sum();
+        if have < want {
+            return false;
+        }
+        let mut need = want;
+        for slot in v.iter_mut() {
+            if need == 0 {
+                break;
+            }
+            let Some(st) = slot else { continue };
+            if *st.item != *sell {
+                continue;
+            }
+            let n = st.count.min(need);
+            st.count -= n;
+            need -= n;
+            if st.count == 0 {
+                *slot = None;
+            }
+        }
+        // the price goes into the chest, onto stacks of its kind first
+        let mut owed = price;
+        for slot in v.iter_mut() {
+            if owed == 0 {
+                break;
+            }
+            if let Some(st) = slot {
+                if *st.item == *pay && st.count < 64 {
+                    let n = (64 - st.count).min(owed);
+                    st.count += n;
+                    owed -= n;
+                }
+            }
+        }
+        for slot in v.iter_mut() {
+            if owed == 0 {
+                break;
+            }
+            if slot.is_none() {
+                let n = owed.min(64);
+                *slot = Some(stack_of(&pay, n));
+                owed -= n;
+            }
+        }
+        true
+    })
+    .unwrap_or(false);
+    if !sold {
+        say(game, "Sold out");
+        return;
+    }
+    game.container_changed((below[0], below[1], below[2]));
+    take_held(game, price);
+    give_player(game, pos, &[(sell.clone(), want)]);
+    sfx(game, "minecraft:entity.experience_orb.pickup", pos, 0.5, 1.2);
+    say(game, &format!("Bought {offer}"));
+}
