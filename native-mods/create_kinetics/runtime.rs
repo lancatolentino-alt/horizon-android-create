@@ -39378,9 +39378,25 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 // the vanilla chain along the line, and the packages on the chains.
 fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let links = chain_links(&entity.nbt);
+    // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
+    let speed = f64::from(get_f32(&entity.nbt, "sp"));
+    let deg = spin_degrees(pos, 1, speed, draw);
+    draw.push();
+    draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
+    game.native_draw_block(draw, "create:chain_conveyor_wheel_part", &[]);
+    game.native_draw_block(draw, "create:chain_conveyor_shaft_part", &[]);
+    draw.pop();
     let start = |l: [i32; 3]| [0.5f32 + l[0] as f32, 1.0 + l[1] as f32, 0.5 + l[2] as f32];
     let here = [0.5f32, 1.0, 0.5];
     for off in &links {
+        // the guard (conveyor_ports) turned toward each link
+        if off[0] != 0 || off[2] != 0 {
+            let ang = (-(off[0] as f32)).atan2(off[2] as f32).to_degrees();
+            draw.push();
+            draw.rotate_about([0.0, 1.0, 0.0], ang, [0.5, 0.5, 0.5]);
+            game.native_draw_block(draw, "create:chain_conveyor_ports_part", &[]);
+            draw.pop();
+        }
         if [0, 0, 0] >= [off[0], off[1], off[2]] && *off != [0, 0, 0] {
             // the one whose position comes first draws the chain
             continue;
