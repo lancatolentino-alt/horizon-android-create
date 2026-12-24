@@ -11369,6 +11369,11 @@ fn movable_name(game: &mut Game<'_>, p: [i32; 3]) -> Option<String> {
     }
     let name = facts.name.to_string();
     if carriable(&name) {
+        // a ripe or growing crop stands in the field, it is not part of the contraption: the harvester cuts it
+        let plain = harvest_plain(&name);
+        if harvest_crop_block(&plain) || harvest_valid_crop(game, p, &name, &plain) {
+            return None;
+        }
         Some(name)
     } else {
         None
@@ -17362,13 +17367,6 @@ fn belt_take(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
 // The depot is broken: what lies on it drops. A belt piece is broken: the whole belt comes apart.
 pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
     let name = game.res.facts().get(state).name.to_string();
-    if name == GAUGE_BLOCK {
-        let extra = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt).count_ones().saturating_sub(1)).unwrap_or(0);
-        if extra > 0 {
-            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
-            game.spawn_item(stack_of(GAUGE_BLOCK, extra), at, [0.0, 0.1, 0.0], 10);
-        }
-    }
     if name == ELEV_PULLEY {
         // the cabin, if it was lifted, is set down where it has got to
         let lifted = game.native_with_mod_block_entity(pos, |e| {
@@ -17486,6 +17484,22 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if is_cloth(&clicked) {
         cloth_click(game, pos, canceled);
         return;
+    }
+    if held_item.as_deref() == Some(GAUGE_BLOCK) {
+        if let Some(ray) = game.aim() {
+            *GAUGE_PLACE_RAY.lock().unwrap_or_else(|e| e.into_inner()) = Some((ray.0, ray.1, game.ticks as i64));
+        }
+        if clicked == STOCK_LINK_BLOCK || clicked == TICKER_BLOCK {
+            if fresh_click(game, pos) {
+                gauge_tune(game, pos);
+            }
+            *canceled = true;
+            return;
+        }
+        if clicked != GAUGE_BLOCK && gauge_add_beside(game, pos) {
+            *canceled = true;
+            return;
+        }
     }
     if clicked == TICKER_BLOCK && game.held().map_or(false, |h| *h.item == *LIST_ITEM) {
         ticker_checkout(game, pos, canceled);
@@ -18218,6 +18232,7 @@ pub fn submit(
         || block == "create:windmill_bearing"
         || block == SMART_PIPE
         || block == CONTROLS_BLOCK
+        || diode_kind(block).map_or(false, |k| k < 3)
     {
         if block == "create:windmill_bearing" {
             let ccw = get_int(&entity.nbt, "wdir", 1) < 0;
@@ -24256,6 +24271,10 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             f64::from(front[2]) * e.cos(),
         ]
     };
+    if diode_kind(name).map_or(false, |k| k < 3) {
+        // the value box of the pulse extender, repeater and timer: on the middle of the top
+        return Some(([0.5, 0.2, 0.5], [0.0, 1.0, 0.0], 0.22));
+    }
     if name == SMART_PIPE {
         let face = game
             .native_block_property(pos, "face")
@@ -24555,7 +24574,36 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
 }
 
 fn filter_box_hit(game: &Game<'_>, pos: [i32; 3], name: &str) -> bool {
-    filter_slot_aimed(game, pos, name).is_some()
+    if filter_slot_aimed(game, pos, name).is_some() {
+        return true;
+    }
+    // The box is small and tilted and a finger does not always land in it: an item that can only be a filter here sets it
+    // wherever the block is clicked (a fluid container for the smart pipe, an actor block for the controls).
+    let Some(h) = game.held() else { return false };
+    let id = h.item.to_string();
+    if name == SMART_PIPE {
+        id.ends_with("_bucket") || id.ends_with("potion") || id == "minecraft:glass_bottle" || id == "create:filter" || id == "create:attribute_filter"
+    } else if name == CONTROLS_BLOCK {
+        matches!(
+            id.as_str(),
+            "create:mechanical_drill"
+                | "create:mechanical_saw"
+                | "create:mechanical_harvester"
+                | "create:mechanical_plough"
+                | "create:deployer"
+                | "create:portable_storage_interface"
+                | "create:mechanical_bearing"
+                | "create:windmill_bearing"
+                | "create:clockwork_bearing"
+                | "create:mechanical_piston"
+                | "create:sticky_mechanical_piston"
+                | "create:gantry_pinion"
+        ) || id == DRILL_BLOCK
+            || id == SAW_BLOCK
+            || id == HARVESTER_BLOCK
+    } else {
+        false
+    }
 }
 
 // Create outlines a filter or settings box only while the crosshair is on that very box. This draws the same
@@ -28129,6 +28177,28 @@ fn piston_dig(
         }
     }
     let cells: HashSet<[i32; 3]> = members.iter().map(|m| m.0).collect();
+    // harvesters on the head: each cuts (and replants) what is in the cell ahead of it, once, as it comes to it
+    let ahead_of_harvesters: Vec<[i32; 3]> = members
+        .iter()
+        .filter(|m| m.1 == HARVESTER_BLOCK && m.2 == dir)
+        .map(|m| add3(m.0, dir))
+        .filter(|q| !cells.contains(q))
+        .collect();
+    if !ahead_of_harvesters.is_empty() {
+        let seen = get_text(nbt, "hvc");
+        let mut now_seen = String::new();
+        let mut cut_any = false;
+        for q in &ahead_of_harvesters {
+            let key = format!("{},{},{};", q[0], q[1], q[2]);
+            if !seen.contains(&key) && harvester_visit(game, *q, &mut Compound::new(), &[], false) {
+                cut_any = true;
+            }
+            now_seen.push_str(&key);
+        }
+        if now_seen != seen || cut_any {
+            put_text(nbt, "hvc", &now_seen);
+        }
+    }
     let mut target: Option<([i32; 3], bool)> = None;
     for (p, name, f) in members.iter() {
         let saw = name == SAW_BLOCK;
@@ -32100,6 +32170,7 @@ pub fn component_types(types: &mut Vec<String>) {
         FLT_RESPECT,
         ATT_MODE,
         ATT_LIST,
+        GAUGE_NET,
     ] {
         if !types.iter().any(|t| t == id) {
             types.push(id.to_string());
@@ -32596,6 +32667,13 @@ pub fn use_item_on(
 ) {
     saved_reapply(game);
     let item = stack.item.to_string();
+    if item == GAUGE_BLOCK && !gauge_tuned(game, stack) {
+        if fresh_click(game, pos) {
+            say(game, GAUGE_UNTUNED);
+        }
+        *claimed = true;
+        return;
+    }
     if is_backtank(&item) {
         let air = air_of(game, stack);
         if let Ok(mut g) = PENDING_AIR.lock() {
@@ -33848,7 +33926,7 @@ fn backtank_submit(
     draw.push();
     draw.rotate_about(
         [0.0, 1.0, 0.0],
-        spin_degrees(pos, 1, speed, draw),
+        -spin_degrees(pos, 1, speed, draw),
         [0.5, 0.5, 0.5],
     );
     game.native_draw_block(draw, shaft, &[("facing", "north")]);
@@ -40896,8 +40974,13 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
     }
     if present >> s & 1 == 0 {
         if held.as_ref().map_or(false, |(i, _)| i == GAUGE_BLOCK) {
+            if !game.held().map_or(false, |h| gauge_tuned(game, h)) {
+                say(game, GAUGE_UNTUNED);
+                return;
+            }
             take_held(game, 1);
             game.native_with_mod_block_entity(pos, |e| put_int(&mut e.nbt, "ps", (present | 1 << s) as i32));
+            gauge_flags(game, pos, present | 1 << s);
             game.native_block_entity_sync(pos);
         }
         return;
@@ -40929,6 +41012,18 @@ fn network_stock(game: &mut Game<'_>, pos: [i32; 3], item: &str) -> u32 {
 }
 
 fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    gauge_seen(game, pos);
+    // a new block: its first panel goes in the quarter that was aimed at
+    if entity.nbt.get(&JavaString::from("ps")).is_none() {
+        let ray = GAUGE_PLACE_RAY.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let s = ray
+            .filter(|r| game.ticks as i64 - r.2 <= 20)
+            .and_then(|r| gauge_quarter_hit(game, pos, r.0, r.1))
+            .unwrap_or(0);
+        put_int(&mut entity.nbt, "ps", 1 << s);
+        gauge_flags(game, pos, 1 << s);
+        game.native_block_entity_sync(pos);
+    }
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
     }
@@ -42334,4 +42429,158 @@ fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     take_held(game, 1);
     game.native_block_entity_sync(pos);
     say(game, "Order placed: the goods are on their way");
+}
+
+// ---- factory gauge: placing and breaking one panel at a time ----
+static GAUGE_PLACE_RAY: Mutex<Option<([f64; 3], [f64; 3], i64)>> = Mutex::new(None);
+
+// q0 to q3 in the block state give the outline and collision of the panels that are there.
+fn gauge_flags(game: &mut Game<'_>, pos: [i32; 3], present: u32) {
+    for (s, key) in ["q0", "q1", "q2", "q3"].iter().enumerate() {
+        set_flag(game, pos, key, present >> s & 1 == 1);
+    }
+}
+
+// The quarter of the gauge at `pos` that a ray goes through.
+fn gauge_quarter_hit(game: &Game<'_>, pos: [i32; 3], o: [f64; 3], d: [f64; 3]) -> Option<usize> {
+    gauge_slots(game, pos).iter().enumerate().find_map(|(s, slot)| {
+        let a = axis_of(slot.normal);
+        if d[a].abs() < 1e-9 {
+            return None;
+        }
+        let t = (slot.center[a] - o[a]) / d[a];
+        let inside = t > 0.0 && (0..3).filter(|k| *k != a).all(|k| (o[k] + d[k] * t - slot.center[k]).abs() <= 0.25);
+        inside.then_some(s)
+    })
+}
+
+// A gauge used on the wall next to the panels of a gauge block adds a panel to that block.
+fn gauge_add_beside(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let Some((o, d)) = game.aim() else { return false };
+    for side in SIX {
+        let at = add3(pos, side);
+        if game.native_block(at) != GAUGE_BLOCK || panel_attached(game, at) != Some([-side[0], -side[1], -side[2]]) {
+            continue;
+        }
+        let Some(s) = gauge_quarter_hit(game, at, o, d) else { continue };
+        let present = game.native_with_mod_block_entity(at, |e| gauge_present(&e.nbt)).unwrap_or(1);
+        if present >> s & 1 == 1 {
+            continue;
+        }
+        if fresh_click(game, at) {
+            if !game.held().map_or(false, |h| gauge_tuned(game, h)) {
+                say(game, GAUGE_UNTUNED);
+                return true;
+            }
+            if !game.creative {
+                take_held(game, 1);
+            }
+            game.native_with_mod_block_entity(at, |e| put_int(&mut e.nbt, "ps", (present | 1 << s) as i32));
+            gauge_flags(game, at, present | 1 << s);
+            game.native_block_entity_sync(at);
+        }
+        return true;
+    }
+    false
+}
+
+// Breaking takes off only the aimed panel; the last one breaks the block as usual.
+pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    if game.native_block(pos) != GAUGE_BLOCK {
+        return;
+    }
+    let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
+    if present.count_ones() <= 1 {
+        gauge_unlink(game, pos, present.trailing_zeros() as usize);
+        return;
+    }
+    let aimed = game.aim().and_then(|(o, d)| gauge_quarter_hit(game, pos, o, d));
+    let s = aimed
+        .filter(|s| present >> s & 1 == 1)
+        .unwrap_or_else(|| present.trailing_zeros() as usize);
+    let left = present & !(1 << s);
+    game.native_with_mod_block_entity(pos, |e| {
+        put_int(&mut e.nbt, "ps", left as i32);
+        for key in ["i", "d", "cn", "lk"] {
+            put_text(&mut e.nbt, &gk(key, s), "");
+        }
+        for key in ["a", "u"] {
+            put_int(&mut e.nbt, &gk(key, s), 1);
+        }
+        for key in ["pr", "pb", "pg", "pt"] {
+            put_int(&mut e.nbt, &gk(key, s), 0);
+        }
+        // the other panels of this block stop taking from it
+        for other in 0..4 {
+            let mut v = gauge_conns(&e.nbt, other);
+            v.retain(|c| !(c.0 == pos && c.1 == s));
+            gauge_set_conns(&mut e.nbt, other, &v);
+        }
+    });
+    gauge_flags(game, pos, left);
+    game.native_block_entity_sync(pos);
+    gauge_unlink(game, pos, s);
+    if !game.creative {
+        let at = at_player(game, pos);
+        game.spawn_item(stack_of(GAUGE_BLOCK, 1), at, [0.0, 0.0, 0.0], 0);
+    }
+    *canceled = true;
+}
+
+// ---- factory gauge: tuning, and the connections other gauges hold ----
+const GAUGE_NET: &str = "create:factory_gauge_network";
+const GAUGE_UNTUNED: &str = "Factory Gauge is not tuned: use it on a Stock Link first";
+static GAUGES: Mutex<Vec<(String, [i32; 3])>> = Mutex::new(Vec::new());
+
+fn gauge_tuned(game: &Game<'_>, stack: &ItemStack) -> bool {
+    matches!(comp_get(game, stack, GAUGE_NET), Ok(Some(_)))
+}
+
+fn gauge_tune(game: &mut Game<'_>, at: [i32; 3]) {
+    let Some(mut stack) = game.held().cloned() else { return };
+    let mut net = Compound::new();
+    put_int(&mut net, "x", at[0]);
+    put_int(&mut net, "y", at[1]);
+    put_int(&mut net, "z", at[2]);
+    let _ = comp_set(game, &mut stack, GAUGE_NET, Tag::Compound(net));
+    *game.held_mut() = Some(stack);
+    say(game, "Factory Gauge tuned");
+}
+
+fn gauge_seen(game: &Game<'_>, pos: [i32; 3]) {
+    let entry = (game.dim.id().to_string(), pos);
+    let mut all = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(&entry) {
+        all.push(entry);
+    }
+}
+
+// Panel `s` of `pos` is gone: every loaded gauge stops taking from it.
+fn gauge_unlink(game: &mut Game<'_>, pos: [i32; 3], s: usize) {
+    let dim = game.dim.id().to_string();
+    let all: Vec<[i32; 3]> = {
+        let list = GAUGES.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().filter(|g| g.0 == dim && near(g.1, pos, 24.0)).map(|g| g.1).collect()
+    };
+    for at in all {
+        if game.native_block(at) != GAUGE_BLOCK {
+            continue;
+        }
+        let changed = game.native_with_mod_block_entity(at, |e| {
+            let mut changed = false;
+            for other in 0..4 {
+                let mut v = gauge_conns(&e.nbt, other);
+                let before = v.len();
+                v.retain(|c| !(c.0 == pos && c.1 == s));
+                if v.len() != before {
+                    gauge_set_conns(&mut e.nbt, other, &v);
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed == Some(true) {
+            game.native_block_entity_sync(at);
+        }
+    }
 }
