@@ -17485,16 +17485,16 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         cloth_click(game, pos, canceled);
         return;
     }
+    if held_item.as_deref().map_or(false, net_item) && (clicked == STOCK_LINK_BLOCK || clicked == TICKER_BLOCK || clicked == REQUESTER_BLOCK) {
+        if fresh_click(game, pos) {
+            net_tune(game, pos);
+        }
+        *canceled = true;
+        return;
+    }
     if held_item.as_deref() == Some(GAUGE_BLOCK) {
         if let Some(ray) = game.aim() {
             *GAUGE_PLACE_RAY.lock().unwrap_or_else(|e| e.into_inner()) = Some((ray.0, ray.1, game.ticks as i64));
-        }
-        if clicked == STOCK_LINK_BLOCK || clicked == TICKER_BLOCK {
-            if fresh_click(game, pos) {
-                gauge_tune(game, pos);
-            }
-            *canceled = true;
-            return;
         }
         if clicked != GAUGE_BLOCK && gauge_add_beside(game, pos) {
             *canceled = true;
@@ -32170,7 +32170,7 @@ pub fn component_types(types: &mut Vec<String>) {
         FLT_RESPECT,
         ATT_MODE,
         ATT_LIST,
-        GAUGE_NET,
+        STOCK_NET,
     ] {
         if !types.iter().any(|t| t == id) {
             types.push(id.to_string());
@@ -32667,12 +32667,17 @@ pub fn use_item_on(
 ) {
     saved_reapply(game);
     let item = stack.item.to_string();
-    if item == GAUGE_BLOCK && !gauge_tuned(game, stack) {
-        if fresh_click(game, pos) {
-            say(game, GAUGE_UNTUNED);
+    if net_item(&item) {
+        let net = stack_net(game, stack);
+        // only a Stock Link can start a network of its own
+        if net.is_none() && item != STOCK_LINK_BLOCK {
+            if fresh_click(game, pos) {
+                say(game, NET_UNTUNED);
+            }
+            *claimed = true;
+            return;
         }
-        *claimed = true;
-        return;
+        net_placing(game, &item, pos, net);
     }
     if is_backtank(&item) {
         let air = air_of(game, stack);
@@ -37636,7 +37641,7 @@ fn logic_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         return;
     }
     if block == STOCK_LINK_BLOCK {
-        stock_link_tick(game, pos);
+        stock_link_tick(game, pos, entity);
         return;
     }
     if block == DISPLAY_LINK_BLOCK {
@@ -38384,7 +38389,7 @@ fn panel_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, g
                 if have < want && promised_now == 0 {
                     let missing = want - have;
                     let dest = get_text(&entity.nbt, "addr");
-                    network_order(game, &dim, pos, &item, missing, &dest);
+                    network_order(game, &dim, pos, "", &item, missing, &dest);
                     promised_now = missing;
                     put_int(&mut entity.nbt, "pbase", have as i32);
                     put_int(&mut entity.nbt, "page", 0);
@@ -38443,6 +38448,7 @@ struct StockEntry {
     dim: String,
     pos: [i32; 3],
     stamp: i64,
+    net: String,
 }
 
 static PORTS: Mutex<Vec<PortEntry>> = Mutex::new(Vec::new());
@@ -38879,7 +38885,8 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     }
 }
 
-fn stock_link_tick(game: &mut Game<'_>, pos: [i32; 3]) {
+fn stock_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    net_apply(game, STOCK_LINK_BLOCK, pos, entity);
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
     }
@@ -38890,8 +38897,9 @@ fn stock_link_tick(game: &mut Game<'_>, pos: [i32; 3]) {
     let on = packager_like(&game.native_block(at));
     if on {
         let mut stocks = STOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        stocks.retain(|s| now - s.stamp <= 60 && !(s.dim == dim && s.pos == at));
-        stocks.push(StockEntry { dim: dim.clone(), pos: at, stamp: now });
+        let net = get_text(&entity.nbt, "net");
+        stocks.retain(|s| now - s.stamp <= 60 && !(s.dim == dim && s.pos == at && s.net == net));
+        stocks.push(StockEntry { dim: dim.clone(), pos: at, stamp: now, net });
     }
     if prop_on(game, at, "linked") != on && packager_like(&game.native_block(at)) {
         set_flag(game, at, "linked", on);
@@ -38950,6 +38958,7 @@ fn order_from(game: &mut Game<'_>, at: [i32; 3], item: &str, want: u32, dest: &s
 }
 
 fn requester_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    net_apply(game, REQUESTER_BLOCK, pos, entity);
     let dim = game.dim.id().to_string();
     let signal = game.native_neighbor_signal(&dim, pos) > 0;
     let before = get_int(&entity.nbt, "in", 0) != 0;
@@ -38964,17 +38973,18 @@ fn requester_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntit
         return;
     }
     let dest = get_text(&entity.nbt, "addr");
-    network_order(game, &dim, pos, &item, want, &dest);
+    let net = get_text(&entity.nbt, "net");
+    network_order(game, &dim, pos, &net, &item, want, &dest);
 }
 
 // Orders `want` of `item` from the packagers of the network near `pos`, sent off addressed to `dest`.
-fn network_order(game: &mut Game<'_>, dim: &str, pos: [i32; 3], item: &str, mut want: u32, dest: &str) {
+fn network_order(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, item: &str, mut want: u32, dest: &str) {
     let now = game.ticks as i64;
     let packagers: Vec<[i32; 3]> = {
         let stocks = STOCKS.lock().unwrap_or_else(|e| e.into_inner());
         stocks
             .iter()
-            .filter(|s| s.dim == dim && now - s.stamp <= 60)
+            .filter(|s| s.dim == dim && s.net == net && now - s.stamp <= 60)
             .filter(|s| (s.pos[0] - pos[0]).abs() <= NETWORK_RANGE && (s.pos[2] - pos[2]).abs() <= NETWORK_RANGE)
             .map(|s| s.pos)
             .collect()
@@ -39617,14 +39627,14 @@ fn pretty_name(id: &str) -> String {
 }
 
 // What the network holds: every packager the stock links put on it, the items of the container behind it.
-fn ticker_stock(game: &mut Game<'_>, pos: [i32; 3]) -> String {
+fn ticker_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str) -> String {
     let dim = game.dim.id().to_string();
     let now = game.ticks as i64;
     let packagers: Vec<[i32; 3]> = {
         let stocks = STOCKS.lock().unwrap_or_else(|e| e.into_inner());
         stocks
             .iter()
-            .filter(|s| s.dim == dim && now - s.stamp <= 60)
+            .filter(|s| s.dim == dim && s.net == net && now - s.stamp <= 60)
             .filter(|s| (s.pos[0] - pos[0]).abs() <= NETWORK_RANGE && (s.pos[2] - pos[2]).abs() <= NETWORK_RANGE)
             .map(|s| s.pos)
             .collect()
@@ -39647,10 +39657,12 @@ fn ticker_stock(game: &mut Game<'_>, pos: [i32; 3]) -> String {
 }
 
 fn ticker_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    net_apply(game, TICKER_BLOCK, pos, entity);
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(20) != 0 {
         return;
     }
-    let stock = ticker_stock(game, pos);
+    let net = get_text(&entity.nbt, "net");
+    let stock = ticker_stock(game, pos, &net);
     if stock != get_text(&entity.nbt, "stock") {
         put_text(&mut entity.nbt, "stock", &stock);
         game.native_block_entity_sync(pos);
@@ -39805,7 +39817,8 @@ fn ticker_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
         300 => {
             let dest = get_text(&entity.nbt, "addr");
             for (item, count) in std::mem::take(&mut order) {
-                network_order(game, &dim, pos, &item, count, &dest);
+                let net = get_text(&entity.nbt, "net");
+                network_order(game, &dim, pos, &net, &item, count, &dest);
             }
         }
         301 => order.clear(),
@@ -40974,11 +40987,12 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
     }
     if present >> s & 1 == 0 {
         if held.as_ref().map_or(false, |(i, _)| i == GAUGE_BLOCK) {
-            if !game.held().map_or(false, |h| gauge_tuned(game, h)) {
-                say(game, GAUGE_UNTUNED);
+            let Some(net) = game.held().and_then(|h| stack_net(game, h)) else {
+                say(game, NET_UNTUNED);
                 return;
-            }
+            };
             take_held(game, 1);
+            game.native_with_mod_block_entity(pos, |e| put_text(&mut e.nbt, &gk("nt", s), &net));
             game.native_with_mod_block_entity(pos, |e| put_int(&mut e.nbt, "ps", (present | 1 << s) as i32));
             gauge_flags(game, pos, present | 1 << s);
             game.native_block_entity_sync(pos);
@@ -41007,8 +41021,8 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
 // (the `factoryGaugeTimer` setting) between requests; then it asks the network for what is missing, at most nine stacks
 // and no more than the network has, to be sent to its address, and keeps a promise of that much. A promise is kept until
 // the stock has grown by that much, or for 30 seconds (the default expiry).
-fn network_stock(game: &mut Game<'_>, pos: [i32; 3], item: &str) -> u32 {
-    parse_stock(&ticker_stock(game, pos)).into_iter().find(|(i, _)| i == item).map_or(0, |(_, c)| c)
+fn network_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str, item: &str) -> u32 {
+    parse_stock(&ticker_stock(game, pos, net)).into_iter().find(|(i, _)| i == item).map_or(0, |(_, c)| c)
 }
 
 fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
@@ -41021,6 +41035,9 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             .and_then(|r| gauge_quarter_hit(game, pos, r.0, r.1))
             .unwrap_or(0);
         put_int(&mut entity.nbt, "ps", 1 << s);
+        if let Some(net) = net_claim(game, GAUGE_BLOCK, pos) {
+            put_text(&mut entity.nbt, &gk("nt", s), &net);
+        }
         gauge_flags(game, pos, 1 << s);
         game.native_block_entity_sync(pos);
     }
@@ -41042,11 +41059,12 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         if item.is_empty() {
             continue;
         }
+        let net = get_text(&entity.nbt, &gk("nt", s));
         let units = if get_int(&entity.nbt, &gk("u", s), 1) == 1 { 1 } else { 64 };
         let want = get_int(&entity.nbt, &gk("a", s), 1).max(1) as u32 * units;
         let have = match attached {
             Some(d) if restocker => inv_slots(game, add3(pos, d), |v| v.iter().flatten().filter(|st| *st.item == *item).map(|st| st.count).sum::<u32>()).unwrap_or(0),
-            _ => network_stock(game, pos, &item),
+            _ => network_stock(game, pos, &net, &item),
         };
         let mut promised = get_int(&entity.nbt, &gk("pr", s), 0).max(0) as u32;
         let base = get_int(&entity.nbt, &gk("pb", s), 0).max(0) as u32;
@@ -41074,9 +41092,9 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 if restocker {
                     // tryRestock: what the container lacks, at most nine stacks, no more than the network has
                     let amount = (want - have - promised).min(9 * 64);
-                    let order = amount.min(network_stock(game, pos, &item));
+                    let order = amount.min(network_stock(game, pos, &net, &item));
                     if order > 0 {
-                        network_order(game, &dim, pos, &item, order, &dest);
+                        network_order(game, &dim, pos, &net, &item, order, &dest);
                         ordered = order;
                     }
                 } else {
@@ -41093,10 +41111,10 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                             None => totals.push((from, (*amt).max(1) as u32)),
                         }
                     }
-                    let all = !totals.is_empty() && totals.iter().all(|(it, n)| network_stock(game, pos, it) >= *n);
+                    let all = !totals.is_empty() && totals.iter().all(|(it, n)| network_stock(game, pos, &net, it) >= *n);
                     if all {
                         for (it, n) in &totals {
-                            network_order(game, &dim, pos, it, *n, &dest);
+                            network_order(game, &dim, pos, &net, it, *n, &dest);
                         }
                         ordered = 1;
                     }
@@ -42402,8 +42420,8 @@ fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             return;
         }
     }
-    let (stock, dest) = game
-        .native_with_mod_block_entity(pos, |e| (parse_stock(&get_text(&e.nbt, "stock")), get_text(&e.nbt, "addr")))
+    let (stock, dest, net) = game
+        .native_with_mod_block_entity(pos, |e| (parse_stock(&get_text(&e.nbt, "stock")), get_text(&e.nbt, "addr"), get_text(&e.nbt, "net")))
         .unwrap_or_default();
     for (item, n) in &goods {
         let have = stock.iter().find(|s| s.0 == *item).map_or(0, |s| s.1);
@@ -42414,7 +42432,7 @@ fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     }
     let dim = game.dim.id().to_string();
     for (item, n) in &goods {
-        network_order(game, &dim, pos, item, *n, &dest);
+        network_order(game, &dim, pos, &net, item, *n, &dest);
     }
     for (item, n) in &paid {
         inventory_take(game, item, *n);
@@ -42468,10 +42486,11 @@ fn gauge_add_beside(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
             continue;
         }
         if fresh_click(game, at) {
-            if !game.held().map_or(false, |h| gauge_tuned(game, h)) {
-                say(game, GAUGE_UNTUNED);
+            let Some(net) = game.held().and_then(|h| stack_net(game, h)) else {
+                say(game, NET_UNTUNED);
                 return true;
-            }
+            };
+            game.native_with_mod_block_entity(at, |e| put_text(&mut e.nbt, &gk("nt", s), &net));
             if !game.creative {
                 take_held(game, 1);
             }
@@ -42501,7 +42520,7 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     let left = present & !(1 << s);
     game.native_with_mod_block_entity(pos, |e| {
         put_int(&mut e.nbt, "ps", left as i32);
-        for key in ["i", "d", "cn", "lk"] {
+        for key in ["i", "d", "cn", "lk", "nt"] {
             put_text(&mut e.nbt, &gk(key, s), "");
         }
         for key in ["a", "u"] {
@@ -42528,24 +42547,7 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
 }
 
 // ---- factory gauge: tuning, and the connections other gauges hold ----
-const GAUGE_NET: &str = "create:factory_gauge_network";
-const GAUGE_UNTUNED: &str = "Factory Gauge is not tuned: use it on a Stock Link first";
 static GAUGES: Mutex<Vec<(String, [i32; 3])>> = Mutex::new(Vec::new());
-
-fn gauge_tuned(game: &Game<'_>, stack: &ItemStack) -> bool {
-    matches!(comp_get(game, stack, GAUGE_NET), Ok(Some(_)))
-}
-
-fn gauge_tune(game: &mut Game<'_>, at: [i32; 3]) {
-    let Some(mut stack) = game.held().cloned() else { return };
-    let mut net = Compound::new();
-    put_int(&mut net, "x", at[0]);
-    put_int(&mut net, "y", at[1]);
-    put_int(&mut net, "z", at[2]);
-    let _ = comp_set(game, &mut stack, GAUGE_NET, Tag::Compound(net));
-    *game.held_mut() = Some(stack);
-    say(game, "Factory Gauge tuned");
-}
 
 fn gauge_seen(game: &Game<'_>, pos: [i32; 3]) {
     let entry = (game.dim.id().to_string(), pos);
@@ -42582,5 +42584,58 @@ fn gauge_unlink(game: &mut Game<'_>, pos: [i32; 3], s: usize) {
         if changed == Some(true) {
             game.native_block_entity_sync(at);
         }
+    }
+}
+
+// ---- stock networks: a link's "net" names its network; blocks from before this have none and share one ----
+const STOCK_NET: &str = "create:stock_network";
+const NET_UNTUNED: &str = "Not tuned: use it on a Stock Link first";
+// what was just used to place a block: dimension, block, the cell clicked, its network, when
+static PLACING: Mutex<Vec<(String, String, [i32; 3], Option<String>, i64)>> = Mutex::new(Vec::new());
+
+fn net_item(item: &str) -> bool {
+    item == STOCK_LINK_BLOCK || item == TICKER_BLOCK || item == REQUESTER_BLOCK || item == GAUGE_BLOCK
+}
+
+fn stack_net(game: &Game<'_>, stack: &ItemStack) -> Option<String> {
+    match comp_get(game, stack, STOCK_NET) {
+        Ok(Some(Tag::String(v))) => Some(String::from_utf16_lossy(&v.0)),
+        _ => None,
+    }
+}
+
+// The held item takes the network of the block at `at`.
+fn net_tune(game: &mut Game<'_>, at: [i32; 3]) {
+    let net = game.native_with_mod_block_entity(at, |e| get_text(&e.nbt, "net")).unwrap_or_default();
+    let Some(mut stack) = game.held().cloned() else { return };
+    let _ = comp_set(game, &mut stack, STOCK_NET, Tag::String(JavaString::from(net.as_str())));
+    *game.held_mut() = Some(stack);
+    say(game, "Tuned to this Stock Network");
+}
+
+fn net_placing(game: &Game<'_>, item: &str, clicked: [i32; 3], net: Option<String>) {
+    let now = game.ticks as i64;
+    let mut list = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|p| now - p.4 <= 40);
+    list.push((game.dim.id().to_string(), item.to_string(), clicked, net, now));
+}
+
+// The network of a block that was just placed at `pos`; a link placed untuned starts its own.
+fn net_claim(game: &Game<'_>, block: &str, pos: [i32; 3]) -> Option<String> {
+    let dim = game.dim.id().to_string();
+    let now = game.ticks as i64;
+    let mut list = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+    let i = list.iter().position(|p| now - p.4 <= 40 && p.0 == dim && p.1 == block && near(p.2, pos, 1.0))?;
+    let p = list.remove(i);
+    Some(p.3.unwrap_or_else(|| format!("{},{},{}", pos[0], pos[1], pos[2])))
+}
+
+fn net_apply(game: &mut Game<'_>, block: &str, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if entity.nbt.get(&JavaString::from("net")).is_some() {
+        return;
+    }
+    if let Some(net) = net_claim(game, block, pos) {
+        put_text(&mut entity.nbt, "net", &net);
+        game.native_block_entity_sync(pos);
     }
 }
