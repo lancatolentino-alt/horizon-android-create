@@ -1095,6 +1095,15 @@ impl<'a> Plan<'a> {
                         _ => None,
                     };
                     if let Some(shape) = shape {
+                        // Less than a full cube hides nothing behind it,
+                        // whatever its template does.
+                        if shape.join_is_not_empty(&VoxelShape::block(), ShapeOp::XOR)? {
+                            for flag in ["can_occlude", "solid_render", "shape_occlusion"] {
+                                row.set(flag, J::Bool(false));
+                            }
+                            row.set("dampening", J::Num(0u32.into()));
+                            row.set("skylight_down", J::Bool(true));
+                        }
                         let boxes = shape
                             .boxes()
                             .iter()
@@ -1297,6 +1306,9 @@ impl<'a> Plan<'a> {
                                 )]),
                             );
                         }
+                    }
+                    if !model && (b.shapes.is_some() || b.shape_values.is_some()) {
+                        entry.set("can_occlude", J::Bool(false));
                     }
                     if let Some(J::Arr(states)) = entry.get_mut("states") {
                         let template = states.clone();
@@ -1599,6 +1611,12 @@ impl<'a> Plan<'a> {
                             (b.decl.properties.friction, v.get_mut("friction"))
                         {
                             *slot = Tag::Float(f.to_bits());
+                        }
+                        // bit 16 is canOcclude: off for a block with its own shapes
+                        if (b.shapes.is_some() || b.shape_values.is_some())
+                            && let Tag::Byte(flags) = &mut v
+                        {
+                            *flags &= !16;
                         }
                         map.insert(b.decl.id.as_str().into(), v);
                     }
