@@ -17485,6 +17485,12 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         cloth_click(game, pos, canceled);
         return;
     }
+    if clicked == STOCK_LINK_BLOCK {
+        log::info!("create: used on a stock link at {pos:?} holding {held_item:?}");
+        if !held_item.as_deref().map_or(false, net_item) && fresh_click(game, pos) {
+            say(game, "Stock Link: use a gauge, ticker, requester or link item here to tune it");
+        }
+    }
     if held_item.as_deref().map_or(false, net_item) && (clicked == STOCK_LINK_BLOCK || clicked == TICKER_BLOCK || clicked == REQUESTER_BLOCK) {
         if fresh_click(game, pos) {
             net_tune(game, pos);
@@ -17577,8 +17583,8 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         let handled = if port_like(&clicked) {
             named
         } else if clicked == REQUESTER_BLOCK {
-            // an item in the hand sets what it asks for (a named one its address); an empty hand opens its screen
-            held.is_some()
+            // sneaking with an item sets what it asks for (a named one its address); otherwise it opens its screen
+            named || (held.is_some() && sneaking(game))
         } else {
             held.is_none() || named
         };
@@ -17594,9 +17600,9 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         if fresh_click(game, pos) {
             let held = game.held().map(|h| (h.item.to_string(), h.count));
             if clicked == GAUGE_BLOCK {
-                let opens = held.is_none()
-                    && filter_slot_aimed(game, pos, GAUGE_BLOCK)
-                        .map_or(false, |sl| game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt) >> (sl.key - 110) & 1 == 1).unwrap_or(false));
+                let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
+                let wanting = GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.contains_key(&acting_key(game)));
+                let opens = !wanting && held.is_none() && gauge_pick(game, pos, present, false).is_some();
                 gauge_click(game, pos, held);
                 if opens {
                     return;
@@ -22007,6 +22013,19 @@ pub fn screen_draw(
 }
 
 pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
+    let name_box = if block == REQUESTER_BLOCK {
+        Some(REQ_TAG)
+    } else if block == GAUGE_BLOCK {
+        Some(GAUGE_BOX)
+    } else if port_like(block) {
+        Some(FROG_BOX)
+    } else {
+        None
+    };
+    if name_box.map_or(false, |r| at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]) {
+        *button = Some(NAME_TAP);
+        return;
+    }
     if block == REQUESTER_BLOCK {
         if let Some(id) = requester_hit(at) {
             *button = Some(id);
@@ -22014,6 +22033,15 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         return;
     }
     if block == GAUGE_BLOCK {
+        let count = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let cell = (0..count.min(9)).find(|k| {
+            let r = gauge_cell(*k);
+            at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]
+        });
+        if let Some(k) = cell {
+            *GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner()) = k;
+            return;
+        }
         if let Some(id) = gauge_hit(at) {
             *button = Some(id);
         }
@@ -22094,7 +22122,25 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
     }
 }
 
+// also in native_hooks.rs, which shows the keyboard for it
+const NAME_TAP: i32 = 9_900_001;
+
 pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
+    if id == NAME_TAP {
+        let block = game.native_block(pos);
+        let key = if block == GAUGE_BLOCK {
+            "gb"
+        } else if block == REQUESTER_BLOCK {
+            "rb"
+        } else if port_like(&block) {
+            "ba"
+        } else {
+            return;
+        };
+        put_text(&mut entity.nbt, key, "");
+        game.native_block_entity_sync(pos);
+        return;
+    }
     if entity.id == LOGIC_BE && game.native_block(pos) == REQUESTER_BLOCK {
         requester_press(game, pos, entity, id);
         return;
@@ -40935,18 +40981,39 @@ fn gauge_connect(game: &mut Game<'_>, pos: [i32; 3], s: usize) {
         }
         Some((sp, ss)) => {
             GAUGE_SEL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&who);
-            if (sp, ss) == (pos, s) || !near(sp, pos, 24.0) || game.native_block(sp) != GAUGE_BLOCK {
+            if (sp, ss) == (pos, s) || game.native_block(sp) != GAUGE_BLOCK {
+                say(game, "Input connection aborted");
                 return;
             }
-            game.native_with_mod_block_entity(pos, |e| {
+            if !near(sp, pos, 24.0) {
+                say(game, "Blocks are too far away from each other");
+                return;
+            }
+            let from = game.native_with_mod_block_entity(sp, |e| get_text(&e.nbt, &gk("i", ss))).unwrap_or_default();
+            if from.is_empty() {
+                say(game, "Input gauge must have an item first");
+                return;
+            }
+            let done = game.native_with_mod_block_entity(pos, |e| {
                 let mut v = gauge_conns(&e.nbt, s);
-                if let Some(k) = v.iter().position(|(p, i, _)| *p == sp && *i == ss) {
+                let done = if let Some(k) = v.iter().position(|(p, i, _)| *p == sp && *i == ss) {
                     v.remove(k);
+                    Some(false)
                 } else if v.len() < 9 {
                     v.push((sp, ss, 1));
-                }
+                    Some(true)
+                } else {
+                    None
+                };
                 gauge_set_conns(&mut e.nbt, s, &v);
+                (done, get_text(&e.nbt, &gk("i", s)))
             });
+            match done {
+                Some((Some(true), to)) if !to.is_empty() => say(game, &format!("Now using {} to create {}", pretty_name(&from), pretty_name(&to))),
+                Some((Some(true), _)) => say(game, "Gauges connected"),
+                Some((Some(false), _)) => say(game, "Input connection removed"),
+                _ => say(game, "Cannot add more inputs to this gauge"),
+            }
             game.native_block_entity_sync(pos);
             sfx(game, "minecraft:block.note_block.chime", pos, 0.6, 1.4);
         }
@@ -40978,9 +41045,19 @@ fn gauge_link_click(game: &mut Game<'_>, link: [i32; 3]) -> bool {
 // A click on a quarter: a panel there takes the item in the hand and, as the amount to keep, how many of it are in
 // the hand (an empty hand clears it); on an empty quarter another gauge in the hand adds a panel.
 fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) {
-    let Some(slot) = filter_slot_aimed(game, pos, GAUGE_BLOCK) else { return };
-    let s = (slot.key - 110) as usize;
     let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
+    let adding = held.as_ref().map_or(false, |(i, _)| i == GAUGE_BLOCK);
+    let Some(s) = gauge_pick(game, pos, present, adding) else { return };
+    // "+ Input" was pressed on another panel's screen: this one becomes its ingredient
+    let who = acting_key(game);
+    let wanted = GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&who);
+    if let Some((target, ts)) = wanted {
+        if present >> s & 1 == 1 && (target, ts) != (pos, s) && game.native_block(target) == GAUGE_BLOCK {
+            GAUGE_SEL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(who, (pos, s));
+            gauge_connect(game, target, ts);
+            return;
+        }
+    }
     if present >> s & 1 == 1 && held.as_ref().map_or(false, |(i, _)| i == GAUGE_BLOCK) {
         gauge_connect(game, pos, s);
         return;
@@ -40999,6 +41076,7 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
         }
         return;
     }
+    let set = held.as_ref().map(|(i, _)| i.clone());
     game.native_with_mod_block_entity(pos, |e| match held {
         None => {
             // the screen for this panel, starting from its address
@@ -41013,6 +41091,9 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
             }
         }
     });
+    if let Some(item) = set {
+        say(game, &format!("Factory Gauge now monitors {}", pretty_name(&item)));
+    }
     game.native_block_entity_sync(pos);
 }
 
@@ -41073,7 +41154,12 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         let base = get_int(&entity.nbt, &gk("pb", s), 0).max(0) as u32;
         let age = get_int(&entity.nbt, &gk("pg", s), 0);
         if promised > 0 {
-            if have >= base + promised || age >= 600 {
+            let expiry = match get_int(&entity.nbt, &gk("px", s), 0) {
+                0 => 600,
+                m if m < 0 => i32::MAX,
+                m => m * 1200,
+            };
+            if have >= base + promised || age >= expiry {
                 promised = 0;
             } else {
                 put_int(&mut entity.nbt, &gk("pg", s), age + 10);
@@ -41119,7 +41205,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         for (it, n) in &totals {
                             network_order(game, &dim, pos, &net, it, *n, &dest);
                         }
-                        ordered = 1;
+                        ordered = get_int(&entity.nbt, &gk("o", s), 1).max(1) as u32;
                     }
                 }
                 if ordered > 0 {
@@ -41175,8 +41261,15 @@ const GAUGE_OK: [f32; 4] = [148.0, 192.0, 18.0, 18.0];
 const GAUGE_OK2: [f32; 4] = [171.0, 192.0, 18.0, 18.0];
 const GAUGE_UNITS_BOX: [f32; 4] = [146.0, 14.0, 44.0, 12.0];
 
-fn gauge_conn_button(k: usize, plus: bool) -> [f32; 4] {
-    [if plus { 172.0 } else { 150.0 }, 95.0 + k as f32 * 12.0, 20.0, 10.0]
+// the chosen ingredient's - and +, its Remove, and the 3x3 of the recipe
+fn gauge_conn_button(plus: bool) -> [f32; 4] {
+    [if plus { 147.0 } else { 122.0 }, 116.0, 22.0, 12.0]
+}
+const GAUGE_REMOVE: [f32; 4] = [122.0, 132.0, 47.0, 12.0];
+static GAUGE_PICKED: Mutex<usize> = Mutex::new(0);
+
+fn gauge_cell(k: usize) -> [f32; 4] {
+    [12.0 + (k % 3) as f32 * 18.0, 92.0 + (k / 3) as f32 * 18.0, 18.0, 18.0]
 }
 
 fn gauge_button(k: usize) -> [f32; 4] {
@@ -41190,13 +41283,22 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
             return Some(5001 + k as i32);
         }
     }
-    for k in 0..GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len().min(4) {
-        for plus in [false, true] {
-            let r = gauge_conn_button(k, plus);
-            if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
-                return Some(6000 + k as i32 * 2 + i32::from(plus));
-            }
+    let count = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let inside = |r: [f32; 4]| at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3];
+    if count > 0 {
+        let picked = (*GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner())).min(count - 1) as i32;
+        if inside(gauge_conn_button(false)) {
+            return Some(6000 + picked * 2);
         }
+        if inside(gauge_conn_button(true)) {
+            return Some(6001 + picked * 2);
+        }
+        if inside(GAUGE_REMOVE) {
+            return Some(6200 + picked);
+        }
+    }
+    if count < 9 && inside(gauge_cell(count)) {
+        return Some(5013);
     }
     let u = GAUGE_UNITS_BOX;
     if at[0] >= u[0] && at[0] < u[0] + u[2] && at[1] >= u[1] && at[1] < u[1] + u[3] {
@@ -41207,7 +41309,33 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
             return Some(GAUGE_ENTER);
         }
     }
+    for (k, r) in GAUGE_MORE.iter().enumerate() {
+        if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
+            return Some(5013 + k as i32);
+        }
+    }
     None
+}
+// + Input, Reset, promise expiry, expected output down and up (ids 5013 to 5017)
+const GAUGE_MORE: [[f32; 4]; 5] = [[82.0, 68.0, 38.0, 12.0], [122.0, 68.0, 32.0, 12.0], [156.0, 68.0, 38.0, 12.0], [82.0, 132.0, 12.0, 12.0], [96.0, 132.0, 12.0, 12.0]];
+static GAUGE_EXTRA: Mutex<(i32, i32)> = Mutex::new((1, 0));
+static GAUGE_WANT: Mutex<Option<HashMap<String, ([i32; 3], usize)>>> = Mutex::new(None);
+
+// The panel a click means: the quarter aimed at, else (a finger does not always land in it) the nearest one there is.
+fn gauge_pick(game: &Game<'_>, pos: [i32; 3], present: u32, adding: bool) -> Option<usize> {
+    let aimed = filter_slot_aimed(game, pos, GAUGE_BLOCK).map(|f| (f.key - 110) as usize);
+    if let Some(s) = aimed.filter(|s| adding || present >> *s & 1 == 1) {
+        return Some(s);
+    }
+    let (o, d) = game.aim()?;
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-9);
+    let slots = gauge_slots(game, pos);
+    let off = |s: usize| {
+        let c = slots[s].center;
+        let t = ((c[0] - o[0]) * d[0] + (c[1] - o[1]) * d[1] + (c[2] - o[2]) * d[2]) / len;
+        (0..3).map(|k| (o[k] + d[k] * t - c[k]).powi(2)).sum::<f64>()
+    };
+    (0..4).filter(|s| present >> *s & 1 == 1).min_by(|a, b| off(*a).total_cmp(&off(*b)))
 }
 
 fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
@@ -41241,27 +41369,63 @@ fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
         let w = game.native_text_width(text);
         game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 3.0], 0xFF3A2412, false);
     }
-    game.native_text(batch, &format!("Promised: {promised}"), [ox + 12.0, oy + 71.0], 0xFFA89C78, false);
-    let conns = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if !conns.is_empty() {
-        game.native_text(batch, "Ingredients (per craft):", [ox + 12.0, oy + 83.0], 0xFFCDBA8C, false);
+    game.native_text(batch, &format!("Promised: {promised}"), [ox + 8.0, oy + 71.0], 0xFFA89C78, false);
+    let (output, expiry) = *GAUGE_EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+    let expires = match expiry {
+        0 => "30s".to_string(),
+        m if m < 0 => "Never".to_string(),
+        m => format!("{m}m"),
+    };
+    let labels = ["+ Input".to_string(), "Reset".to_string(), expires, "-".to_string(), "+".to_string()];
+    for (k, text) in labels.iter().enumerate() {
+        let b = GAUGE_MORE[k];
+        let over = gauge_hit(at) == Some(5013 + k as i32);
+        game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], GOLD_DARK);
+        game.native_fill(batch, [ox + b[0] + 1.0, oy + b[1] + 1.0, b[2] - 2.0, b[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
+        let w = game.native_text_width(text);
+        game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 2.0], 0xFF3A2412, false);
     }
-    for (k, (item, amount)) in conns.iter().take(4).enumerate() {
-        let y = oy + 96.0 + k as f32 * 12.0;
-        let name = if item.is_empty() { "?".to_string() } else { pretty_name(item) };
-        if !item.is_empty() {
-            game.native_item(batch, item, [ox + 12.0, y - 1.0], 10.0);
+    let conns = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let picked = (*GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner())).min(conns.len().saturating_sub(1));
+    game.native_text(batch, "Recipe", [ox + 12.0, oy + 83.0], 0xFFCDBA8C, false);
+    for k in 0..9 {
+        let r = gauge_cell(k);
+        let chosen = k == picked && k < conns.len();
+        game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], if chosen { 0xFFFFFFFF } else { GOLD_DARK });
+        game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], 0xFF8B6B45);
+        if let Some((item, amount)) = conns.get(k) {
+            if !item.is_empty() {
+                game.native_item(batch, item, [ox + r[0] + 1.0, oy + r[1] + 1.0], 16.0);
+            }
+            game.native_text(batch, &amount.to_string(), [ox + r[0] + 10.0, oy + r[1] + 10.0], 0xFFFFFFFF, true);
+        } else if k == conns.len() {
+            game.native_text(batch, "+", [ox + r[0] + 6.0, oy + r[1] + 5.0], 0xFFFFFFFF, true);
         }
-        game.native_text(batch, &format!("{amount}x {name}"), [ox + if item.is_empty() { 12.0 } else { 25.0 }, y], 0xFFF3E3B8, false);
-        for plus in [false, true] {
-            let r = gauge_conn_button(k, plus);
-            let id = 6000 + k as i32 * 2 + i32::from(plus);
-            let over = gauge_hit(at) == Some(id);
+    }
+    game.native_text(batch, "->", [ox + 69.0, oy + 115.0], 0xFFFFFFFF, true);
+    game.native_fill(batch, [ox + 86.0, oy + 110.0, 18.0, 18.0], GOLD_DARK);
+    game.native_fill(batch, [ox + 87.0, oy + 111.0, 16.0, 16.0], 0xFF8B6B45);
+    if !item.is_empty() {
+        game.native_item(batch, &item, [ox + 87.0, oy + 111.0], 16.0);
+    }
+    game.native_text(batch, &output.to_string(), [ox + 96.0, oy + 120.0], 0xFFFFFFFF, true);
+    if let Some((from, amount)) = conns.get(picked) {
+        let name = if from.is_empty() { "?".to_string() } else { pretty_name(from).chars().take(12).collect() };
+        game.native_text(batch, &name, [ox + 122.0, oy + 93.0], 0xFFF3E3B8, false);
+        game.native_text(batch, &format!("Amount: {amount}"), [ox + 122.0, oy + 104.0], 0xFFCDBA8C, false);
+        for (r, text, id) in [
+            (gauge_conn_button(false), "-", 6000),
+            (gauge_conn_button(true), "+", 6001),
+            (GAUGE_REMOVE, "Remove", 6200),
+        ] {
+            let over = gauge_hit(at) == Some(id + if id == 6200 { picked as i32 } else { picked as i32 * 2 });
             game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], GOLD_DARK);
             game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
-            let w = game.native_text_width(if plus { "+" } else { "-" });
-            game.native_text(batch, if plus { "+" } else { "-" }, [ox + r[0] + (r[2] - w) / 2.0, oy + r[1] + 1.0], 0xFF3A2412, false);
+            let w = game.native_text_width(text);
+            game.native_text(batch, text, [ox + r[0] + (r[2] - w) / 2.0, oy + r[1] + 2.0], 0xFF3A2412, false);
         }
+    } else {
+        game.native_text(batch, "Tap + to add", [ox + 122.0, oy + 104.0], 0xFFA89C78, false);
     }
     // the address tag of the bottom panel: what is typed, or the address the requests go to now
     let tag = if !buf.is_empty() {
@@ -41303,6 +41467,11 @@ fn gauge_client(game: &mut Game<'_>) {
         })
         .unwrap_or_default();
     *GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
+    let extra = game.native_with_mod_block_entity(pos, |e| {
+        let a = get_int(&e.nbt, "ap", 0).clamp(0, 3) as usize;
+        (get_int(&e.nbt, &gk("o", a), 1), get_int(&e.nbt, &gk("px", a), 0))
+    });
+    *GAUGE_EXTRA.lock().unwrap_or_else(|e| e.into_inner()) = extra.unwrap_or((1, 0));
     let active = game.native_with_mod_block_entity(pos, |e| {
         let a = get_int(&e.nbt, "ap", 0).clamp(0, 3) as usize;
         gauge_conns(&e.nbt, a)
@@ -41324,7 +41493,7 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
             let now = get_int(&entity.nbt, &gk("a", a), 1);
             put_int(&mut entity.nbt, &gk("a", a), (now + step).clamp(1, 9999));
         }
-        6000..=6007 => {
+        6000..=6017 => {
             let k = ((id - 6000) / 2) as usize;
             let plus = (id - 6000) % 2 == 1;
             let mut v = gauge_conns(&entity.nbt, a);
@@ -41332,6 +41501,47 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
                 c.2 = (c.2 + if plus { 1 } else { -1 }).clamp(1, 64);
             }
             gauge_set_conns(&mut entity.nbt, a, &v);
+        }
+        6200..=6208 => {
+            let k = (id - 6200) as usize;
+            let mut v = gauge_conns(&entity.nbt, a);
+            if k < v.len() {
+                v.remove(k);
+                gauge_set_conns(&mut entity.nbt, a, &v);
+            }
+        }
+        5013 => {
+            let who = acting_key(game);
+            GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(who, (pos, a));
+            say(game, "Close this screen and use the ingredient's gauge to connect it");
+            return;
+        }
+        5014 => {
+            for key in ["i", "d", "cn", "lk"] {
+                put_text(&mut entity.nbt, &gk(key, a), "");
+            }
+            put_text(&mut entity.nbt, "gb", "");
+            for key in ["a", "u", "o"] {
+                put_int(&mut entity.nbt, &gk(key, a), 1);
+            }
+            for key in ["pr", "pb", "pg", "pt", "px"] {
+                put_int(&mut entity.nbt, &gk(key, a), 0);
+            }
+        }
+        5015 => {
+            let next = match get_int(&entity.nbt, &gk("px", a), 0) {
+                0 => 1,
+                1 => 5,
+                5 => 15,
+                15 => 60,
+                60 => -1,
+                _ => 0,
+            };
+            put_int(&mut entity.nbt, &gk("px", a), next);
+        }
+        5016 | 5017 => {
+            let now = get_int(&entity.nbt, &gk("o", a), 1);
+            put_int(&mut entity.nbt, &gk("o", a), (now + if id == 5017 { 1 } else { -1 }).clamp(1, 64));
         }
         GAUGE_UNITS => {
             let u = get_int(&entity.nbt, &gk("u", a), 1);
@@ -41721,7 +41931,7 @@ fn frog_screen() -> NativeScreen {
     let mut slots: Vec<Option<[f32; 2]>> = (0..9).map(|i| Some([27.0 + 18.0 * i as f32, 26.0])).collect();
     slots.push(None);
     slots.extend((0..9).map(|i| Some([27.0 + 18.0 * i as f32, 44.0])));
-    NativeScreen { width: 220.0, height: 206.0, slots, inventory_y: 124.0, inventory_x: 30.0, own_labels: true, ..Default::default() }
+    NativeScreen { width: 220.0, height: 226.0, slots, inventory_y: 136.0, inventory_x: 37.0, own_labels: true, ..Default::default() }
 }
 
 fn frog_hit(at: [f32; 2]) -> Option<i32> {
@@ -41743,8 +41953,8 @@ fn frog_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     if over {
         game.native_fill(batch, [ox + FROG_OK[0], oy + FROG_OK[1], FROG_OK[2], FROG_OK[3]], 0x40FFFFFF);
     }
-    game.native_text(batch, "Catch packages addressed to the name above.", [ox + 6.0, oy + 101.0], 0xFF592424, false);
-    game.native_text(batch, "Empty matches non-addressed, * is a wildcard.", [ox + 6.0, oy + 110.0], 0xFF592424, false);
+    game.native_text(batch, "Catches packages sent to this name.", [ox + 6.0, oy + 101.0], 0xFF592424, false);
+    game.native_text(batch, "Empty = unaddressed, * = any name.", [ox + 6.0, oy + 110.0], 0xFF592424, false);
 }
 
 // On the server.
@@ -42112,7 +42322,7 @@ fn requester_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     let w = game.native_text_width("Clear");
     game.native_text(batch, "Clear", [ox + REQ_CLEAR_BOX[0] + (REQ_CLEAR_BOX[2] - w) / 2.0, oy + REQ_CLEAR_BOX[1] + 2.0], 0xFF3A2412, false);
     if item.is_empty() || amount <= 0 {
-        game.native_text(batch, "Right-click the block with an item to set it", [ox + 24.0, oy + 54.0], 0xFFE9D3A0, false);
+        game.native_text(batch, "Sneak and use an item on it to set it", [ox + 24.0, oy + 54.0], 0xFFE9D3A0, false);
     } else {
         game.native_item(batch, &item, [ox + 24.0, oy + 28.0], 16.0);
         game.native_text(batch, &format!("{amount}x {}", pretty_name(&item)), [ox + 24.0, oy + 54.0], 0xFFE9D3A0, false);
@@ -42530,10 +42740,10 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         for key in ["i", "d", "cn", "lk", "nt"] {
             put_text(&mut e.nbt, &gk(key, s), "");
         }
-        for key in ["a", "u"] {
+        for key in ["a", "u", "o"] {
             put_int(&mut e.nbt, &gk(key, s), 1);
         }
-        for key in ["pr", "pb", "pg", "pt"] {
+        for key in ["pr", "pb", "pg", "pt", "px"] {
             put_int(&mut e.nbt, &gk(key, s), 0);
         }
         // the other panels of this block stop taking from it
