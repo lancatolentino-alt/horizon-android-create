@@ -41027,6 +41027,9 @@ fn network_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str, item: &str) -> u
 
 fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     gauge_seen(game, pos);
+    if let Some(present) = entity.nbt.get(&JavaString::from("ps")).map(|_| gauge_present(&entity.nbt)) {
+        gauge_flags(game, pos, present);
+    }
     // a new block: its first panel goes in the quarter that was aimed at
     if entity.nbt.get(&JavaString::from("ps")).is_none() {
         let ray = GAUGE_PLACE_RAY.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -42452,10 +42455,14 @@ fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
 // ---- factory gauge: placing and breaking one panel at a time ----
 static GAUGE_PLACE_RAY: Mutex<Option<([f64; 3], [f64; 3], i64)>> = Mutex::new(None);
 
-// q0 to q3 in the block state give the outline and collision of the panels that are there.
+// "panels" in the block state (a to d, one letter a quarter) gives the outline and collision of the panels that are there.
 fn gauge_flags(game: &mut Game<'_>, pos: [i32; 3], present: u32) {
-    for (s, key) in ["q0", "q1", "q2", "q3"].iter().enumerate() {
-        set_flag(game, pos, key, present >> s & 1 == 1);
+    let mut name: String = ['a', 'b', 'c', 'd'].iter().enumerate().filter(|(s, _)| present >> s & 1 == 1).map(|(_, c)| *c).collect();
+    if name.is_empty() {
+        name.push_str("none");
+    }
+    if game.native_block_property(pos, "panels").map_or(true, |now| now.as_str() != name.as_str()) {
+        game.native_set_block_property(pos, "panels", &name);
     }
 }
 
