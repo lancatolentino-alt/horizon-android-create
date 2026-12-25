@@ -4267,6 +4267,12 @@ impl Game<'_> {
         let Some(button) = button else {
             return false;
         };
+        // A tap on a mod screen's name box (NAME_TAP in the port): Android
+        // shows its keyboard only when asked. The press still goes on.
+        #[cfg(target_os = "android")]
+        if button == 9_900_001 {
+            self.android_show_keyboard();
+        }
         if self.host_item_menu_button(button) {
             self.audio.play_button_click();
             return true;
