@@ -453,6 +453,8 @@ struct NewBlock<'a> {
     /// default first (one empty combination when the block declares none):
     /// the block's states are its template's states times these.
     combos: Vec<Vec<(String, String)>>,
+    /// The properties of each template state, in registry order.
+    template_props: Vec<Vec<(String, String)>>,
 }
 impl NewBlock<'_> {
     /// Template states and declared combinations in registry order.
@@ -696,7 +698,7 @@ impl<'a> Plan<'a> {
                     .filter(|s| {
                         !s.property
                             .split(',')
-                            .all(|p| decl.state_properties.contains_key(p))
+                            .any(|p| decl.state_properties.contains_key(p))
                     })
                 {
                     let Some(J::Arr(rows)) = facts.get("states") else {
@@ -773,6 +775,20 @@ impl<'a> Plan<'a> {
                     };
                     row.get(4)?.get("properties")
                 };
+                // each template state's own properties, for shapes keyed by both
+                let template_props: Vec<Vec<(String, String)>> = states
+                    .clone()
+                    .map(|id| match properties(id) {
+                        Some(J::Obj(own)) => own
+                            .iter()
+                            .filter_map(|(k, v)| match v {
+                                J::Str(v) => Some((k.clone(), v.clone())),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
                         return Err(format!(
@@ -853,7 +869,7 @@ impl<'a> Plan<'a> {
                         if spec
                             .property
                             .split(',')
-                            .all(|p| decl.state_properties.contains_key(p)) =>
+                            .any(|p| decl.state_properties.contains_key(p)) =>
                     {
                         let mut by_value = BTreeMap::new();
                         for (value, boxes) in &spec.values {
@@ -867,8 +883,12 @@ impl<'a> Plan<'a> {
                             }
                             by_value.insert(value.clone(), shape);
                         }
-                        for combo in &combos {
-                            let known = shape_key(&spec.property, combo)
+                        for (own, combo) in template_props
+                            .iter()
+                            .flat_map(|own| combos.iter().map(move |combo| (own, combo)))
+                        {
+                            let all = [combo.as_slice(), own.as_slice()].concat();
+                            let known = shape_key(&spec.property, &all)
                                 .is_some_and(|k| by_value.contains_key(&k));
                             if !known {
                                 return Err(format!(
@@ -890,6 +910,7 @@ impl<'a> Plan<'a> {
                     shape_values,
                     default,
                     combos,
+                    template_props,
                 });
             }
         }
@@ -1068,7 +1089,8 @@ impl<'a> Plan<'a> {
                     let shape = match (&b.shapes, &b.shape_values) {
                         (Some(shapes), _) => Some(&shapes[t]),
                         (None, Some((property, by_value))) => {
-                            shape_key(property, combo).and_then(|k| by_value.get(&k))
+                            let all = [combo, b.template_props[t].as_slice()].concat();
+                            shape_key(property, &all).and_then(|k| by_value.get(&k))
                         }
                         _ => None,
                     };
@@ -1422,8 +1444,10 @@ impl<'a> Plan<'a> {
             if let Some((property, by_value)) = &block.shape_values {
                 // One shape per value, shared by every state that has it.
                 let mut ids = BTreeMap::new();
-                for (n, (_, combo)) in block.state_combinations().enumerate() {
-                    let Some(value) = shape_key(property, combo) else {
+                for (n, (id, combo)) in block.state_combinations().enumerate() {
+                    let t = (id - block.rename.states.start) as usize;
+                    let all = [combo, block.template_props[t].as_slice()].concat();
+                    let Some(value) = shape_key(property, &all) else {
                         continue;
                     };
                     let Some(shape) = by_value.get(&value) else {
