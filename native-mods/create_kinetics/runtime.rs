@@ -24662,17 +24662,17 @@ fn slot_number(game: &Game<'_>, pos: [i32; 3], name: &str, entity: &ModBlockEnti
     } else {
         return;
     };
-    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let unit = |a: [f64; 3]| {
-        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
-        [a[0] / l, a[1] / l, a[2] / l]
-    };
     slot_digits(game, pos, &slot, draw, &text, 0xFFFFFF, 0.0, 0.1);
 }
 
 // `text` standing on a box: `down` below its middle, `lift` off its face.
 #[allow(clippy::too_many_arguments)]
 fn slot_digits(game: &Game<'_>, pos: [i32; 3], slot: &FilterSlot, draw: &mut BlockEntityDraw, text: &str, color: u32, down: f64, lift: f64) {
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
     let n = slot.nvec.unwrap_or([f64::from(slot.normal[0]), f64::from(slot.normal[1]), f64::from(slot.normal[2])]);
     // up on the box: the sky's direction laid on its face; on a floor or ceiling, the way the player looks
     let up = if n[1].abs() > 0.99 {
@@ -38212,7 +38212,7 @@ fn packager_address(game: &Game<'_>, pos: [i32; 3], fallback: &str) -> String {
 
 fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, repackager: bool) {
     // what the client draws on the tray; a change sets the hatch and tray moving
-    let shown = entity.items[9].as_ref().map_or(String::new(), |b| b.item.to_string());
+    let shown = entity.items.get(9).and_then(|b| b.as_ref()).map_or(String::new(), |b| b.item.to_string());
     if get_text(&entity.nbt, "bx") != shown {
         put_text(&mut entity.nbt, "bx", &shown);
         let moves = get_int(&entity.nbt, "an", 0);
@@ -39147,6 +39147,26 @@ fn pack_queued(game: &mut Game<'_>, entity: &mut ModBlockEntity, back: [i32; 3])
     }
     entity.items[9] = Some(pkg);
     true
+}
+
+fn requester_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    net_apply(game, REQUESTER_BLOCK, pos, entity);
+    let dim = game.dim.id().to_string();
+    let signal = game.native_neighbor_signal(&dim, pos) > 0;
+    let before = get_int(&entity.nbt, "in", 0) != 0;
+    put_int(&mut entity.nbt, "in", i32::from(signal));
+    set_flag(game, pos, "powered", signal);
+    if !signal || before {
+        return;
+    }
+    let item = get_text(&entity.nbt, "item");
+    let want = get_int(&entity.nbt, "amt", 0).max(0) as u32;
+    if item.is_empty() || want == 0 {
+        return;
+    }
+    let dest = get_text(&entity.nbt, "addr");
+    let net = get_text(&entity.nbt, "net");
+    network_order(game, &dim, pos, &net, &item, want, &dest);
 }
 
 fn network_order(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, item: &str, mut want: u32, dest: &str) {
