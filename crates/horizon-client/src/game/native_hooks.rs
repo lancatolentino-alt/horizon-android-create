@@ -4273,9 +4273,16 @@ impl Game<'_> {
         if button == 9_900_001 {
             self.android_show_keyboard();
         }
+        self.send_menu_button(button);
+        self.audio.play_button_click();
+        true
+    }
+    /// A mod screen's button or typed character (a menu button id) to whoever
+    /// runs the menu: an item's menu here, the server when joined to one, and
+    /// otherwise the block in this world.
+    pub(super) fn send_menu_button(&mut self, button: i32) {
         if self.host_item_menu_button(button) {
-            self.audio.play_button_click();
-            return true;
+            return;
         }
         let window = self
             .remote
@@ -4288,9 +4295,13 @@ impl Game<'_> {
                     horizon_protocol::packets::play::ContainerButtonClick { container, button },
                 ),
             );
+        } else if self.remote.is_none()
+            && let Some(pos) = self.container
+        {
+            let mut carried = self.carried.take();
+            self.mod_menu_button(pos, button, &mut carried);
+            self.carried = carried;
         }
-        self.audio.play_button_click();
-        true
     }
     /// The open mod screen's tooltip under the cursor (`native_screen_tooltip`).
     pub(super) fn draw_native_screen_tooltip(&mut self, batch: &mut HudBatch) {
