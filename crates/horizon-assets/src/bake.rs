@@ -190,6 +190,26 @@ fn bake_elements(
         let element = element
             .as_ref()
             .ok_or_else(|| error("null model element"))?;
+        if let Some(quad) = &element.quad {
+            for face in element.faces.values().flatten() {
+                let material = model.material(&face.texture)?.cloned().unwrap_or(Material {
+                    sprite: "minecraft:missingno".to_owned(),
+                    force_translucent: false,
+                });
+                let positions = quad.map(|v| transform.position([v[0] / 16.0, v[1] / 16.0, v[2] / 16.0]));
+                output.push(ModelQuad {
+                    positions,
+                    uv: quad.map(|v| [v[3] / 16.0, v[4] / 16.0]),
+                    facing: facing(&positions).unwrap_or(Direction::Up),
+                    cull: None,
+                    material,
+                    tint_index: face.tint_index,
+                    shade_direction_override: element.shade_direction_override,
+                    light_emission: element.light_emission,
+                });
+            }
+            continue;
+        }
         let matrix = element.rotation.as_ref().map(ElementMatrix::from_rotation);
         let flat = |axis: usize| skip_flat && element.from[axis] == element.to[axis];
         for (direction, face) in &element.faces {
@@ -230,6 +250,7 @@ pub fn bake_flat_face(
         rotation: None,
         shade_direction_override: None,
         light_emission: 0,
+        quad: None,
     };
     let face = Face {
         cull: None,

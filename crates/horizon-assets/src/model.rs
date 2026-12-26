@@ -73,6 +73,9 @@ pub struct Element {
     pub rotation: Option<ElementRotation>,
     pub shade_direction_override: Option<Direction>,
     pub light_emission: u8,
+    /// A mesh face (converted from a `neoforge:obj` model): four corners as
+    /// x, y, z in model units and u, v in texels. It replaces the cuboid.
+    pub quad: Option<Box<[[f32; 5]; 4]>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
@@ -233,9 +236,22 @@ fn texture(raw: &RawValue) -> Result<TextureSlot> {
 impl Element {
     fn decode(raw: &RawValue) -> Result<Self> {
         let obj = object(raw)?;
-        let from = vector(required(&obj, "from")?)?;
-        let to = vector(required(&obj, "to")?)?;
-        if from.iter().chain(&to).any(|v| !(-16.0..=32.0).contains(v)) {
+        let quad = obj
+            .get("quad")
+            .map(|raw| {
+                let corners = array(raw)?
+                    .into_iter()
+                    .map(vector::<5>)
+                    .collect::<Result<Vec<_>>>()?;
+                <[[f32; 5]; 4]>::try_from(corners)
+                    .map(Box::new)
+                    .map_err(|_| error("a quad has four corners"))
+            })
+            .transpose()?;
+        let from: [f32; 3] = vector(required(&obj, "from")?)?;
+        let to: [f32; 3] = vector(required(&obj, "to")?)?;
+        // a mesh may reach well past a cuboid's limits (the large water wheel)
+        if quad.is_none() && from.iter().chain(&to).any(|v| !(-16.0..=32.0).contains(v)) {
             return Err(error("element outside model bounds"));
         }
         let rotation = obj
@@ -273,6 +289,7 @@ impl Element {
             rotation,
             shade_direction_override,
             light_emission: light_emission as u8,
+            quad,
         })
     }
 }
