@@ -24355,7 +24355,7 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             y / 16.0,
             0.5 + f64::from(front[2]) * back,
         ];
-        let n = tilted(front, if ceiling { -45.0 } else { 45.0 });
+        let n = tilted([-front[0], 0, -front[2]], if ceiling { -45.0 } else { 45.0 });
         return Some((c, n, 0.255));
     }
     if name == CONTROLS_BLOCK {
@@ -24369,7 +24369,7 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             14.0 / 16.0,
             0.5 + f64::from(front[2]) * back,
         ];
-        return Some((c, tilted(front, 67.5), 0.254));
+        return Some((c, tilted([-front[0], 0, -front[2]], 67.5), 0.254));
     }
     None
 }
@@ -24592,12 +24592,9 @@ fn filter_slot_aimed(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<Filte
             ];
             // in-plane axes: u horizontal, v up the slope
             let hl = (n[0] * n[0] + n[2] * n[2]).sqrt().max(1e-9);
-            let u = [-n[2] / hl, 0.0, n[0] / hl];
-            let vv = [
-                -n[1] * n[0] / hl,
-                hl,
-                -n[1] * n[2] / hl,
-            ];
+            let flat = n[1].abs() > 0.99;
+            let u = if flat { [1.0, 0.0, 0.0] } else { [-n[2] / hl, 0.0, n[0] / hl] };
+            let vv = if flat { [0.0, 0.0, 1.0] } else { [-n[1] * n[0] / hl, hl, -n[1] * n[2] / hl] };
             let ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
             let rv = r[0] * vv[0] + r[1] * vv[1] + r[2] * vv[2];
             if ru.abs() <= slot.half + 0.03 && rv.abs() <= slot.half + 0.03 && best.map_or(true, |b| t < b.0) {
@@ -24676,8 +24673,8 @@ fn slot_digits(game: &Game<'_>, pos: [i32; 3], slot: &FilterSlot, draw: &mut Blo
     let n = slot.nvec.unwrap_or([f64::from(slot.normal[0]), f64::from(slot.normal[1]), f64::from(slot.normal[2])]);
     // up on the box: the sky's direction laid on its face; on a floor or ceiling, the way the player looks
     let up = if n[1].abs() > 0.99 {
-        let d = game.aim().map_or([0.0, 0.0, -1.0], |a| [a.1[0], 0.0, a.1[2]]);
-        unit(d)
+        let d = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)).filter(|d| d[1] == 0).unwrap_or([0, 0, -1]);
+        unit([f64::from(d[0]), 0.0, f64::from(d[2])])
     } else {
         unit([-n[1] * n[0], 1.0 - n[1] * n[1], -n[1] * n[2]])
     };
@@ -34034,8 +34031,7 @@ fn backtank_submit(
         _ => 0.0,
     };
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
-    let t = draw.game_time as f64 + f64::from(draw.partial);
-    let degrees = ((speed * 0.3 * t) % 360.0) as f32;
+    let degrees = spin_degrees(pos, 1, speed, draw);
     let off = mc_rot([0.0, 6.5 / 16.0 - 0.5, 11.0 / 16.0 - 0.5], 0.0, ty);
     let pivot = [0.5 + off[0], 0.5 + off[1], 0.5 + off[2]];
     let part = if block.contains("netherite") {
@@ -34044,7 +34040,7 @@ fn backtank_submit(
         "create:copper_backtank_cogs_part"
     };
     draw.push();
-    draw.rotate_about([0.0, 1.0, 0.0], degrees, pivot);
+    draw.rotate_about([-(front[2] as f32), 0.0, front[0] as f32], degrees, pivot);
     game.native_draw_block(draw, part, &[("facing", f.as_str())]);
     draw.pop();
     // the shaft stands on top and turns about the vertical (BacktankRenderer: the shaft partial, axis Y)
@@ -34056,12 +34052,11 @@ fn backtank_submit(
     draw.push();
     draw.rotate_about(
         [0.0, 1.0, 0.0],
-        -spin_degrees(pos, 1, speed, draw),
+        degrees,
         [0.5, 0.5, 0.5],
     );
     game.native_draw_block(draw, shaft, &[("facing", "north")]);
     draw.pop();
-    let _ = front;
     if speed == 0.0 {
         draw.keep();
     }
@@ -39431,6 +39426,7 @@ fn chain_click(game: &mut Game<'_>, pos: [i32; 3], held: &Option<(String, u32)>)
             }
             None => {
                 sel.insert(who.clone(), pos);
+                say(game, "Chain start picked: now use the chain on the other conveyor");
                 None
             }
         }
@@ -39453,6 +39449,15 @@ fn chain_click(game: &mut Game<'_>, pos: [i32; 3], held: &Option<(String, u32)>)
         give_player(game, pos, &[("minecraft:iron_chain".to_string(), cost)]);
         sfx(game, "minecraft:block.chain.break", pos, 0.8, 1.0);
         return true;
+    }
+    if *count < cost {
+        say(game, &format!("That distance needs {cost} chains in your hand"));
+    } else if chain_len(off) > CHAIN_MAX_LEN {
+        say(game, "Too far: conveyors can be 32 blocks apart");
+    } else if la.len() >= CHAIN_MAX_LINKS || lb.len() >= CHAIN_MAX_LINKS {
+        say(game, "That conveyor already has four chains");
+    } else {
+        say(game, "Conveyors connected");
     }
     if chain_len(off) > CHAIN_MAX_LEN || la.len() >= CHAIN_MAX_LINKS || lb.len() >= CHAIN_MAX_LINKS || *count < cost {
         sfx(game, "minecraft:block.note_block.bass", pos, 0.6, 0.7);
@@ -39751,13 +39756,8 @@ fn flush_outbox(game: &mut Game<'_>) {
     if ids.is_empty() {
         return;
     }
-    let window = game.remote.as_ref().and_then(|r| r.menu.as_ref()).map(|(w, _)| *w);
-    if let Some(container) = window {
-        for button in ids {
-            game.send(horizon_protocol::packets::play::Serverbound::ContainerButtonClick(
-                horizon_protocol::packets::play::ContainerButtonClick { container, button },
-            ));
-        }
+    for button in ids {
+        game.send_menu_button(button);
     }
 }
 
@@ -39942,7 +39942,7 @@ const TICKER_BUTTONS: [(i32, &str, f32); 2] = [(300, "Request", 162.0), (301, "C
 
 fn ticker_button(k: usize) -> [f32; 4] {
     // 0: the gray send arrow of the footer (footer at y 96: address bar y 39..57), 1: Clear, in the body
-    if k == 0 { [162.0, 135.0, 74.0, 18.0] } else { [188.0, 42.0, 56.0, 14.0] }
+    if k == 0 { [162.0, 135.0, 74.0, 18.0] } else { [176.0, 40.0, 44.0, 14.0] }
 }
 
 fn ticker_hit(at: [f32; 2]) -> Option<i32> {
@@ -39968,11 +39968,11 @@ fn ticker_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     centred(game, batch, "Stock Keeper", ox + 128.0, oy + 5.0, 0xFF592424);
     let addr = TICKER_ADDR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let to = if addr.is_empty() { "anyone".to_string() } else { addr };
-    game.native_text(batch, &format!("To: {to}"), [ox + 63.0, oy + 22.0], 0xFFF3E3B8, false);
+    game.native_text(batch, &format!("To: {to}"), [ox + 86.0, oy + 22.0], 0xFFF3E3B8, false);
     let order = CLIENT_ORDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if order.is_empty() {
-        game.native_text(batch, "Click items in the panel to order them", [ox + 14.0, oy + 46.0], 0xFFE9D3A0, false);
-        game.native_text(batch, "Left click adds one, right click removes one", [ox + 14.0, oy + 60.0], 0xFFA89C78, false);
+        game.native_text(batch, "Tap an item to order one.", [ox + 40.0, oy + 62.0], 0xFFE9D3A0, false);
+        game.native_text(batch, "Clear drops the order.", [ox + 40.0, oy + 75.0], 0xFFA89C78, false);
     } else if order.len() > 9 {
         game.native_text(batch, &format!("and {} more", order.len() - 9), [ox + 14.0, oy + 46.0], 0xFFE9D3A0, false);
     }
@@ -41444,9 +41444,9 @@ const GAUGE_RESET: [f32; 4] = [145.0, 135.0, 18.0, 18.0];
 const GAUGE_EXPIRY: [f32; 4] = [67.0, 135.0, 18.0, 18.0];
 const GAUGE_MECH: [f32; 4] = [93.0, 137.0, 32.0, 14.0];
 const GAUGE_PLUS: [f32; 4] = [31.0, 67.0, 18.0, 18.0];
-const GAUGE_AMOUNT_DOWN: [f32; 4] = [6.0, 137.0, 12.0, 14.0];
-const GAUGE_UNITS_BOX: [f32; 4] = [19.0, 137.0, 30.0, 14.0];
-const GAUGE_AMOUNT_UP: [f32; 4] = [50.0, 137.0, 12.0, 14.0];
+const GAUGE_AMOUNT_DOWN: [f32; 4] = [4.0, 137.0, 11.0, 14.0];
+const GAUGE_UNITS_BOX: [f32; 4] = [16.0, 137.0, 26.0, 14.0];
+const GAUGE_AMOUNT_UP: [f32; 4] = [43.0, 137.0, 11.0, 14.0];
 const GAUGE_OUT_DOWN: [f32; 4] = [153.0, 68.0, 14.0, 14.0];
 const GAUGE_OUT_UP: [f32; 4] = [169.0, 68.0, 14.0, 14.0];
 // the chosen ingredient's - and +, and its Remove
@@ -42314,9 +42314,11 @@ pub fn block_signal_at(level: &GameLevel<'_>, state: BlockStateId, pos: BlockPos
 
 
 fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    slot_frame_submit(game, pos, GAUGE_BLOCK, draw);
-    let (xs, ys, normal) = gauge_orient(game, pos);
     let present = gauge_present(&entity.nbt);
+    if filter_slot_aimed(game, pos, GAUGE_BLOCK).map_or(false, |f| present >> f.key.saturating_sub(110) & 1 == 1) {
+        slot_frame_submit(game, pos, GAUGE_BLOCK, draw);
+    }
+    let (xs, ys, normal) = gauge_orient(game, pos);
     let waiting = get_int(&entity.nbt, "wt", 0);
     let restocking = get_int(&entity.nbt, "rsb", 0);
     let slots = gauge_slots(game, pos);
