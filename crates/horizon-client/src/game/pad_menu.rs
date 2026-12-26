@@ -1401,6 +1401,18 @@ impl Game<'_> {
             }
         };
         let backspace = key == Some(KeyCode::Backspace);
+        // A mod screen's own text boxes hear the keyboard first: they take the
+        // characters and keys they cancel, and nothing else is to have them.
+        if self.screen != Screen::Chat && self.title.is_none() && !self.dialog_open() {
+            let taken = match (text, key) {
+                (Some(t), _) => self.screen_text_typed(t).map_or(true, |rest| rest.is_empty()),
+                (None, Some(k)) => self.screen_key_pressed(k, false),
+                _ => false,
+            };
+            if taken {
+                return;
+            }
+        }
         if self.dialog_open() {
             if let Err(error) = self.dialog_key(key.unwrap_or(KeyCode::Space), None, text) {
                 log::warn!("Dialog keyboard: {error}");
