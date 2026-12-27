@@ -2991,6 +2991,14 @@ impl Game<'_> {
                 packed,
                 out,
             );
+            self.backtank_geometry(
+                m,
+                m.extra.chest.as_deref(),
+                camera,
+                alpha as f32,
+                packed,
+                out,
+            );
             if let Some(g) = host.hub.guest(*conn) {
                 self.player_ears_geometry(m, &g.name, camera, alpha as f32, packed, out);
             }

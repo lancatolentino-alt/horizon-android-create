@@ -648,6 +648,7 @@ impl Game<'_> {
             out,
         );
         self.player_elytra_geometry(m, chest, camera, alpha as f32, packed, out);
+        self.backtank_geometry(m, chest, camera, alpha as f32, packed, out);
         self.spin_attack_geometry(m, camera, alpha as f32, packed, out);
         self.shoulder_parrots_geometry(m, camera, alpha as f32, packed, out);
         self.stuck_in_body_geometry(m, self.own_entity_id(), camera, alpha as f32, packed, out);
@@ -750,6 +751,7 @@ impl Game<'_> {
             &mut verts,
         );
         self.player_elytra_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
+        self.backtank_geometry(&m, chest, camera, 1.0, 240 | 240 << 8, &mut verts);
         self.shoulder_parrots_geometry(&m, camera, 1.0, 240 | 240 << 8, &mut verts);
         self.held_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, &mut verts);
         self.head_item_geometry(&m, camera, 1.0, 240 | 240 << 8, false, &mut verts);
@@ -790,6 +792,48 @@ impl Game<'_> {
 }
 
 impl Game<'_> {
+    /// Create's `BacktankArmorLayer`: a worn Backtank stands on the player's
+    /// back, moving with the body. Its item model is the tank in block
+    /// coordinates, so the layer's own placement applies (translate
+    /// (-0.5, 10/16, 1), scale (1, -1, -1); the item renderer centres it).
+    pub(super) fn backtank_geometry(
+        &self,
+        m: &Mob,
+        chest: Option<&str>,
+        camera: glam::DVec3,
+        partial: f32,
+        light: u32,
+        out: &mut Vec<horizon_client::mesher::Vertex>,
+    ) {
+        let Some(item) = chest.filter(|item| {
+            matches!(
+                *item,
+                "create:copper_backtank" | "create:netherite_backtank"
+            )
+        }) else {
+            return;
+        };
+        let Some(body) = horizon_client::mobs::render::part_transform(
+            m,
+            partial,
+            camera,
+            self.res.mob_data(),
+            "body",
+        ) else {
+            return;
+        };
+        let pose = body
+            * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.125, 0.5))
+            * glam::Mat4::from_scale(glam::Vec3::new(1.0, -1.0, -1.0));
+        let stack = horizon_client::items::ItemStack::new(item, 1);
+        let state = self.resolve_item(
+            &stack,
+            horizon_assets::item_model::DisplayContext::None,
+            None,
+            0,
+        );
+        self.submit_item_world(&state, pose, light, out);
+    }
     /// `WingsLayer` for a player wearing `chest`.
     pub(super) fn player_elytra_geometry(
         &self,
