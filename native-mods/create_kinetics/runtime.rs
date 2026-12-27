@@ -16867,7 +16867,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == LOGIC_BE {
         let mut c = Compound::new();
-        for key in ["f0", "f1", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "cn0", "cn1", "cn2", "cn3"] {
+        for key in ["f0", "f1", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx"] {
             let text = get_text(&entity.nbt, key);
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
@@ -16875,6 +16875,19 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "wt", get_int(&entity.nbt, "wt", 0));
         put_int(&mut c, "ap", get_int(&entity.nbt, "ap", 0));
         put_int(&mut c, "rsb", get_int(&entity.nbt, "rsb", 0));
+        // the pulse diodes' set delay, shown on their box and menu
+        if let Some(v) = entity.nbt.get(&JavaString::from("max")) {
+            c.insert(JavaString::from("max"), v.clone());
+        }
+        // the requester's amount and the packager's hatch counter
+        put_int(&mut c, "amt", get_int(&entity.nbt, "amt", 0));
+        put_int(&mut c, "an", get_int(&entity.nbt, "an", 0));
+        // the gauge's output count, promise expiry, Mechanical Crafting and stock on hand
+        for k in 0..4usize {
+            for (base, default) in [("o", 1), ("px", 0), ("mc", 0), ("hv", 0)] {
+                put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), default));
+            }
+        }
         for k in 0..4usize {
             for base in ["a", "u", "pr"] {
                 put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), if base == "pr" { 0 } else { 1 }));
@@ -17090,6 +17103,22 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             Tag::String(JavaString::from(bi.as_str())),
         );
         put_int(&mut c, "sp", get_int(&entity.nbt, "sp", 0));
+        // a chain conveyor's chains and the packages riding on them
+        if let Some(v) = entity.nbt.get(&JavaString::from("chain")) {
+            c.insert(JavaString::from("chain"), v.clone());
+            put_text(&mut c, "pk", &get_text(&entity.nbt, "pk"));
+        }
+        // an elevator pulley: its rope, and the cabin while it moves
+        if entity.nbt.get(&JavaString::from("eext")).is_some() || entity.nbt.get(&JavaString::from("ecb")).is_some() {
+            put_text(&mut c, "ecb", &get_text(&entity.nbt, "ecb"));
+            for key in ["ecid", "eD", "ee0", "eext"] {
+                put_int(&mut c, key, get_int(&entity.nbt, key, 0));
+            }
+            put_f32(&mut c, "ed", get_f32(&entity.nbt, "ed"));
+            put_f32(&mut c, "eps", get_f32(&entity.nbt, "eps"));
+        }
+        // which way a windmill turns
+        put_int(&mut c, "wdir", get_int(&entity.nbt, "wdir", 1));
         // an item put on or taken off slides: where from, where to, and a counter the client starts its slide by
         put_text(&mut c, "xoi", &get_text(&entity.nbt, "xoi"));
         for key in [
@@ -17137,7 +17166,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         if get_int(&entity.nbt, "ainit", -1) >= 0 {
             // a mechanical arm: its points, where it is going and has been, how far, and what it is doing
             put_text(&mut c, "pts", &get_text(&entity.nbt, "pts"));
-            for key in ["cpi", "ppi", "ph"] {
+            for key in ["cpi", "ppi", "ph", "apt"] {
                 put_int(&mut c, key, get_int(&entity.nbt, key, -1));
             }
             put_f32(&mut c, "cpp", get_f32(&entity.nbt, "cpp"));
@@ -17541,7 +17570,7 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         *canceled = true;
         return;
     }
-    if (clicked == ELEV_CONTACT || clicked == CONTROLS_BLOCK) && fresh_click(game, pos) {
+    if (clicked == ELEV_CONTACT || (clicked == CONTROLS_BLOCK && controls_on_elevator(game, pos))) && fresh_click(game, pos) {
         contact_click(game, pos);
     }
     if clicked == CHAIN_BLOCK {
@@ -17566,7 +17595,12 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     }
     if let Some(kind) = diode_kind(&clicked) {
         let wrench = held_item.as_deref() == Some("create:wrench");
+        let on_box = kind < 3 && filter_slot_aimed(game, pos, &clicked).is_some();
         if !wrench {
+            if on_box {
+                // the click is left to the game, which opens the screen
+                return;
+            }
             if fresh_click(game, pos) {
                 diode_click(game, pos, kind);
             }
@@ -17635,6 +17669,15 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         let boxed = game.native_block(pos).to_string();
         if (boxed == SMART_PIPE || boxed == CONTROLS_BLOCK) && filter_box_hit(game, pos, &boxed) {
             filter_box_click(game, pos, &boxed, held_item.as_deref(), canceled);
+            return;
+        }
+        // controls that are part of no elevator have no floor list to open
+        if boxed == CONTROLS_BLOCK
+            && held_item.as_deref() != Some("create:wrench")
+            && !(sneaking(game) && held_item.is_some())
+            && !controls_on_elevator(game, pos)
+        {
+            *canceled = true;
             return;
         }
     }
@@ -24369,7 +24412,8 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             14.0 / 16.0,
             0.5 + f64::from(front[2]) * back,
         ];
-        return Some((c, tilted([-front[0], 0, -front[2]], 67.5), 0.254));
+        // ControlsSlot: tilted toward the side the controls face (ValueBoxTransform turns it by facing + 180)
+        return Some((c, tilted(front, 67.5), 0.254));
     }
     None
 }
@@ -24625,10 +24669,13 @@ fn filter_box_hit(game: &Game<'_>, pos: [i32; 3], name: &str) -> bool {
     if filter_slot_aimed(game, pos, name).is_some() {
         return true;
     }
+    if name == SMART_PIPE {
+        return false;
+    }
     // The box is small and tilted and a finger does not always land in it: an item that can only be a filter here sets it
-    // wherever the block is clicked (a fluid container for the smart pipe, an actor block for the controls).
+    // wherever the block is clicked (an actor block for the controls).
     let Some(h) = game.held() else { return false };
-    (name == SMART_PIPE || name == CONTROLS_BLOCK) && !crouching(game) && *h.item != *"create:wrench"
+    name == CONTROLS_BLOCK && !crouching(game) && *h.item != *"create:wrench"
 }
 
 // Create outlines a filter or settings box only while the crosshair is on that very box. This draws the same
@@ -37615,9 +37662,8 @@ fn diode_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, k
             }
         }
         put_int(&mut entity.nbt, "st", state);
-        if entity.data.first().copied() != Some(max) {
-            entity.data.clear();
-            entity.data.push(max);
+        if entity.data.as_slice() != [max & 0x7fff, max >> 15] {
+            entity.data = vec![max & 0x7fff, max >> 15];
         }
     }
     put_int(&mut entity.nbt, "pend", pend);
@@ -37672,7 +37718,7 @@ fn diode_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch, 
     let (ox, oy) = (origin[0], origin[1]);
     let cursor = game.native_cursor();
     let kind = diode_kind(block).unwrap_or(0);
-    let max = data.first().copied().unwrap_or(diode_default_max(kind));
+    let max = data.first().map_or(diode_default_max(kind), |lo| lo + (data.get(1).copied().unwrap_or(0) << 15));
     game.native_fill(batch, [ox + 2.0, oy + 2.0, 172.0, 92.0], 0xFF1B100D);
     let title = match kind {
         0 => "Pulse Repeater",
@@ -37695,7 +37741,7 @@ fn diode_draw(game: &Game<'_>, block: &str, data: &[i32], batch: &mut HudBatch, 
         }
     }
     centred(game, batch, &diode_text(max), ox + 112.0, oy + 33.0, 0xFFF3E3B8);
-    centred(game, batch, "Right-click with a wrench. Plain click flips it", ox + 88.0, oy + 84.0, 0xA89C78);
+    centred(game, batch, "Tap the box on top to set. Elsewhere flips it", ox + 88.0, oy + 84.0, 0xA89C78);
 }
 
 fn diode_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, kind: usize, id: i32) {
@@ -37708,7 +37754,8 @@ fn diode_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
     let state = get_int(&entity.nbt, "st", 0).clamp(0, next);
     put_int(&mut entity.nbt, "st", state);
     entity.data.clear();
-    entity.data.push(next);
+    entity.data.push(next & 0x7fff);
+    entity.data.push(next >> 15);
     game.native_block_entity_sync(pos);
 }
 
@@ -39669,7 +39716,7 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     let links = chain_links(&entity.nbt);
     game.native_draw_block(draw, "create:chain_conveyor_casing_part", &[]);
     // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
-    let speed = f64::from(get_f32(&entity.nbt, "sp"));
+    let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let deg = spin_degrees(pos, 1, speed, draw);
     draw.push();
     draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
@@ -40114,6 +40161,13 @@ fn elev_find_pulley(game: &mut Game<'_>, contact: [i32; 3]) -> Option<[i32; 3]> 
         }
     }
     None
+}
+
+// Whether the block at `pos` is in the cabin hanging from an elevator pulley.
+fn controls_on_elevator(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let Some(pulley) = elev_find_pulley(game, pos) else { return false };
+    let ext = elev_ext(game, pulley);
+    elev_cabin(game, pulley, ext).iter().any(|(p, _)| *p == pos)
 }
 
 // Sends the cabin to the floor at height `floor_y`: where its own contact will be level with it.
@@ -41514,6 +41568,16 @@ fn gauge_pick(game: &Game<'_>, pos: [i32; 3], present: u32, adding: bool) -> Opt
     (0..4).filter(|s| present >> *s & 1 == 1).min_by(|a, b| off(*a).total_cmp(&off(*b)))
 }
 
+fn typed_above(game: &Game<'_>, batch: &mut HudBatch, buf: &str, centre: f32, top: f32) {
+    if buf.is_empty() {
+        return;
+    }
+    let text = format!("Address: {buf}_");
+    let w = game.native_text_width(&text);
+    game.native_fill(batch, [centre - w / 2.0 - 4.0, top - 14.0, w + 8.0, 12.0], 0xE0101010);
+    centred(game, batch, &text, centre, top - 12.0, 0xFFFFFFFF);
+}
+
 fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     let (ox, oy) = (origin[0], origin[1]);
     let cursor = game.native_cursor();
@@ -41588,6 +41652,10 @@ fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     } else {
         addr.clone()
     };
+    typed_above(game, batch, &buf, ox + 96.0, oy);
+    if !restocker && GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        centred(game, batch, "+ then close, then tap the ingredient gauge", ox + 96.0, oy + 89.0, 0xFFF3E3B8);
+    }
     game.native_text(batch, &tag, [ox + GAUGE_BOX[0] + 14.0, oy + GAUGE_BOX[1] + 5.0], if buf.is_empty() && addr.is_empty() { 0xFF9A8F78 } else { 0xFF3A2412 }, false);
     button(batch, GAUGE_AMOUNT_DOWN, "-", gauge_hit(at) == Some(5003));
     button(batch, GAUGE_AMOUNT_UP, "+", gauge_hit(at) == Some(5004));
@@ -41743,6 +41811,10 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
             put_text(&mut entity.nbt, &gk("d", a), &t);
         }
         _ => return,
+    }
+    if id == GAUGE_BACK || (GAUGE_KEY..=599_999).contains(&id) {
+        let typed = get_text(&entity.nbt, "gb").trim().to_string();
+        put_text(&mut entity.nbt, &gk("d", a), &typed);
     }
     game.native_block_entity_sync(pos);
 }
@@ -42161,6 +42233,11 @@ fn frog_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, i
         }
         _ => return,
     }
+    // kept as it is typed: closing the keyboard or the screen loses nothing
+    let typed = get_text(&entity.nbt, "ba").trim().to_string();
+    if id == FROG_BACK || (FROG_KEY..=399_999).contains(&id) {
+        put_text(&mut entity.nbt, "addr", &typed);
+    }
     game.native_block_entity_sync(pos);
 }
 
@@ -42439,6 +42516,14 @@ fn filter_box_click(game: &mut Game<'_>, pos: [i32; 3], name: &str, held_item: O
             return;
         }
         if let Some(item) = held_item {
+            // FilteringBehaviour.forFluids: the pipe takes nothing that holds no fluid
+            if name == SMART_PIPE && bucket_fluid(item).is_none() {
+                if fresh_click(game, pos) {
+                    say(game, "Smart fluid pipe: the filter only takes a fluid container");
+                }
+                *canceled = true;
+                return;
+            }
             if fresh_click(game, pos) {
                 let held_id = item.to_string();
                 let item = held_filter(game, item);
@@ -42523,6 +42608,7 @@ fn requester_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
         addr.clone()
     };
     let dim = buf.is_empty() && addr.is_empty();
+    typed_above(game, batch, &buf, ox + 116.0, oy);
     game.native_text(batch, &tag, [ox + REQ_TAG[0] + 6.0, oy + REQ_TAG[1] + 4.0], if dim { 0xFF9A8F78 } else { 0xFF3A2412 }, false);
     for (k, (_, text)) in GAUGE_STEPS.iter().enumerate() {
         let b = requester_step_button(k);
@@ -42582,6 +42668,10 @@ fn requester_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
             put_int(&mut entity.nbt, "amt", 0);
         }
         _ => return,
+    }
+    if id == REQ_BACK || (REQ_KEY..=699_999).contains(&id) {
+        let typed = get_text(&entity.nbt, "rb").trim().to_string();
+        put_text(&mut entity.nbt, "addr", &typed);
     }
     game.native_block_entity_sync(pos);
 }
@@ -43161,12 +43251,14 @@ fn packager_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw
     let open = moving && (3..PACK_CYCLE - 3).contains(&age);
     game.native_draw_block(draw, if open { "create:packager_hatch_open_part" } else { "create:packager_hatch_closed_part" }, &[]);
     draw.pop();
-    if out > 0.01 {
-        draw.push();
-        draw.translate(along(out));
+    draw.push();
+    draw.translate(along(out));
+    if f[1] == 0 {
         turn(draw);
-        game.native_draw_block(draw, "create:packager_tray_part", &[]);
-        draw.pop();
+    }
+    game.native_draw_block(draw, "create:packager_tray_part", &[]);
+    draw.pop();
+    if out > 0.01 {
         if !waiting.is_empty() {
             let mut at = along(0.1 + out);
             for k in 0..3 {
