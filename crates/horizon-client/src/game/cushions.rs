@@ -71,7 +71,55 @@ impl horizon_client::cushion::World for PlacementWorld<'_, '_> {
     }
 }
 
+/// The yaw that marks a cushion standing in for a mod seat block.
+const SEAT_YAW: f32 = 360.5;
+
 impl Game<'_> {
+    /// Whether `p` holds a mod seat (`create:<colour>_seat`).
+    fn seat_block(&self, p: [i32; 3]) -> bool {
+        let name = self
+            .res
+            .facts()
+            .get(self.world.block(p[0], p[1], p[2]))
+            .name
+            .to_string();
+        name.starts_with("create:") && name.ends_with("_seat")
+    }
+
+    /// Create's `SeatBlock` use: sit the player on the seat at `p`, on an
+    /// unseen cushion that lasts as long as somebody is on it.
+    pub(super) fn sit_on_seat(&mut self, p: [i32; 3]) -> bool {
+        let taken = self.cushions.iter().any(|c| {
+            c.pos == p
+                && (self.riding == Some(c.id)
+                    || self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|h| h.hub.guests.iter().any(|g| g.vehicle == Some(c.id))))
+        });
+        if taken {
+            return false;
+        }
+        self.cushions.retain(|c| c.pos != p);
+        self.next_entity += 1;
+        let id = self.next_entity;
+        self.cushions.push(Cushion {
+            id,
+            position: Vec3::new(
+                f64::from(p[0]) + 0.5,
+                f64::from(p[1]) + 0.25,
+                f64::from(p[2]) + 0.5,
+            ),
+            pos: p,
+            yaw: SEAT_YAW,
+            color: 0,
+            check_interval: 0,
+        });
+        self.stop_riding();
+        self.riding = Some(id);
+        true
+    }
+
     /// `BlockBehaviour.Properties.isSuffocating` of a state: the block's
     /// explicit predicate, else `causes_suffocation` with a full collision
     /// shape.
@@ -149,6 +197,10 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, c) in self.cushions.iter().enumerate() {
+            // a seat's cushion is part of its block: nothing to aim at
+            if c.yaw == SEAT_YAW || self.seat_block(c.pos) {
+                continue;
+            }
             let Some(d) = super::ray_box(eye, dir, reach, aabb(c.bounds())) else {
                 continue;
             };
@@ -432,6 +484,24 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
+            if self.cushions[i].yaw == SEAT_YAW || self.seat_block(self.cushions[i].pos) {
+                let id = self.cushions[i].id;
+                let used = self.riding == Some(id)
+                    || self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|h| h.hub.guests.iter().any(|g| g.vehicle == Some(id)));
+                if used && self.seat_block(self.cushions[i].pos) {
+                    i += 1;
+                } else {
+                    let y = self.cushions[i].position.y;
+                    self.cushions.remove(i);
+                    if self.riding == Some(id) {
+                        self.dismount_removed_vehicle(y);
+                    }
+                }
+                continue;
+            }
             let previous = self.cushions[i].check_interval;
             self.cushions[i].check_interval += 1;
             if previous < 100 {
@@ -547,6 +617,9 @@ impl Game<'_> {
         };
         let sprites = &self.gui.atlas.sprites;
         for c in &self.cushions {
+            if self.seat_block(c.pos) {
+                continue;
+            }
             let entity_start = out.len();
             let a = aabb(c.bounds());
             let (lo, hi) = (a.min_position(), a.max_position());

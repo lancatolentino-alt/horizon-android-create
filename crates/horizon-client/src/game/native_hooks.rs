@@ -3440,6 +3440,12 @@ impl Game<'_> {
             .and_then(|k| k.get(name));
         chosen.map_or(default, String::as_str).to_owned()
     }
+    /// A line over the acting player's hotbar. Unlike `native_chat` it reaches
+    /// a player whose world runs on another thread or machine (single player's
+    /// own included): `as_guest` sends the message on.
+    pub(super) fn native_tell(&mut self, text: &str) {
+        self.message = Some((text.to_owned(), std::time::Instant::now()));
+    }
     /// A line in chat from the client.
     pub(super) fn native_chat(&mut self, text: &str) {
         let focused = self.screen == Screen::Chat;
