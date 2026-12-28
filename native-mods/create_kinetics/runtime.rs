@@ -6151,8 +6151,9 @@ fn belt_spill(game: &mut Game<'_>, p: [i32; 3]) {
     });
 }
 
+// The world runs on a server thread, even in single player: chat written there is never seen.
 fn say(game: &mut Game<'_>, text: &str) {
-    game.native_chat(text);
+    game.native_tell(text);
 }
 
 // Takes the belt through `at` apart: the end pieces turn back into shafts, the middle ones vanish, and a
@@ -17573,9 +17574,46 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if (clicked == ELEV_CONTACT || (clicked == CONTROLS_BLOCK && controls_on_elevator(game, pos))) && fresh_click(game, pos) {
         contact_click(game, pos);
     }
-    if clicked == CHAIN_BLOCK {
+    if is_backtank(&clicked) && held_item.is_none() && fresh_click(game, pos) {
+        let air = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "ai", 0)).unwrap_or(0);
+        say(game, &format!("Backtank air: {}%", air * 100 / TANK_AIR));
+    }
+    // a Display Link used on a board remembers it; a placed link with a container switches what it shows
+    if held_item.as_deref() == Some(DISPLAY_LINK_BLOCK) && clicked == BOARD_BLOCK {
+        if fresh_click(game, pos) {
+            display_remember(game, pos);
+        }
+        *canceled = true;
+        return;
+    }
+    if clicked == DISPLAY_LINK_BLOCK && held_item.is_none() {
+        if fresh_click(game, pos) {
+            let list = game.native_with_mod_block_entity(pos, |e| {
+                let list = get_int(&e.nbt, "md", 0) == 0;
+                put_int(&mut e.nbt, "md", i32::from(list));
+                list
+            });
+            say(game, if list == Some(true) { "Display Link shows: each item" } else { "Display Link shows: total" });
+        }
+        *canceled = true;
+        return;
+    }
+    if clicked.ends_with("_seat") && clicked.starts_with("create:") && !sneaking(game) {
+        if game.sit_on_seat(pos) {
+            *canceled = true;
+            return;
+        }
+    }
+    let conveyor = if clicked == CHAIN_BLOCK {
+        Some(pos)
+    } else if held_item.as_deref() == Some("minecraft:iron_chain") {
+        chain_aimed(game, pos)
+    } else {
+        None
+    };
+    if let Some(at) = conveyor {
         let held = game.held().map(|h| (h.item.to_string(), h.count));
-        if fresh_click(game, pos) && chain_click(game, pos, &held) {
+        if fresh_click(game, at) && chain_click(game, at, &held) {
             *canceled = true;
             return;
         }
@@ -24909,6 +24947,18 @@ fn filter_clear(game: &mut Game<'_>, pos: [i32; 3], what: &str) {
 pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
     if layer != "minecraft:crosshair" {
         return;
+    }
+    if let Some(tank) = game.native_carried_stack(102).map(|s| s.clone()) {
+        if is_backtank(&tank.item) {
+            let air = air_of(game, &tank);
+            game.native_text(batch, &format!("Backtank air: {}%", air * 100 / TANK_AIR), [8.0, 44.0], 0xFFFFFFFF, true);
+        }
+    }
+    if game.held().map_or(false, |h| *h.item == *"minecraft:iron_chain") {
+        let from = CHAIN_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.values().next().copied());
+        if let Some(preview) = from.and_then(|from| chain_preview(game, from, &[])) {
+            game.native_text(batch, &preview.2, [8.0, 56.0], 0xFF000000 | preview.1, true);
+        }
     }
     let Some((o, d)) = game.aim() else { return };
     let mut hit: Option<[i32; 3]> = None;
@@ -32340,6 +32390,7 @@ pub fn component_types(types: &mut Vec<String>) {
         ATT_LIST,
         STOCK_NET,
         PACKAGE_RECIPE,
+        DISPLAY_TARGET,
     ] {
         if !types.iter().any(|t| t == id) {
             types.push(id.to_string());
@@ -32848,6 +32899,11 @@ pub fn use_item_on(
         }
         net_placing(game, &item, pos, net);
     }
+    if item == DISPLAY_LINK_BLOCK {
+        if let Ok(Some(Tag::String(v))) = comp_get(game, stack, DISPLAY_TARGET) {
+            net_placing(game, &item, pos, Some(String::from_utf16_lossy(&v.0)));
+        }
+    }
     if is_backtank(&item) {
         let air = air_of(game, stack);
         if let Ok(mut g) = PENDING_AIR.lock() {
@@ -33140,6 +33196,7 @@ fn backtank_destroyed(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
         f64::from(pos[2]) + 0.5,
     ];
     game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
+    say(game, &format!("Backtank picked up with {}% air", air * 100 / TANK_AIR));
 }
 
 // NetheriteDivingHandler: helmet, backtank (with air), leggings and boots all fire resistant make the wearer fire immune.
@@ -37812,7 +37869,11 @@ fn logic_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         return;
     }
     if block == DISPLAY_LINK_BLOCK {
-        display_link_tick(game, pos);
+        display_link_tick(game, pos, entity);
+        return;
+    }
+    if block == BOARD_BLOCK {
+        board_tick(game, pos, entity);
         return;
     }
     if block == OBSERVER_BLOCK || block == SWITCH_BLOCK {
@@ -39275,34 +39336,203 @@ fn network_click(game: &mut Game<'_>, pos: [i32; 3], block: &str, held: Option<I
 const DISPLAY_LINK_BLOCK: &str = "create:display_link";
 const BOARD_BLOCK: &str = "create:display_board";
 
-fn display_link_tick(game: &mut Game<'_>, pos: [i32; 3]) {
+const DISPLAY_TARGET: &str = "create:display_target";
+
+fn display_remember(game: &mut Game<'_>, board: [i32; 3]) {
+    let Some(mut stack) = game.held().cloned() else { return };
+    let at = format!("{},{},{}", board[0], board[1], board[2]);
+    let _ = comp_set(game, &mut stack, DISPLAY_TARGET, Tag::String(JavaString::from(at.as_str())));
+    *game.held_mut() = Some(stack);
+    say(game, "Display Board selected: now place the link on what it should read");
+}
+
+// The link reads the block it is stuck to and writes to the board it was bound to, else the board in front of it.
+fn display_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if entity.nbt.get(&JavaString::from("tg")).is_none() {
+        if let Some(target) = net_claim(game, DISPLAY_LINK_BLOCK, pos) {
+            put_text(&mut entity.nbt, "tg", &target);
+        }
+    }
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
     }
-    let dim = game.dim.id().to_string();
     let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
     let source = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
-    let target = add3(pos, f);
+    let bound: Vec<i32> = get_text(&entity.nbt, "tg").split(',').filter_map(|v| v.parse().ok()).collect();
+    let target = match bound[..] {
+        [x, y, z] if near([x, y, z], pos, 64.0) => [x, y, z],
+        _ => add3(pos, f),
+    };
     if game.native_block(target) != BOARD_BLOCK {
         set_flag(game, pos, "powered", false);
         return;
     }
-    let count = inv_slots(game, source, |v| v.iter().flatten().map(|s| s.count).sum::<u32>());
-    let text = match count {
-        Some(n) => format!("ITEMS\n{}", n),
-        None => format!("SIGNAL\n{}", game.native_neighbor_signal(&dim, pos)),
-    };
     set_flag(game, pos, "powered", true);
-    let changed = game.native_with_mod_block_entity(target, |e| {
-        if get_text(&e.nbt, "text") == text {
-            false
-        } else {
-            put_text(&mut e.nbt, "text", &text);
-            true
-        }
+    let lines = display_lines(game, pos, source, get_int(&entity.nbt, "md", 0) == 1);
+    board_write(game, target, &lines);
+}
+
+// What the link's source says: one line per row of the screen.
+fn display_lines(game: &mut Game<'_>, link: [i32; 3], at: [i32; 3], list: bool) -> Vec<String> {
+    let block = game.native_block(at).to_string();
+    let line = |a: &str, b: String| vec![a.to_string(), b];
+    if block == GAUGE_BLOCK {
+        return game
+            .native_with_mod_block_entity(at, |e| {
+                (0..4usize)
+                    .filter(|s| !get_text(&e.nbt, &gk("i", *s)).is_empty())
+                    .map(|s| {
+                        format!("{}/{} {}", get_int(&e.nbt, &gk("hv", s), 0), get_int(&e.nbt, &gk("a", s), 1), pretty_name(&get_text(&e.nbt, &gk("i", s))))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if block == TICKER_BLOCK || block == STOCK_LINK_BLOCK || block == REQUESTER_BLOCK {
+        let net = game.native_with_mod_block_entity(at, |e| get_text(&e.nbt, "net")).unwrap_or_default();
+        let stock = ticker_stock(game, at, &net);
+        return parse_stock(&stock).into_iter().map(|(item, count)| format!("{count} {}", pretty_name(&item))).collect();
+    }
+    if block == "create:cuckoo_clock" {
+        let time = (game.world.day_time + 6000).rem_euclid(24000);
+        return line("TIME", format!("{:02}:{:02}", time / 1000, time % 1000 * 60 / 1000));
+    }
+    let kinetic = kind_of(&block).is_some();
+    let data = game.native_with_mod_block_entity(at, |e| {
+        (
+            get_f32(&e.nbt, "speed"),
+            get_int(&e.nbt, "load", 0),
+            get_int(&e.nbt, "cap", 0),
+            get_text(&e.nbt, "fl"),
+            get_int(&e.nbt, "fa", 0),
+            get_int(&e.nbt, "ai", 0),
+        )
     });
-    if changed == Some(true) {
-        game.native_block_entity_sync(target);
+    if let Some((speed, load, cap, fluid, amount, air)) = data {
+        if block == "create:stressometer" {
+            return line("STRESS", format!("{}%", if cap > 0 { i64::from(load) * 100 / i64::from(cap) } else { 0 }));
+        }
+        if is_backtank(&block) {
+            return line("AIR", format!("{}%", air * 100 / TANK_AIR));
+        }
+        if !fluid.is_empty() {
+            return line(&pretty_name(&fluid), format!("{amount} MB"));
+        }
+        if kinetic {
+            return line("SPEED", format!("{} RPM", speed.abs().round()));
+        }
+    }
+    let held = inv_slots(game, at, |v| v.iter().flatten().map(|s| (s.item.to_string(), s.count)).collect::<Vec<_>>());
+    if let Some(stacks) = held {
+        let mut totals: Vec<(String, u32)> = Vec::new();
+        for (item, count) in stacks {
+            match totals.iter_mut().find(|t| t.0 == item) {
+                Some(t) => t.1 += count,
+                None => totals.push((item, count)),
+            }
+        }
+        if list {
+            totals.sort_by(|a, b| b.1.cmp(&a.1));
+            return totals.iter().map(|(item, count)| format!("{count} {}", pretty_name(item))).collect();
+        }
+        return line("ITEMS", totals.iter().map(|t| t.1).sum::<u32>().to_string());
+    }
+    let dim = game.dim.id().to_string();
+    line("SIGNAL", game.native_neighbor_signal(&dim, link).to_string())
+}
+
+// Boards facing the same way, side by side and above each other, are one screen.
+fn board_like(game: &Game<'_>, p: [i32; 3], facing: [i32; 3]) -> bool {
+    game.native_block(p) == BOARD_BLOCK && game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) == Some(facing)
+}
+
+// The screen the board at `at` belongs to, as rows from the top left, eight characters and two lines a block.
+fn board_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
+    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let right = [f[2], 0, -f[0]];
+    let step = |p: [i32; 3], across: i32, down: i32| [p[0] + right[0] * across, p[1] - down, p[2] + right[2] * across];
+    let mut origin = at;
+    for _ in 0..16 {
+        if !board_like(game, step(origin, -1, 0), f) {
+            break;
+        }
+        origin = step(origin, -1, 0);
+    }
+    for _ in 0..16 {
+        if !board_like(game, step(origin, 0, -1), f) {
+            break;
+        }
+        origin = step(origin, 0, -1);
+    }
+    let mut width = 1;
+    while width < 16 && board_like(game, step(origin, width, 0), f) {
+        width += 1;
+    }
+    let mut height = 1;
+    while height < 16 && board_like(game, step(origin, 0, height), f) {
+        height += 1;
+    }
+    for row in 0..height {
+        for column in 0..width {
+            let p = step(origin, column, row);
+            if !board_like(game, p, f) {
+                continue;
+            }
+            let part: Vec<String> = (0..2)
+                .map(|k| {
+                    let text = lines.get((row * 2 + k) as usize).map(String::as_str).unwrap_or("");
+                    let piece: String = text.chars().skip((column * 8) as usize).take(8).collect();
+                    format!("{piece:<8}")
+                })
+                .collect();
+            let text = part.join("\n");
+            let changed = game.native_with_mod_block_entity(p, |e| {
+                // only a turning screen changes what it shows
+                if get_int(&e.nbt, "sp", 0) == 0 || get_text(&e.nbt, "text") == text {
+                    false
+                } else {
+                    put_text(&mut e.nbt, "text", &text);
+                    true
+                }
+            });
+            if changed == Some(true) {
+                game.native_block_entity_sync(p);
+            }
+        }
+    }
+}
+
+// The board's cog turns with a shaft or cog touching it, and passes that on to the boards joined to it.
+fn board_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if (game.ticks as i64).rem_euclid(5) != 0 {
+        return;
+    }
+    let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let (mut speed, mut hops) = (0, 99);
+    for side in SIX {
+        let p = add3(pos, side);
+        let block = game.native_block(p).to_string();
+        if block == BOARD_BLOCK {
+            let (other, far) = game
+                .native_with_mod_block_entity(p, |e| (get_int(&e.nbt, "sp", 0), get_int(&e.nbt, "hop", 99)))
+                .unwrap_or((0, 99));
+            if other != 0 && far + 1 < hops && far < 32 {
+                speed = other;
+                hops = far + 1;
+            }
+        } else if kind_of(&block).is_some() {
+            let own = game.native_with_mod_block_entity(p, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+            if own != 0.0 {
+                speed = own.round() as i32;
+                hops = 0;
+            }
+        }
+    }
+    let _ = f;
+    if get_int(&entity.nbt, "sp", 0) != speed || get_int(&entity.nbt, "hop", 99) != hops {
+        put_int(&mut entity.nbt, "sp", speed);
+        put_int(&mut entity.nbt, "hop", hops);
+        game.native_block_entity_sync(pos);
     }
 }
 
@@ -39359,11 +39589,17 @@ fn glyph(c: char) -> [u8; 7] {
 // The board draws text in a 5 by 7 pixel font, two lines of up to eight characters. Each row of pixels is drawn as runs
 // of quads on the front face of the board.
 fn board_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+    let Some(n) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let along_x = n[0] != 0;
+    let degrees = spin_degrees(pos, if along_x { 0 } else { 2 }, f64::from(get_int(&entity.nbt, "sp", 0)), draw);
+    draw.push();
+    draw.rotate_about(if along_x { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }, degrees, [0.5, 0.5, 0.5]);
+    game.native_draw_block(draw, "create:shaftless_cogwheel_part", &[("axis", if along_x { "x" } else { "z" })]);
+    draw.pop();
     let text = get_text(&entity.nbt, "text");
     if text.is_empty() {
         return;
     }
-    let Some(n) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
     let right = [n[2] as f32, 0.0, -n[0] as f32];
     let base = [0.5 + n[0] as f32 * 0.3245, 0.5, 0.5 + n[2] as f32 * 0.3245];
     let at = |x: f32, y: f32| [base[0] + right[0] * x, base[1] + y, base[2] + right[2] * x];
@@ -39468,7 +39704,7 @@ fn chain_click(game: &mut Game<'_>, pos: [i32; 3], held: &Option<(String, u32)>)
                 Some(a)
             }
             Some(_) => {
-                sel.remove(&who);
+                say(game, "Now use the chain on a different conveyor");
                 return true;
             }
             None => {
@@ -39715,12 +39951,12 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let links = chain_links(&entity.nbt);
     game.native_draw_block(draw, "create:chain_conveyor_casing_part", &[]);
+    chain_preview_draw(game, pos, &links, draw);
     // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let deg = spin_degrees(pos, 1, speed, draw);
     draw.push();
     draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
-    game.native_draw_block(draw, "create:chain_conveyor_wheel_part", &[]);
     game.native_draw_block(draw, "create:chain_conveyor_shaft_part", &[]);
     draw.pop();
     let start = |l: [i32; 3]| [0.5f32 + l[0] as f32, 1.0 + l[1] as f32, 0.5 + l[2] as f32];
@@ -40115,6 +40351,44 @@ fn elev_cabin(game: &mut Game<'_>, pulley: [i32; 3], ext: i32) -> Vec<([i32; 3],
     piston_collect(game, pcell(pulley, ELEV_DOWN, ext + 1), ELEV_DOWN, false).unwrap_or_default()
 }
 
+// RedstoneContactBlock in an elevator: the cabin's contacts, and those in the shaft facing them at any height,
+// become Elevator Contacts when the pulley starts.
+fn elev_convert(game: &mut Game<'_>, pulley: [i32; 3]) {
+    let ext = elev_ext(game, pulley);
+    for (p, name) in elev_cabin(game, pulley, ext) {
+        if name != CONTACT_BLOCK {
+            continue;
+        }
+        let Some(f) = game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) else { continue };
+        if f[1] != 0 {
+            continue;
+        }
+        let column = [p[0] + f[0], p[2] + f[2]];
+        let mut turn = vec![(p, f)];
+        for y in (pulley[1] - ELEV_REACH)..pulley[1] {
+            let q = [column[0], y, column[1]];
+            if game.native_block(q) == CONTACT_BLOCK
+                && game.native_block_property(q, "facing").and_then(|v| parse_dir(&v)) == Some(neg(f))
+            {
+                turn.push((q, neg(f)));
+            }
+        }
+        for (at, facing) in turn {
+            let dim = game.dim.id().to_string();
+            let Some(state) = game.pack.assets.registry.default_state(ELEV_CONTACT) else { return };
+            if game.native_set_block(&dim, at, state, 3) {
+                let name = match facing {
+                    [1, 0, 0] => "east",
+                    [-1, 0, 0] => "west",
+                    [0, 0, 1] => "south",
+                    _ => "north",
+                };
+                game.native_set_block_property(at, "facing", name);
+            }
+        }
+    }
+}
+
 fn elev_cabin_contact(list: &[([i32; 3], String)]) -> Option<i32> {
     list.iter().find(|(_, n)| n == ELEV_CONTACT).map(|(p, _)| p[1])
 }
@@ -40369,6 +40643,9 @@ fn elev_land(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, down: i32) 
 fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32) -> bool {
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
+    }
+    if speed != 0.0 && !elev_assembled(nbt) {
+        elev_convert(game, pos);
     }
     let target = get_int(nbt, "etgt", -1);
     if !elev_assembled(nbt) {
@@ -43265,6 +43542,108 @@ fn packager_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw
                 at[k] += 0.5;
             }
             draw_slot_item(game, draw, &waiting, at, [0, 0, 1], 0.55);
+        }
+    }
+}
+
+// The conveyor whose disc the aim goes through, among those around the block that was hit.
+fn chain_aimed(game: &Game<'_>, near_block: [i32; 3]) -> Option<[i32; 3]> {
+    let (o, d) = game.aim()?;
+    let mut best: Option<(f64, [i32; 3])> = None;
+    for dx in -2..=2 {
+        for dy in -1..=2 {
+            for dz in -2..=2 {
+                let p = add3(near_block, [dx, dy, dz]);
+                if game.native_block(p) != CHAIN_BLOCK {
+                    continue;
+                }
+                let lo = [f64::from(p[0]) - 0.625, f64::from(p[1]), f64::from(p[2]) - 0.625];
+                let hi = [f64::from(p[0]) + 1.625, f64::from(p[1]) + 1.0, f64::from(p[2]) + 1.625];
+                let (mut enter, mut leave) = (0.0f64, 6.0f64);
+                for k in 0..3 {
+                    let inv = 1.0 / if d[k].abs() < 1e-9 { 1e-9 } else { d[k] };
+                    let (a, b) = ((lo[k] - o[k]) * inv, (hi[k] - o[k]) * inv);
+                    enter = enter.max(a.min(b));
+                    leave = leave.min(a.max(b));
+                }
+                if enter <= leave && best.map_or(true, |found| enter < found.0) {
+                    best = Some((enter, p));
+                }
+            }
+        }
+    }
+    best.map(|found| found.1)
+}
+
+// ---- the Chain Conveyor's connection preview (ChainConveyorConnectionHandler) ----
+// Where the aim would take the chain from `from`, the line's colour and what to say about it.
+fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<([f64; 3], u32, String)> {
+    let (o, d) = game.aim()?;
+    // the first solid thing within reach, else a point out along the aim
+    let mut point = [o[0] + d[0] * 5.0, o[1] + d[1] * 5.0, o[2] + d[2] * 5.0];
+    let mut target = None;
+    for step in 1..=60 {
+        let t = f64::from(step) * 0.1;
+        let at = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+        let cell = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+        let solid = !is_air(&game.native_block(cell));
+        if solid {
+            point = at;
+            target = chain_aimed(game, cell);
+            break;
+        }
+    }
+    let Some(to) = target else {
+        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string()));
+    };
+    if to == from {
+        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string()));
+    }
+    let off = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let cost = chain_cost(off);
+    let have = game.held().map_or(0, |h| h.count);
+    let end = [f64::from(to[0]) + 0.5, f64::from(to[1]) + 1.0, f64::from(to[2]) + 0.5];
+    let (color, text) = if links.contains(&off) {
+        (0xFFD24A, format!("Already connected: using it removes the chain (+{cost})"))
+    } else if chain_len(off) > CHAIN_MAX_LEN {
+        (0xFF5A5A, "Too far: conveyors can be 32 blocks apart".to_string())
+    } else if have < cost {
+        (0xFF5A5A, format!("Needs {cost} chains, you hold {have}"))
+    } else if links.len() >= CHAIN_MAX_LINKS {
+        (0xFF5A5A, "That conveyor already has four chains".to_string())
+    } else {
+        (0x6CFF6C, format!("Connect: {cost} chains"))
+    };
+    Some((end, color, text))
+}
+
+// A dashed line from the conveyor picked first to the preview's end, drawn by that conveyor.
+fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: &mut BlockEntityDraw) {
+    let picked = CHAIN_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.values().any(|p| *p == pos));
+    if !picked || !game.held().map_or(false, |h| *h.item == *"minecraft:iron_chain") {
+        return;
+    }
+    let Some((end, color, _)) = chain_preview(game, pos, links) else { return };
+    let start = [0.5f64, 1.0, 0.5];
+    let to = [end[0] - f64::from(pos[0]), end[1] - f64::from(pos[1]), end[2] - f64::from(pos[2])];
+    let v = [to[0] - start[0], to[1] - start[1], to[2] - start[2]];
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let count = (length / 0.35).ceil().clamp(1.0, 120.0) as i32;
+    let size = 0.06f64;
+    for i in 0..=count {
+        let t = f64::from(i) / f64::from(count);
+        let c = [start[0] + v[0] * t, start[1] + v[1] * t, start[2] + v[2] * t];
+        // a small three-sided cross, seen from any way
+        for (a, b) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            let corner = |x: f64, y: f64| {
+                let mut p = c;
+                p[a] += x * size;
+                p[b] += y * size;
+                [p[0] as f32, p[1] as f32, p[2] as f32]
+            };
+            let quad = [corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0)];
+            game.native_draw_quad(draw, "block/white_concrete", quad, [0.0, 0.0, 16.0, 16.0], color);
+            game.native_draw_quad(draw, "block/white_concrete", [quad[3], quad[2], quad[1], quad[0]], [0.0, 0.0, 16.0, 16.0], color);
         }
     }
 }
