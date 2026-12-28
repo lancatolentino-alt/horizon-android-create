@@ -14336,10 +14336,12 @@ pub fn client_tick(game: &mut Game<'_>) {
     }
     flush_outbox(game);
     gauge_client(game);
+    link_client(game);
     requester_client(game);
     ride_tick(game);
     frog_client(game);
     ticker_client(game);
+    switch_client(game);
     elev_client(game);
     att_swipe_tick(game);
     fx_tick(game);
@@ -16868,7 +16870,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == LOGIC_BE {
         let mut c = Compound::new();
-        for key in ["f0", "f1", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx"] {
+        for key in ["f0", "f1", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3"] {
             let text = get_text(&entity.nbt, key);
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
@@ -16876,6 +16878,19 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "wt", get_int(&entity.nbt, "wt", 0));
         put_int(&mut c, "ap", get_int(&entity.nbt, "ap", 0));
         put_int(&mut c, "rsb", get_int(&entity.nbt, "rsb", 0));
+        // the gauge's redstone hold, and its last request (for the bulb's flash)
+        put_int(&mut c, "pw", get_int(&entity.nbt, "pw", 0));
+        for k in 0..4usize {
+            for base in ["fc", "ok"] {
+                put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), 0));
+            }
+        }
+        // the threshold switch's amounts and what it reads
+        for key in ["on", "off", "inv", "stk", "kind", "lvl", "cap", "state"] {
+            if let Some(v) = entity.nbt.get(&JavaString::from(key)) {
+                c.insert(JavaString::from(key), v.clone());
+            }
+        }
         // the pulse diodes' set delay, shown on their box and menu
         if let Some(v) = entity.nbt.get(&JavaString::from("max")) {
             c.insert(JavaString::from("max"), v.clone());
@@ -16885,13 +16900,13 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "an", get_int(&entity.nbt, "an", 0));
         // the gauge's output count, promise expiry, Mechanical Crafting and stock on hand
         for k in 0..4usize {
-            for (base, default) in [("o", 1), ("px", 0), ("mc", 0), ("hv", 0)] {
+            for (base, default) in [("o", 1), ("px", -1), ("mc", 0), ("hv", 0)] {
                 put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), default));
             }
         }
         for k in 0..4usize {
             for base in ["a", "u", "pr"] {
-                put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), if base == "pr" { 0 } else { 1 }));
+                put_int(&mut c, &gk(base, k), get_int(&entity.nbt, &gk(base, k), if base == "u" { 1 } else { 0 }));
             }
         }
         put_f32(&mut c, "py", get_f32(&entity.nbt, "py"));
@@ -17508,8 +17523,16 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
 // block it tells the player its speed and the network stress.
 pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     saved_reapply(game);
+    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
     let held_item = game.held().map(|h| h.item.to_string());
     let clicked = game.native_block(pos);
+    if clicked != GAUGE_BLOCK && gauge_moving(game) {
+        if fresh_click(game, pos) {
+            gauge_move_spot(game, pos);
+        }
+        *canceled = true;
+        return;
+    }
     let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
     if is_cloth(&clicked) {
         cloth_click(game, pos, canceled);
@@ -17571,7 +17594,8 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         *canceled = true;
         return;
     }
-    if (clicked == ELEV_CONTACT || (clicked == CONTROLS_BLOCK && controls_on_elevator(game, pos))) && fresh_click(game, pos) {
+    let on_filter = clicked == CONTROLS_BLOCK && (held_item.is_some() || crouching(game)) && filter_box_hit(game, pos, &clicked);
+    if (clicked == ELEV_CONTACT || (clicked == CONTROLS_BLOCK && !on_filter && controls_on_elevator(game, pos))) && fresh_click(game, pos) {
         contact_click(game, pos);
     }
     if is_backtank(&clicked) && held_item.is_none() && fresh_click(game, pos) {
@@ -17586,22 +17610,32 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         *canceled = true;
         return;
     }
-    if clicked == DISPLAY_LINK_BLOCK && held_item.is_none() {
-        if fresh_click(game, pos) {
-            let list = game.native_with_mod_block_entity(pos, |e| {
-                let list = get_int(&e.nbt, "md", 0) == 0;
-                put_int(&mut e.nbt, "md", i32::from(list));
-                list
-            });
-            say(game, if list == Some(true) { "Display Link shows: each item" } else { "Display Link shows: total" });
-        }
-        *canceled = true;
-        return;
-    }
-    if clicked.ends_with("_seat") && clicked.starts_with("create:") && !sneaking(game) {
-        if game.sit_on_seat(pos) {
+    if (is_seat(&clicked) || is_nixie(&clicked)) && !sneaking(game) {
+        // a dye recolours a placed seat or tube
+        if let Some(colour) = held_item.as_deref().and_then(|i| i.strip_prefix("minecraft:")).and_then(|i| i.strip_suffix("_dye")) {
+            if fresh_click(game, pos) {
+                recolour(game, pos, &clicked, colour);
+            }
             *canceled = true;
             return;
+        }
+        if is_nixie(&clicked) {
+            if held_item.is_none() {
+                *canceled = true;
+            }
+        } else {
+            let rider = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mb", 0)).unwrap_or(0);
+            if rider != 0 {
+                if fresh_click(game, pos) {
+                    seat_eject(game, pos, rider);
+                }
+                *canceled = true;
+                return;
+            }
+            if game.sit_on_seat(pos) {
+                *canceled = true;
+                return;
+            }
         }
     }
     let conveyor = if clicked == CHAIN_BLOCK {
@@ -17674,7 +17708,16 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             if clicked == GAUGE_BLOCK {
                 let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
                 let wanting = GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.contains_key(&acting_key(game)));
-                let opens = !wanting && held.is_none() && gauge_pick(game, pos, present, false).is_some();
+                let picked = gauge_pick(game, pos, present, false).filter(|s| present >> *s & 1 == 1);
+                let opens = !wanting && !gauge_moving(game) && held.is_none() && picked.is_some();
+                if let Some(s) = picked.filter(|_| opens) {
+                    let item = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, &gk("i", s))).unwrap_or_default();
+                    if item.is_empty() && gauge_set_open(game, pos, s) {
+                        *canceled = true;
+                        return;
+                    }
+                    gauge_set_mode(GM_PANEL);
+                }
                 gauge_click(game, pos, held);
                 if opens {
                     return;
@@ -18308,6 +18351,10 @@ pub fn submit(
     entity: &ModBlockEntity,
     draw: &mut BlockEntityDraw,
 ) {
+    if is_nixie(block) {
+        nixie_submit(game, pos, block, entity, draw);
+        return;
+    }
     if packager_like(block) {
         packager_submit(game, pos, entity, draw);
         return;
@@ -21233,6 +21280,14 @@ pub fn mouse_pressed(
         *canceled = true;
         return;
     }
+    if button == 0 && screen.menu == Some(GAUGE_BLOCK) {
+        gauge_press_at(screen);
+        return;
+    }
+    if button == 0 && screen.menu == Some(SWITCH_BLOCK) {
+        switch_press_at(screen);
+        return;
+    }
     if button == 0 && amount_menu(screen.menu) {
         if amount_on_track(local(screen)) {
             AMT_DRAG.store(true, Ordering::Relaxed);
@@ -21255,6 +21310,14 @@ pub fn mouse_released(
 ) {
     if button == 0 && att_swipe_release(game, screen) {
         *canceled = true;
+        return;
+    }
+    if button == 0 && screen.menu == Some(GAUGE_BLOCK) {
+        gauge_release(screen);
+        return;
+    }
+    if button == 0 && screen.menu == Some(SWITCH_BLOCK) {
+        switch_release(screen);
         return;
     }
     if button == 0 && AMT_DRAG.swap(false, Ordering::Relaxed) {
@@ -21697,7 +21760,7 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         });
         return;
     }
-    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK || block == REQUESTER_BLOCK {
+    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK || block == REQUESTER_BLOCK || block == DISPLAY_LINK_BLOCK {
         *container = Some(ModContainer { slots: 1, menu: Some(block.to_string()), ..Default::default() });
         return;
     }
@@ -21827,7 +21890,16 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
         return;
     }
     if block == GAUGE_BLOCK {
-        *screen = Some(NativeScreen { width: 200.0, height: 160.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        let (width, height, slot, inventory_x, inventory_y) = match gauge_mode() {
+            GM_BOARD => (320.0, 90.0, None, 0.0, 4000.0),
+            GM_SET_ITEM => (184.0, 202.0, Some([74.0, 28.0]), 13.0, 112.0),
+            _ => (200.0, 160.0, None, 0.0, 4000.0),
+        };
+        *screen = Some(NativeScreen { width, height, slots: vec![slot], inventory_y, inventory_x, own_labels: true, ..Default::default() });
+        return;
+    }
+    if block == DISPLAY_LINK_BLOCK {
+        *screen = Some(NativeScreen { width: 200.0, height: 118.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
     }
     if port_like(block) {
@@ -21915,6 +21987,10 @@ pub fn screen_draw(
         gauge_draw(game, batch, origin);
         return;
     }
+    if block == DISPLAY_LINK_BLOCK {
+        link_draw(game, batch, origin);
+        return;
+    }
     if port_like(block) {
         frog_draw(game, batch, origin);
         return;
@@ -21928,7 +22004,7 @@ pub fn screen_draw(
         return;
     }
     if block == SWITCH_BLOCK {
-        switch_draw(game, data, batch, origin);
+        switch_draw(game, batch, origin);
         return;
     }
     if diode_kind(block).map_or(false, |k| k < 3) {
@@ -22099,10 +22175,18 @@ pub fn screen_draw(
 }
 
 pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
+    if block == DISPLAY_LINK_BLOCK {
+        for (r, id) in [(LINK_PREV, 7000), (LINK_NEXT, 7001), (LINK_BOX, NAME_TAP)] {
+            if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
+                *button = Some(id);
+            }
+        }
+        return;
+    }
     let name_box = if block == REQUESTER_BLOCK {
         Some(REQ_TAG)
     } else if block == GAUGE_BLOCK {
-        Some(GAUGE_BOX)
+        gauge_name_box()
     } else if port_like(block) {
         Some(FROG_BOX)
     } else {
@@ -22119,15 +22203,6 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         return;
     }
     if block == GAUGE_BLOCK {
-        let count = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let cell = (0..count.min(9)).find(|k| {
-            let r = gauge_cell(*k);
-            at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]
-        });
-        if let Some(k) = cell {
-            *GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner()) = k;
-            return;
-        }
         if let Some(id) = gauge_hit(at) {
             *button = Some(id);
         }
@@ -22153,6 +22228,13 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         return;
     }
     if block == TICKER_BLOCK {
+        let r = TICKER_BOX;
+        let on_box = at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3];
+        TICKER_TYPING.store(on_box, std::sync::atomic::Ordering::Relaxed);
+        if on_box {
+            *button = Some(NAME_TAP);
+            return;
+        }
         if let Some(id) = ticker_hit(at) {
             *button = Some(id);
         }
@@ -22218,8 +22300,12 @@ pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
             "gb"
         } else if block == REQUESTER_BLOCK {
             "rb"
+        } else if block == DISPLAY_LINK_BLOCK {
+            "lb"
         } else if port_like(&block) {
             "ba"
+        } else if block == TICKER_BLOCK {
+            "addr"
         } else {
             return;
         };
@@ -22241,6 +22327,10 @@ pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
     }
     if entity.id == LOGIC_BE && matches!(game.native_block(pos).as_str(), ELEV_CONTACT | CONTROLS_BLOCK) {
         elev_press(game, pos, entity, id);
+        return;
+    }
+    if entity.id == LOGIC_BE && game.native_block(pos) == DISPLAY_LINK_BLOCK {
+        link_press(game, pos, entity, id);
         return;
     }
     if entity.id == LOGIC_BE && game.native_block(pos) == TICKER_BLOCK {
@@ -24437,7 +24527,7 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             0.5 + f64::from(front[2]) * back,
         ];
         let n = tilted([-front[0], 0, -front[2]], if ceiling { -45.0 } else { 45.0 });
-        return Some((c, n, 0.255));
+        return Some((pushed_out(c, n), n, 0.255));
     }
     if name == CONTROLS_BLOCK {
         let front = game
@@ -24451,9 +24541,15 @@ fn single_slot_geo(game: &Game<'_>, pos: [i32; 3], name: &str) -> Option<([f64; 
             0.5 + f64::from(front[2]) * back,
         ];
         // ControlsSlot: tilted toward the side the controls face (ValueBoxTransform turns it by facing + 180)
-        return Some((c, tilted(front, 67.5), 0.254));
+        let n = tilted(front, 67.5);
+        return Some((pushed_out(c, n), n, 0.254));
     }
     None
+}
+
+// One pixel out along the face, so the frame and the item are not buried in the model.
+fn pushed_out(c: [f64; 3], n: [f64; 3]) -> [f64; 3] {
+    [c[0] + n[0] / 16.0, c[1] + n[1] / 16.0, c[2] + n[2] / 16.0]
 }
 
 // The turns that lay a picture facing -z (an item's front) or a flat frame onto the tilted normal `n`.
@@ -24731,7 +24827,7 @@ fn slot_number(game: &Game<'_>, pos: [i32; 3], name: &str, entity: &ModBlockEnti
             return;
         }
         let stacks = get_int(&entity.nbt, &gk("u", s), 1) != 1;
-        format!("{}{}", get_int(&entity.nbt, &gk("a", s), 1), if stacks { "s" } else { "" })
+        format!("{}{}", get_int(&entity.nbt, &gk("a", s), 0), if stacks { "s" } else { "" })
     } else if let Some(kind) = diode_kind(name) {
         let max = get_int(&entity.nbt, "max", diode_default_max(kind));
         if max >= 1200 && max % 1200 == 0 {
@@ -26139,6 +26235,9 @@ fn inv_slots<R>(
     f: impl FnOnce(&mut Vec<Option<ItemStack>>) -> R,
 ) -> Option<R> {
     use horizon_client::containers::BlockEntity;
+    if game.native_block(p) == VAULT_BLOCK {
+        return vault_slots(game, p, f);
+    }
     let key = (p[0], p[1], p[2]);
     let r = match game.world.block_entities.get_mut(&key)? {
         BlockEntity::Chest(items) => f(items),
@@ -26146,6 +26245,40 @@ fn inv_slots<R>(
         _ => return None,
     };
     game.world.modified.insert((p[0] >> 4, p[2] >> 4));
+    Some(r)
+}
+
+// ItemVaultBlockEntity: the vaults joined into one block hold one inventory. Each block keeps its own slots here, so
+// they are laid end to end for the caller and handed back afterwards.
+fn vault_slots<R>(game: &mut Game<'_>, p: [i32; 3], f: impl FnOnce(&mut Vec<Option<ItemStack>>) -> R) -> Option<R> {
+    use horizon_client::containers::BlockEntity;
+    let axis = game.native_block_property(p, "axis").map(|v| v.to_string()).unwrap_or_default();
+    let mut members = vault_group(game, p, &axis);
+    if !members.contains(&p) {
+        members.push(p);
+    }
+    let mut all: Vec<Option<ItemStack>> = Vec::new();
+    let mut held: Vec<([i32; 3], usize)> = Vec::new();
+    for c in members {
+        if let Some(BlockEntity::Mod(m)) = game.world.block_entities.get_mut(&(c[0], c[1], c[2])) {
+            if m.items.len() < VAULT_SLOTS {
+                m.items.resize(VAULT_SLOTS, None);
+            }
+            held.push((c, m.items.len()));
+            all.extend(m.items.iter().cloned());
+        }
+    }
+    if held.is_empty() {
+        return None;
+    }
+    let r = f(&mut all);
+    let mut rest = all.into_iter();
+    for (c, len) in held {
+        if let Some(BlockEntity::Mod(m)) = game.world.block_entities.get_mut(&(c[0], c[1], c[2])) {
+            m.items = (0..len).map(|_| rest.next().flatten()).collect();
+        }
+        game.world.modified.insert((c[0] >> 4, c[2] >> 4));
+    }
     Some(r)
 }
 
@@ -32875,7 +33008,41 @@ pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
         }
     } else if &*stack.item == POTATO_CANNON {
         cannon_use(game, claimed);
+    } else if bucket_fluid(&stack.item).is_some() && !sneaking(game) {
+        if let Some((pos, on_box)) = aimed_smart_pipe(game) {
+            if on_box {
+                let mut canceled = false;
+                filter_box_click(game, pos, SMART_PIPE, Some(&*stack.item), &mut canceled);
+            }
+            *claimed = true;
+        }
     }
+}
+
+// The smart pipe under the crosshair, and whether the aim is on its filter box (which stands above the block).
+fn aimed_smart_pipe(game: &Game<'_>) -> Option<([i32; 3], bool)> {
+    let (o, d) = game.aim()?;
+    let mut t = 0.0f64;
+    while t < 5.0 {
+        let q = [
+            (o[0] + d[0] * t).floor() as i32,
+            (o[1] + d[1] * t).floor() as i32,
+            (o[2] + d[2] * t).floor() as i32,
+        ];
+        let name = game.native_block(q);
+        if name == SMART_PIPE {
+            return Some((q, filter_slot_aimed(game, q, SMART_PIPE).is_some()));
+        }
+        let below = [q[0], q[1] - 1, q[2]];
+        if game.native_block(below) == SMART_PIPE && filter_slot_aimed(game, below, SMART_PIPE).is_some() {
+            return Some((below, true));
+        }
+        if !is_air(&name) {
+            return None;
+        }
+        t += 0.05;
+    }
+    None
 }
 
 pub fn use_item_on(
@@ -34824,7 +34991,8 @@ fn menu_clicked_inner(
     button: i32,
     mode: i32,
 ) {
-    if flt_clicked(game, uuid, window, slot, button, mode)
+    if gauge_set_clicked(game, uuid, window, button, mode)
+        || flt_clicked(game, uuid, window, slot, button, mode)
         || att_clicked(game, uuid, window, slot, button, mode)
     {
         host_apply(game);
@@ -37539,7 +37707,7 @@ const CONTACT_BLOCK: &str = "create:redstone_contact";
 const LAMP_GROUP_MAX: usize = 64;
 
 fn logic_block(block: &str) -> bool {
-    is_cloth(block) || block == LAMP_BLOCK || block == CONTACT_BLOCK || packager_like(block) || panel_block(block) || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || port_like(block) || block == REQUESTER_BLOCK || block == STOCK_LINK_BLOCK || block == DISPLAY_LINK_BLOCK || block == BOARD_BLOCK || block == LINK_BLOCK || block == OBSERVER_BLOCK || block == SWITCH_BLOCK || diode_kind(block).is_some()
+    is_cloth(block) || block == LAMP_BLOCK || block == CONTACT_BLOCK || packager_like(block) || panel_block(block) || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || port_like(block) || block == REQUESTER_BLOCK || block == STOCK_LINK_BLOCK || block == DISPLAY_LINK_BLOCK || block == BOARD_BLOCK || block == LINK_BLOCK || block == OBSERVER_BLOCK || block == SWITCH_BLOCK || diode_kind(block).is_some() || is_seat(block) || is_nixie(block)
 }
 
 // Blocks that read one side and give out on the opposite one, as a vanilla repeater does: `facing` points at the
@@ -37872,6 +38040,10 @@ fn logic_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         display_link_tick(game, pos, entity);
         return;
     }
+    if is_seat(&block) {
+        seat_tick(game, pos, entity);
+        return;
+    }
     if block == BOARD_BLOCK {
         board_tick(game, pos, entity);
         return;
@@ -38003,8 +38175,49 @@ fn switch_out(pos: [i32; 3]) -> bool {
 
 // How many items, and how many the slots hold at most, in the container at `at`.
 fn items_in(game: &mut Game<'_>, at: [i32; 3], filter: &str) -> (i32, i32) {
-    inv_slots(game, at, |v| (v.len() as i32 * 64, v.iter().flatten().filter(|s| passes_filter(filter, s)).map(|s| s.count as i32).sum::<i32>()))
-        .unwrap_or((0, 0))
+    let Some((slots, held, count)) = inv_slots(game, at, |v| {
+        let held: Vec<String> = v.iter().flatten().map(|s| s.item.to_string()).collect();
+        let count = v.iter().flatten().filter(|s| passes_filter(filter, s)).map(|s| s.count as i32).sum::<i32>();
+        (v.len() as i32, held, count)
+    }) else {
+        return (0, 0);
+    };
+    // the room of a filled slot is its item's stack size, of an empty one a full stack
+    let filled: i32 = held.iter().map(|i| dep_max_stack(game, i) as i32).sum();
+    ((slots - held.len() as i32) * 64 + filled, count)
+}
+
+// What the switch reads: (capacity, amount, kind), kind 0 for nothing it can read, 1 items, 2 fluid (in mB).
+fn switch_level(game: &mut Game<'_>, at: [i32; 3], filter: &str) -> (i32, i32, i32) {
+    let name = game.native_block(at);
+    if name == TANK || name == CREATIVE_TANK {
+        let pool = pool_of(game, at);
+        let id = filter.split('|').next().unwrap_or("");
+        let passes = id.is_empty() || bucket_fluid(id).map_or(false, |f| f == pool.fluid);
+        let level = if passes { pool.amount } else { 0 };
+        return (pool.cells.len() as i32 * pool.each, level, 2);
+    }
+    let (cap, count) = items_in(game, at, filter);
+    (cap, count, i32::from(cap > 0))
+}
+
+// ThresholdSwitchScreen.getValueStep
+fn switch_step(kind: i32, stacks: bool) -> i32 {
+    if kind == 2 {
+        1000
+    } else if stacks {
+        64
+    } else {
+        1
+    }
+}
+
+// The two amounts held inside what the container can hold (ThresholdSwitchScreen.updateInputBoxes).
+fn switch_limits(on: i32, off: i32, step: i32, cap: i32) -> (i32, i32) {
+    if cap < step {
+        return (on, off);
+    }
+    ((on / step * step).clamp(step, cap), (off / step * step).clamp(0, cap - step))
 }
 
 // ThresholdSwitchBlockEntity: every 10 ticks the items in the container it looks at are counted; it turns on at the
@@ -38037,10 +38250,26 @@ fn watch_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, s
     let mut pend = get_int(&entity.nbt, "pend", 0);
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) == 0 {
         let filter = get_text(&entity.nbt, "filter");
-        let (cap, count) = items_in(game, at, &filter);
+        let (cap, count, kind) = switch_level(game, at, &filter);
         let level = count.clamp(0, cap);
-        let on_above = get_int(&entity.nbt, "on", 128);
-        let off_below = get_int(&entity.nbt, "off", 64);
+        let mut on_above = get_int(&entity.nbt, "on", 128);
+        let mut off_below = get_int(&entity.nbt, "off", 64);
+        if kind == 2 {
+            (on_above, off_below) = switch_limits(on_above, off_below, 1000, cap);
+        }
+        // what the screen shows
+        let target = game.native_block(at);
+        let target = if target == "minecraft:air" { String::new() } else { target };
+        if get_text(&entity.nbt, "tgt") != target {
+            put_text(&mut entity.nbt, "tgt", &target);
+            game.native_block_entity_sync(pos);
+        }
+        if get_int(&entity.nbt, "kind", -1) != kind || get_int(&entity.nbt, "cap", -1) != cap || get_int(&entity.nbt, "lvl", -1) != level {
+            put_int(&mut entity.nbt, "kind", kind);
+            put_int(&mut entity.nbt, "cap", cap);
+            put_int(&mut entity.nbt, "lvl", level);
+            game.native_block_entity_sync(pos);
+        }
         if cap == 0 {
             state = false;
         } else {
@@ -38057,7 +38286,13 @@ fn watch_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, s
         if game.native_block_property(pos, "level").as_deref() != Some(want.as_str()) {
             game.native_set_block_property(pos, "level", &want);
         }
+        if get_int(&entity.nbt, "state", 0) != i32::from(state) {
+            game.native_block_entity_sync(pos);
+        }
         put_int(&mut entity.nbt, "state", i32::from(state));
+    }
+    if switch_commit(pos, &mut entity.nbt) {
+        game.native_block_entity_sync(pos);
     }
     let wanted = state != inverted;
     if pend == 0 && switch_out(pos) != wanted {
@@ -38071,78 +38306,337 @@ fn watch_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, s
         }
     }
     put_int(&mut entity.nbt, "pend", pend);
-    let shown = [get_int(&entity.nbt, "on", 128), get_int(&entity.nbt, "off", 64), i32::from(inverted)];
-    if entity.data.as_slice() != shown {
-        entity.data = shown.to_vec();
-    }
 }
 
 // The switch's board: the amounts it turns on above and off below, in items, and a button to flip the signal.
-const SWITCH_MAX: i32 = 100_000;
-const SWITCH_STEPS: [(i32, &str); 4] = [(-64, "-64"), (-1, "-1"), (1, "+1"), (64, "+64")];
+// ThresholdSwitchScreen, laid out as in the jar: a box for each amount that is scrolled, the Items / Stacks selector,
+// the invert and confirm buttons. Scrolling is a drag on a touch screen: up and down by one, left and right by ten.
+struct SwitchView {
+    on: i32,
+    off: i32,
+    inverted: bool,
+    stacks: bool,
+    kind: i32,
+    level: i32,
+    cap: i32,
+    powered: bool,
+    target: String,
+}
 
-fn switch_button(row: usize, k: usize) -> [f32; 4] {
-    [98.0 + k as f32 * 18.0, 22.0 + row as f32 * 24.0, 17.0, 16.0]
+static SWITCH_VIEW: Mutex<Option<SwitchView>> = Mutex::new(None);
+static SWITCH_AT: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+// the drag under way (row, where it started) and the finished one waiting for the block (where, row, steps)
+static SWITCH_DRAG: Mutex<Option<(usize, [f32; 2])>> = Mutex::new(None);
+static SWITCH_COMMIT: Mutex<Option<([i32; 3], usize, i32)>> = Mutex::new(None);
+
+const SWITCH_INVERT: [f32; 4] = [120.0, 79.0, 18.0, 18.0];
+const SWITCH_CONFIRM: [f32; 4] = [149.0, 79.0, 18.0, 18.0];
+const SWITCH_UNIT: [f32; 4] = [100.0, 23.0, 52.0, 42.0];
+
+// The bottom left icon: hovering it describes the target, clicking it opens the page of blocks the switch reads
+// (Ponder's tag screen for threshold_switch_targets). A touch screen has no hover, so the first tap describes and the
+// second opens.
+const SWITCH_TARGET: [f32; 4] = [13.0, 80.0, 16.0, 16.0];
+static SWITCH_ARMED: AtomicBool = AtomicBool::new(false);
+static SWITCH_HELP: AtomicBool = AtomicBool::new(false);
+// the tag's entries (AllCreatePonderTags), without the rope pulley, which this port does not have
+const SWITCH_TARGETS: [&str; 4] = ["create:item_vault", "create:fluid_tank", "minecraft:chest", "minecraft:barrel"];
+
+fn switch_target_slot(i: usize) -> [f32; 4] {
+    [47.0 + i as f32 * 24.0, 64.0, 16.0, 16.0]
+}
+
+fn switch_help_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let (ox, oy) = (origin[0], origin[1]);
+    let cursor = game.native_cursor();
+    let at = [cursor[0] - ox, cursor[1] - oy];
+    game.native_fill(batch, [ox, oy, 182.0, 103.0], 0xF0100010);
+    centred(game, batch, "Targets for Threshold Switches", ox + 91.0, oy + 6.0, 0xFF5391E1);
+    for (i, line) in ["Threshold Switches can read from", "these blocks, as well as most", "item and fluid containers."].iter().enumerate() {
+        centred(game, batch, line, ox + 91.0, oy + 22.0 + i as f32 * 10.0, 0xFFAAAAAA);
+    }
+    for (i, item) in SWITCH_TARGETS.iter().enumerate() {
+        let r = switch_target_slot(i);
+        game.native_fill(batch, [ox + r[0] - 2.0, oy + r[1] - 2.0, 20.0, 20.0], if inside(at, r) { 0x60FFFFFF } else { 0x30FFFFFF });
+        game.native_item(batch, item, [ox + r[0], oy + r[1]], 16.0);
+    }
+    centred(game, batch, "Tap to go back", ox + 91.0, oy + 90.0, 0xFF777777);
+    if let Some(i) = (0..SWITCH_TARGETS.len()).find(|i| inside(at, switch_target_slot(*i))) {
+        switch_tooltip(game, batch, &[(pretty_name(SWITCH_TARGETS[i]), 0xFFFFFFFF)], cursor);
+    }
+}
+
+fn inside(at: [f32; 2], r: [f32; 4]) -> bool {
+    at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]
+}
+
+// The box of an amount: 0 the upper, 1 the lower. Items leave room for the unit selector.
+fn switch_box(row: usize, kind: i32) -> [f32; 4] {
+    [48.0, 23.0 + row as f32 * 24.0, if kind == 1 { 48.0 } else { 103.0 }, 18.0]
+}
+
+// How many steps a drag from `from` to `to` scrolls.
+fn switch_scrolled(from: [f32; 2], to: [f32; 2]) -> i32 {
+    let (right, up) = (to[0] - from[0], from[1] - to[1]);
+    if right.abs() > up.abs() {
+        (right / 4.0) as i32 * 10
+    } else {
+        (up / 4.0) as i32
+    }
+}
+
+// The two amounts after scrolling one of them: it stays in its range and pushes the other one along.
+fn switch_moved(on: i32, off: i32, row: usize, steps: i32, step: i32, cap: i32) -> (i32, i32) {
+    let (mut on, mut off) = switch_limits(on, off, step, cap);
+    if cap < step {
+        return (on, off);
+    }
+    let change = steps.saturating_mul(step);
+    if row == 0 {
+        on = on.saturating_add(change).clamp(step, cap);
+        if off >= on {
+            off = on - step;
+        }
+    } else {
+        off = off.saturating_add(change).clamp(0, cap - step);
+        if on <= off {
+            on = off + step;
+        }
+    }
+    (on, off)
+}
+
+fn switch_press_at(screen: &NativeScreenView<'_>) {
+    let at = local(screen);
+    let kind = SWITCH_VIEW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |v| v.kind);
+    if kind == 0 || SWITCH_HELP.load(Ordering::Relaxed) {
+        return;
+    }
+    for row in 0..2 {
+        if inside(at, switch_box(row, kind)) {
+            *SWITCH_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some((row, at));
+        }
+    }
+}
+
+fn switch_release(screen: &NativeScreenView<'_>) {
+    let Some((row, from)) = SWITCH_DRAG.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let steps = switch_scrolled(from, local(screen));
+    let pos = *SWITCH_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = pos.filter(|_| steps != 0) {
+        *SWITCH_COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, row, steps));
+    }
+}
+
+// The finished drag, taken by its block.
+fn switch_commit(pos: [i32; 3], nbt: &mut Compound) -> bool {
+    let mut slot = SWITCH_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((key, row, steps)) = *slot else { return false };
+    if key != pos {
+        return false;
+    }
+    *slot = None;
+    let kind = get_int(nbt, "kind", 0);
+    let step = switch_step(kind, kind == 1 && get_int(nbt, "stk", 0) != 0);
+    let (on, off) = switch_moved(get_int(nbt, "on", 128), get_int(nbt, "off", 64), row, steps, step, get_int(nbt, "cap", 0));
+    put_int(nbt, "on", on);
+    put_int(nbt, "off", off);
+    true
 }
 
 fn switch_hit(at: [f32; 2]) -> Option<i32> {
-    for row in 0..2 {
-        for k in 0..4 {
-            let b = switch_button(row, k);
-            if at[0] >= b[0] && at[0] < b[0] + b[2] && at[1] >= b[1] && at[1] < b[1] + b[3] {
-                return Some(200 + row as i32 * 4 + k as i32);
-            }
+    // the help page takes every tap: one on a block names it, any other goes back
+    if SWITCH_HELP.load(Ordering::Relaxed) {
+        if !(0..SWITCH_TARGETS.len()).any(|i| inside(at, switch_target_slot(i))) {
+            SWITCH_HELP.store(false, Ordering::Relaxed);
         }
+        return None;
     }
-    // the invert arrows of the bottom bar
-    if at[0] >= 120.0 && at[0] < 139.0 && at[1] >= 79.0 && at[1] < 97.0 {
+    let armed = SWITCH_ARMED.swap(inside(at, SWITCH_TARGET), Ordering::Relaxed);
+    if inside(at, SWITCH_TARGET) {
+        if armed {
+            SWITCH_HELP.store(true, Ordering::Relaxed);
+            SWITCH_ARMED.store(false, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if inside(at, SWITCH_INVERT) {
         return Some(220);
+    }
+    if inside(at, SWITCH_CONFIRM) {
+        return Some(222);
+    }
+    let kind = SWITCH_VIEW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |v| v.kind);
+    if kind == 1 && inside(at, SWITCH_UNIT) {
+        return Some(221);
     }
     None
 }
 
-fn switch_draw(game: &Game<'_>, data: &[i32], batch: &mut HudBatch, origin: [f32; 2]) {
-    let (ox, oy) = (origin[0], origin[1]);
-    let cursor = game.native_cursor();
-    let on = data.first().copied().unwrap_or(128);
-    let off = data.get(1).copied().unwrap_or(64);
-    let inverted = data.get(2).copied().unwrap_or(0) != 0;
-    game.native_sprite(batch, "create:gui/threshold_switch", [0.0, 0.0, 182.0, 103.0], [ox, oy, 182.0, 103.0]);
-    centred(game, batch, "Stockpile Switch", ox + 91.0, oy + 4.0, 0xFF592424);
-    for (row, (label, value)) in [("On above", on), ("Off below", off)].into_iter().enumerate() {
-        let y = oy + 21.0 + row as f32 * 24.0;
-        game.native_text(batch, label, [ox + 46.0, y], 0xFFE9D3A0, false);
-        game.native_text(batch, &format!("{value} items"), [ox + 46.0, y + 10.0], 0xFFFFFFFF, true);
-        for (k, (_, text)) in SWITCH_STEPS.iter().enumerate() {
-            let b = switch_button(row, k);
-            let over = switch_hit([cursor[0] - ox, cursor[1] - oy]) == Some(200 + row as i32 * 4 + k as i32);
-            game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], GOLD_DARK);
-            game.native_fill(batch, [ox + b[0] + 1.0, oy + b[1] + 1.0, b[2] - 2.0, b[3] - 2.0], if over { 0xFFD8BC83 } else { BEIGE });
-            let w = game.native_text_width(text);
-            game.native_text(batch, text, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 4.0], 0xFF3A2412, false);
-        }
+// On the client, each tick the screen is open.
+fn switch_client(game: &mut Game<'_>) {
+    let open = game.remote_menu_type().map_or(false, |m| m == SWITCH_BLOCK);
+    let pos = if open { menu_pos(game, &|b| b == SWITCH_BLOCK) } else { None };
+    let Some(pos) = pos else {
+        *SWITCH_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        SWITCH_ARMED.store(false, Ordering::Relaxed);
+        SWITCH_HELP.store(false, Ordering::Relaxed);
+        return;
+    };
+    *SWITCH_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    let view = game.native_with_mod_block_entity(pos, |e| SwitchView {
+        on: get_int(&e.nbt, "on", 128),
+        off: get_int(&e.nbt, "off", 64),
+        inverted: get_int(&e.nbt, "inv", 0) != 0,
+        stacks: get_int(&e.nbt, "stk", 0) != 0,
+        kind: get_int(&e.nbt, "kind", 0),
+        level: get_int(&e.nbt, "lvl", 0),
+        cap: get_int(&e.nbt, "cap", 0),
+        powered: get_int(&e.nbt, "state", 0) != 0,
+        target: get_text(&e.nbt, "tgt"),
+    });
+    if view.is_some() {
+        *SWITCH_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
     }
-    let over = switch_hit([cursor[0] - ox, cursor[1] - oy]) == Some(220);
-    if inverted || over {
-        game.native_fill(batch, [ox + 120.0, oy + 79.0, 19.0, 18.0], if inverted { 0x60F3E3B8 } else { 0x40FFFFFF });
-    }
-    game.native_text(batch, if inverted { "Output inverted" } else { "Invert output" }, [ox + 34.0, oy + 85.0], 0xFF592424, false);
 }
 
+fn switch_tooltip(game: &Game<'_>, batch: &mut HudBatch, lines: &[(String, u32)], at: [f32; 2]) {
+    let width = lines.iter().map(|(t, _)| game.native_text_width(t)).fold(0.0, f32::max);
+    let (x, y) = (at[0] + 12.0, at[1] - 12.0);
+    let height = lines.len() as f32 * 10.0 + 4.0;
+    game.native_fill(batch, [x - 4.0, y - 4.0, width + 8.0, height + 4.0], 0xF0100010);
+    game.native_fill(batch, [x - 3.0, y - 3.0, width + 6.0, 1.0], 0xFF28007F);
+    game.native_fill(batch, [x - 3.0, y + height - 2.0, width + 6.0, 1.0], 0xFF28007F);
+    for (i, (text, color)) in lines.iter().enumerate() {
+        game.native_text(batch, text, [x, y + i as f32 * 10.0], *color, true);
+    }
+}
+
+fn switch_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    const SHEET: &str = "create:gui/threshold_switch";
+    const HEADER: u32 = 0xFF5391E1;
+    const WHITE: u32 = 0xFFFFFFFF;
+    const GRAY: u32 = 0xFFAAAAAA;
+    if SWITCH_HELP.load(Ordering::Relaxed) {
+        switch_help_draw(game, batch, origin);
+        return;
+    }
+    let (ox, oy) = (origin[0], origin[1]);
+    let cursor = game.native_cursor();
+    let at = [cursor[0] - ox, cursor[1] - oy];
+    let guard = SWITCH_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = guard.as_ref() else { return };
+    let kind = v.kind;
+    let stacks = v.stacks && kind == 1;
+    let step = switch_step(kind, stacks);
+    let drag = *SWITCH_DRAG.lock().unwrap_or_else(|e| e.into_inner());
+    let (on, off) = match drag {
+        Some((row, from)) => switch_moved(v.on, v.off, row, switch_scrolled(from, at), step, v.cap),
+        None => switch_limits(v.on, v.off, step, v.cap),
+    };
+    let unit = if kind == 2 {
+        "Buckets"
+    } else if stacks {
+        "Stacks"
+    } else {
+        "Items"
+    };
+
+    game.native_sprite(batch, SHEET, [0.0, 0.0, 182.0, 103.0], [ox, oy, 182.0, 103.0]);
+    centred(game, batch, "Threshold Switch", ox + 91.0, oy + 4.0, 0xFF592424);
+    let inputs = if kind == 1 { [0.0, 105.0, 115.0, 22.0] } else { [0.0, 129.0, 115.0, 22.0] };
+    for (row, value) in [on, off].into_iter().enumerate() {
+        let y = oy + 21.0 + row as f32 * 24.0;
+        game.native_sprite(batch, SHEET, inputs, [ox + 44.0, y, 115.0, 22.0]);
+        if kind == 1 {
+            game.native_text(batch, unit, [ox + 105.0, y + 7.0], WHITE, true);
+            game.native_text(batch, &(value / step).to_string(), [ox + 53.0, y + 7.0], WHITE, true);
+        } else if kind == 2 {
+            game.native_text(batch, &format!("{} {unit}", value / step), [ox + 53.0, y + 7.0], WHITE, true);
+        }
+    }
+    // the arrow at the amount that last switched it
+    let top = v.powered != v.inverted;
+    game.native_sprite(batch, SHEET, [0.0, 153.0, 24.0, 24.0], [ox + 20.0, oy + if top { 20.0 } else { 44.0 }, 24.0, 24.0]);
+    // a redstone torch for the signal each amount gives: lit for on, unlit for off
+    for row in 0..2 {
+        let y = oy + 24.0 + row as f32 * 24.0;
+        let torch = if (row == 0) == v.inverted { "block/redstone_torch_off" } else { "block/redstone_torch" };
+        game.native_sprite(batch, torch, [0.0, 0.0, 16.0, 16.0], [ox + 24.0, y, 16.0, 16.0]);
+    }
+    let shown = if v.target.is_empty() || !game.native_item(batch, &v.target, [ox + 13.0, oy + 80.0], 16.0) {
+        game.native_item(batch, "minecraft:barrier", [ox + 13.0, oy + 80.0], 16.0);
+        false
+    } else {
+        true
+    };
+    game.native_item(batch, SWITCH_BLOCK, [ox + 188.0, oy + 47.0], 80.0);
+    for r in [SWITCH_INVERT, SWITCH_CONFIRM] {
+        if inside(at, r) {
+            game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], 0x40FFFFFF);
+        }
+    }
+
+    let mut tip: Vec<(String, u32)> = Vec::new();
+    if inside(at, SWITCH_TARGET) {
+        if !shown && kind == 0 {
+            tip.push(("Not attached to a block".to_string(), WHITE));
+        } else {
+            tip.push((pretty_name(&v.target), WHITE));
+            if kind == 0 {
+                tip.push(("Incompatible block".to_string(), GRAY));
+            } else {
+                tip.push((format!("Currently {} {}", v.level / step, unit.to_lowercase()), 0xFF00AAAA));
+                tip.push((format!("(max. {} {})", v.cap / step, unit.to_lowercase()), GRAY));
+            }
+        }
+        tip.push(("Tap again to view all Compatible".to_string(), 0xFF555555));
+    } else if inside(at, [23.0, 26.0, 16.0, 16.0]) || inside(at, [23.0, 52.0, 16.0, 16.0]) {
+        let power_on = (at[1] < 44.0) != v.inverted;
+        tip.push((if power_on { "Power on when..." } else { "Power off when..." }.to_string(), HEADER));
+    } else if inside(at, SWITCH_INVERT) {
+        tip.push(("Invert Signal".to_string(), WHITE));
+    } else if kind == 1 && inside(at, SWITCH_UNIT) {
+        tip.push(("Item Measure".to_string(), HEADER));
+        tip.push((format!("{} Items", if stacks { " " } else { ">" }), WHITE));
+        tip.push((format!("{} Stacks", if stacks { ">" } else { " " }), WHITE));
+        tip.push(("Tap to change".to_string(), GRAY));
+    } else if kind != 0 {
+        for row in 0..2 {
+            if drag.map_or(inside(at, switch_box(row, kind)), |d| d.0 == row) {
+                tip.push((if row == 0 { "...at or above:" } else { "...at or below:" }.to_string(), HEADER));
+                tip.push(("Drag up or down to scroll".to_string(), GRAY));
+                tip.push(("Drag left or right to scroll faster".to_string(), GRAY));
+                break;
+            }
+        }
+    }
+    if !tip.is_empty() {
+        // under the box being dragged, so the number stays in view
+        let y = if drag.is_some() { oy + 100.0 } else { cursor[1] };
+        switch_tooltip(game, batch, &tip, [cursor[0], y]);
+    }
+}
+
+// On the server: the buttons of the screen.
 fn switch_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
     if id == 220 {
         let now = get_int(&entity.nbt, "inv", 0);
         put_int(&mut entity.nbt, "inv", 1 - now);
-    } else if (200..208).contains(&id) {
-        let row = (id - 200) / 4;
-        let step = SWITCH_STEPS[((id - 200) % 4) as usize].0;
-        let key = if row == 0 { "on" } else { "off" };
-        let cur = get_int(&entity.nbt, key, if row == 0 { 128 } else { 64 });
-        put_int(&mut entity.nbt, key, (cur + step).clamp(0, SWITCH_MAX));
+    } else if id == 221 && get_int(&entity.nbt, "kind", 0) == 1 {
+        let stacks = get_int(&entity.nbt, "stk", 0) == 0;
+        put_int(&mut entity.nbt, "stk", i32::from(stacks));
+        let step = switch_step(1, stacks);
+        let cap = get_int(&entity.nbt, "cap", 0);
+        let (on, off) = switch_limits(get_int(&entity.nbt, "on", 128), get_int(&entity.nbt, "off", 64), step, cap);
+        put_int(&mut entity.nbt, "on", on);
+        put_int(&mut entity.nbt, "off", off);
+    } else if id == 222 {
+        close_screen(game);
+        return;
     } else {
         return;
     }
-    entity.data = vec![get_int(&entity.nbt, "on", 128), get_int(&entity.nbt, "off", 64), get_int(&entity.nbt, "inv", 0)];
     game.native_block_entity_sync(pos);
 }
 
@@ -38301,7 +38795,7 @@ fn packager_address(game: &Game<'_>, pos: [i32; 3], fallback: &str) -> String {
     use horizon_client::containers::BlockEntity;
     for d in SIX {
         let at = add3(pos, d);
-        if let Some(BlockEntity::Sign(sign)) = game.world.block_entities.get(&(at[0], at[1], at[2])) {
+        if let Some(horizon_client::containers::BlockEntity::Sign(sign)) = game.world.block_entities.get(&(at[0], at[1], at[2])) {
             for side in [&sign.front, &sign.back] {
                 let text: Vec<&str> = side.lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
                 if !text.is_empty() {
@@ -38603,6 +39097,10 @@ fn panel_click(game: &mut Game<'_>, pos: [i32; 3], name: &str, held: Option<(Str
 
 // Punching a placard takes the item in it out again, and gives it to the player.
 pub fn left_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    if game.native_block(pos) == GAUGE_BLOCK {
+        gauge_hold(game, pos, canceled);
+        return;
+    }
     if game.native_block(pos) != PLACARD_BLOCK {
         return;
     }
@@ -39363,13 +39861,150 @@ fn display_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEn
         [x, y, z] if near([x, y, z], pos, 64.0) => [x, y, z],
         _ => add3(pos, f),
     };
-    if game.native_block(target) != BOARD_BLOCK {
-        set_flag(game, pos, "powered", false);
+    let mode = get_int(&entity.nbt, "md", 0);
+    let label = get_text(&entity.nbt, "lb");
+    let mut lines = display_source(game, pos, source, mode);
+    if !label.is_empty() {
+        match lines.first_mut() {
+            Some(first) => *first = format!("{label} {first}"),
+            None => lines.push(label),
+        }
+    }
+    let shown = display_write(game, target, &lines);
+    set_flag(game, pos, "powered", shown);
+}
+
+fn display_write(game: &mut Game<'_>, target: [i32; 3], lines: &[String]) -> bool {
+    let block = game.native_block(target).to_string();
+    if block == BOARD_BLOCK {
+        board_write(game, target, lines);
+        return true;
+    }
+    if is_nixie(&block) {
+        nixie_write(game, target, lines);
+        return true;
+    }
+    // a sign: four lines of its front
+    let key = (target[0], target[1], target[2]);
+    let changed = match game.world.block_entities.get_mut(&key) {
+        Some(horizon_client::containers::BlockEntity::Sign(sign)) => {
+            let next: [String; 4] = std::array::from_fn(|k| lines.get(k).map_or(String::new(), |l| l.chars().take(15).collect()));
+            if sign.front.lines == next {
+                Some(false)
+            } else {
+                sign.front.lines = next;
+                Some(true)
+            }
+        }
+        _ => None,
+    };
+    if changed == Some(true) {
+        game.native_block_entity_sync(target);
+    }
+    changed.is_some()
+}
+
+const LINK_SOURCES: [&str; 11] = ["Automatic", "Item list", "Item total", "Fill level", "Rotation speed", "Stress", "Redstone power", "Time of day", "Elevator floor", "Sign text", "Item names"];
+
+fn display_source(game: &mut Game<'_>, link: [i32; 3], at: [i32; 3], mode: i32) -> Vec<String> {
+    let line = |a: &str, b: String| vec![a.to_string(), b];
+    let stacks = |game: &mut Game<'_>| {
+        inv_slots(game, at, |v| (v.len(), v.iter().flatten().map(|s| (s.item.to_string(), s.count)).collect::<Vec<_>>()))
+    };
+    match mode {
+        1 => display_lines(game, link, at, true),
+        2 => stacks(game).map_or_else(Vec::new, |(_, list)| line("ITEMS", list.iter().map(|s| s.1).sum::<u32>().to_string())),
+        3 => stacks(game).map_or_else(Vec::new, |(slots, list)| {
+            let total: u32 = list.iter().map(|s| s.1).sum();
+            line("FILLED", format!("{}%", total * 100 / (slots.max(1) as u32 * 64)))
+        }),
+        4 => {
+            let speed = game.native_with_mod_block_entity(at, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+            line("SPEED", format!("{} RPM", speed.abs().round()))
+        }
+        5 => {
+            let (load, cap) = game.native_with_mod_block_entity(at, |e| (get_int(&e.nbt, "load", 0), get_int(&e.nbt, "cap", 0))).unwrap_or((0, 0));
+            line("STRESS", format!("{}%", if cap > 0 { i64::from(load) * 100 / i64::from(cap) } else { 0 }))
+        }
+        6 => {
+            let dim = game.dim.id().to_string();
+            line("SIGNAL", game.native_neighbor_signal(&dim, link).to_string())
+        }
+        7 => {
+            let time = (game.world.day_time + 6000).rem_euclid(24000);
+            line("TIME", format!("{:02}:{:02}", time / 1000, time % 1000 * 60 / 1000))
+        }
+        8 => {
+            let (short, long) = game.native_with_mod_block_entity(at, |e| (get_text(&e.nbt, "name"), get_text(&e.nbt, "long"))).unwrap_or_default();
+            line(&short, long)
+        }
+        9 => match game.world.block_entities.get(&(at[0], at[1], at[2])) {
+            Some(horizon_client::containers::BlockEntity::Sign(sign)) => sign.front.lines.to_vec(),
+            _ => Vec::new(),
+        },
+        10 => stacks(game).map_or_else(Vec::new, |(_, list)| list.iter().map(|s| pretty_name(&s.0)).collect()),
+        _ => display_lines(game, link, at, false),
+    }
+}
+
+// ---- the Display Link's screen
+const LINK_PREV: [f32; 4] = [10.0, 34.0, 18.0, 16.0];
+const LINK_NEXT: [f32; 4] = [172.0, 34.0, 18.0, 16.0];
+const LINK_BOX: [f32; 4] = [10.0, 74.0, 180.0, 18.0];
+const LINK_KEY: i32 = 700_000;
+const LINK_BACK: i32 = 7002;
+static LINK_VIEW: Mutex<(i32, String)> = Mutex::new((0, String::new()));
+
+fn link_client(game: &mut Game<'_>) {
+    if !game.remote_menu_type().map_or(false, |m| m == DISPLAY_LINK_BLOCK) {
         return;
     }
-    set_flag(game, pos, "powered", true);
-    let lines = display_lines(game, pos, source, get_int(&entity.nbt, "md", 0) == 1);
-    board_write(game, target, &lines);
+    let Some(pos) = menu_pos(game, &|b| b == DISPLAY_LINK_BLOCK) else { return };
+    let view = game.native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "md", 0), get_text(&e.nbt, "lb")));
+    if let Some(view) = view {
+        *LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
+    }
+}
+
+fn link_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let (ox, oy) = (origin[0], origin[1]);
+    let (mode, label) = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    game.native_fill(batch, [ox, oy, 200.0, 118.0], GOLD_DARK);
+    game.native_fill(batch, [ox + 2.0, oy + 2.0, 196.0, 114.0], 0xFF8B5A4A);
+    centred(game, batch, "Display Link", ox + 100.0, oy + 8.0, 0xFFFFFFFF);
+    centred(game, batch, "Information to show", ox + 100.0, oy + 22.0, 0xFFF3E3B8);
+    for (r, text) in [(LINK_PREV, "<"), (LINK_NEXT, ">")] {
+        game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], BEIGE);
+        centred(game, batch, text, ox + r[0] + r[2] / 2.0, oy + r[1] + 4.0, 0xFF3A2412);
+    }
+    let source = LINK_SOURCES.get(mode as usize).copied().unwrap_or("Automatic");
+    centred(game, batch, source, ox + 100.0, oy + 38.0, 0xFFFFFFFF);
+    game.native_text(batch, "Label (tap to type)", [ox + 10.0, oy + 62.0], 0xFFF3E3B8, false);
+    game.native_fill(batch, [ox + LINK_BOX[0], oy + LINK_BOX[1], LINK_BOX[2], LINK_BOX[3]], 0xFFF8F6E8);
+    game.native_text(batch, &format!("{label}_"), [ox + LINK_BOX[0] + 4.0, oy + LINK_BOX[1] + 5.0], 0xFF3A2412, false);
+    centred(game, batch, "Close the screen when done", ox + 100.0, oy + 100.0, 0xFFD8C0A0);
+}
+
+fn link_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
+    let count = LINK_SOURCES.len() as i32;
+    let mode = get_int(&entity.nbt, "md", 0);
+    let mut label = get_text(&entity.nbt, "lb");
+    match id {
+        7000 => put_int(&mut entity.nbt, "md", (mode + count - 1) % count),
+        7001 => put_int(&mut entity.nbt, "md", (mode + 1) % count),
+        LINK_BACK => {
+            label.pop();
+            put_text(&mut entity.nbt, "lb", &label);
+        }
+        k if k >= LINK_KEY && label.chars().count() < 24 => {
+            if let Some(c) = char::from_u32((k - LINK_KEY) as u32) {
+                label.push(c);
+                put_text(&mut entity.nbt, "lb", &label);
+            }
+        }
+        _ => return,
+    }
+    game.native_block_entity_sync(pos);
 }
 
 // What the link's source says: one line per row of the screen.
@@ -40044,8 +40679,20 @@ fn flush_outbox(game: &mut Game<'_>) {
     }
 }
 
-// The block of kind `block` nearest to the player, within 8 blocks (looked for again every 10 ticks).
+// The block last used: the one an open screen belongs to.
+static OPENED_AT: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+
+// The block of kind `block` the screen belongs to: the one last used, else the nearest within 8 blocks (looked for
+// again every 10 ticks).
 fn menu_pos(game: &mut Game<'_>, is: &dyn Fn(&str) -> bool) -> Option<[i32; 3]> {
+    let opened = *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = opened {
+        let pl = game.native_player()?;
+        let far = (pl.x.floor() as i32 - p[0]).abs().max((pl.y.floor() as i32 - p[1]).abs()).max((pl.z.floor() as i32 - p[2]).abs());
+        if far <= 8 && is(&game.native_block(p)) {
+            return Some(p);
+        }
+    }
     let now = game.ticks as i64;
     {
         let c = MENU_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -40165,6 +40812,7 @@ fn ticker_client(game: &mut Game<'_>) {
     let shown = !PANEL_SIG.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     let pos = if open { menu_pos(game, &|b| b == TICKER_BLOCK) } else { None };
     let Some(pos) = pos else {
+        TICKER_TYPING.store(false, std::sync::atomic::Ordering::Relaxed);
         if shown {
             *PANEL_SIG.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
             PANEL_LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -40206,6 +40854,7 @@ pub fn panel_event(_game: &mut Game<'_>, mod_id: &str, event: &super::native_hoo
     }
     match event {
         NativePanelEvent::Search(text) => {
+            TICKER_TYPING.store(false, std::sync::atomic::Ordering::Relaxed);
             *SEARCH.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
             // forget what was sent so the next tick filters again
             *PANEL_SIG.lock().unwrap_or_else(|e| e.into_inner()) = "#".to_string();
@@ -40221,6 +40870,12 @@ pub fn panel_event(_game: &mut Game<'_>, mod_id: &str, event: &super::native_hoo
 }
 
 // The ticker's own screen: the order so far, who it goes to, and the Request and Clear buttons.
+// the stock keeper's address bar, its button ids for typing, and whether the keyboard is writing into it
+const TICKER_BOX: [f32; 4] = [30.0, 135.0, 128.0, 18.0];
+const TICKER_KEY: i32 = 800_000;
+const TICKER_BACK: i32 = 3101;
+static TICKER_TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const TICKER_BUTTONS: [(i32, &str, f32); 2] = [(300, "Request", 162.0), (301, "Clear", 188.0)];
 
 fn ticker_button(k: usize) -> [f32; 4] {
@@ -40267,8 +40922,20 @@ fn ticker_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
         let w = game.native_text_width(&text);
         game.native_text(batch, &text, [x + 18.0 - w, y + 11.0], 0xFFFFFFFF, true);
     }
-    let first = order.first().map(|(i, _)| pretty_name(i)).unwrap_or_default();
-    game.native_text(batch, &first, [ox + 37.0, oy + 135.0 + 5.0], 0xFF592424, false);
+    let typing = TICKER_TYPING.load(std::sync::atomic::Ordering::Relaxed);
+    let addr = TICKER_ADDR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let tag = if typing {
+        format!("{addr}_")
+    } else if addr.is_empty() {
+        "Type an address".to_string()
+    } else {
+        addr.clone()
+    };
+    game.native_text(batch, &tag, [ox + TICKER_BOX[0] + 7.0, oy + TICKER_BOX[1] + 5.0], 0xFF592424, false);
+    if typing {
+        // over the title, so the keyboard does not hide it
+        typed_above(game, batch, &addr, ox + 128.0, oy + 16.0);
+    }
     for (k, (id, label, _)) in TICKER_BUTTONS.iter().enumerate() {
         let b = ticker_button(k);
         let over = ticker_hit([cursor[0] - ox, cursor[1] - oy]) == Some(*id);
@@ -40302,6 +40969,17 @@ fn ticker_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
             }
         }
         301 => order.clear(),
+        TICKER_KEY..=899_999 | TICKER_BACK => {
+            let mut t = get_text(&entity.nbt, "addr");
+            if id == TICKER_BACK {
+                t.pop();
+            } else if let Some(ch) = char::from_u32((id - TICKER_KEY) as u32).filter(|c| !c.is_control()) {
+                if t.chars().count() < FROG_MAX {
+                    t.push(ch);
+                }
+            }
+            put_text(&mut entity.nbt, "addr", &t);
+        }
         1000..=1799 => {
             let k = ((id - 1000) / 2) as usize;
             let right = (id - 1000) % 2 == 1;
@@ -40937,6 +41615,20 @@ pub fn char_typed(menu: Option<&str>, c: char, canceled: &mut bool) {
         }
         return;
     }
+    if menu == Some(TICKER_BLOCK) && TICKER_TYPING.load(std::sync::atomic::Ordering::Relaxed) {
+        *canceled = true;
+        if !c.is_control() && (c as u32) < 100_000 {
+            queue_button(TICKER_KEY + c as i32);
+        }
+        return;
+    }
+    if menu == Some(DISPLAY_LINK_BLOCK) {
+        *canceled = true;
+        if !c.is_control() && (c as u32) < 100_000 {
+            queue_button(LINK_KEY + c as i32);
+        }
+        return;
+    }
     if menu.map_or(false, port_like) {
         *canceled = true;
         if !c.is_control() && (c as u32) < 100_000 {
@@ -40967,11 +41659,23 @@ pub fn key_pressed(menu: Option<&str>, key: &str, canceled: &mut bool) {
         }
         return;
     }
+    if menu == Some(DISPLAY_LINK_BLOCK) && key == "key.keyboard.backspace" {
+        queue_button(LINK_BACK);
+    }
     if menu == Some(GAUGE_BLOCK) && key != "key.keyboard.escape" {
         *canceled = true;
         match key {
             "key.keyboard.backspace" => queue_button(GAUGE_BACK),
             "key.keyboard.enter" | "key.keyboard.keypad.enter" => queue_button(GAUGE_ENTER),
+            _ => {}
+        }
+        return;
+    }
+    if menu == Some(TICKER_BLOCK) && key != "key.keyboard.escape" && TICKER_TYPING.load(std::sync::atomic::Ordering::Relaxed) {
+        *canceled = true;
+        match key {
+            "key.keyboard.backspace" => queue_button(TICKER_BACK),
+            "key.keyboard.enter" | "key.keyboard.keypad.enter" => TICKER_TYPING.store(false, std::sync::atomic::Ordering::Relaxed),
             _ => {}
         }
         return;
@@ -41529,6 +42233,12 @@ fn gauge_link_click(game: &mut Game<'_>, link: [i32; 3]) -> bool {
 fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) {
     let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
     let adding = held.as_ref().map_or(false, |(i, _)| i == GAUGE_BLOCK);
+    let who = acting_key(game);
+    let moving = GAUGE_MOVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&who);
+    if let Some((from, from_s)) = moving {
+        gauge_move_to(game, pos, from, from_s);
+        return;
+    }
     let Some(s) = gauge_pick(game, pos, present, adding) else { return };
     // "+ Input" was pressed on another panel's screen: this one becomes its ingredient
     let who = acting_key(game);
@@ -41569,7 +42279,7 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
         Some((item, _)) => {
             put_text(&mut e.nbt, &gk("i", s), &item);
             if e.nbt.get(&JavaString::from(gk("a", s).as_str())).is_none() {
-                put_int(&mut e.nbt, &gk("a", s), 1);
+                put_int(&mut e.nbt, &gk("a", s), 0);
             }
         }
     });
@@ -41593,6 +42303,17 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     if let Some(present) = entity.nbt.get(&JavaString::from("ps")).map(|_| gauge_present(&entity.nbt)) {
         gauge_flags(game, pos, present);
     }
+    // due to be sent again: change the outline for one tick, the line above puts it back on the next
+    let now = game.ticks as i64;
+    let resend = {
+        let mut due = GAUGE_RESEND.lock().unwrap_or_else(|e| e.into_inner());
+        let before = due.len();
+        due.retain(|d| !(d.0 == pos && d.1 <= now));
+        due.len() != before
+    };
+    if resend {
+        game.native_set_block_property(pos, "panels", "none");
+    }
     // a new block: its first panel goes in the quarter that was aimed at
     if entity.nbt.get(&JavaString::from("ps")).is_none() {
         let ray = GAUGE_PLACE_RAY.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -41607,6 +42328,16 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         gauge_flags(game, pos, 1 << s);
         game.native_block_entity_sync(pos);
     }
+    let confirms = GAUGE_COMMIT.lock().unwrap_or_else(|e| e.into_inner()).map_or(false, |c| c.0 == pos && c.1 == GD_AMOUNT);
+    if gauge_commit(pos, &mut entity.nbt) {
+        game.native_block_entity_sync(pos);
+        // letting go of a value confirms it and closes the board
+        if confirms {
+            if let Some(uuid) = GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                game.native_close_menu(uuid);
+            }
+        }
+    }
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
     }
@@ -41617,6 +42348,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     let stocked = attached.and_then(|d| packager_store(game, add3(pos, d)));
     let restocker = stocked.is_some();
     let (mut any, mut waiting) = (false, 0i32);
+    let (mut powered, mut asked) = (0i32, false);
     let rsb = if restocker { present as i32 } else { 0 };
     for s in 0..4usize {
         if present >> s & 1 == 0 {
@@ -41628,7 +42360,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
         let net = get_text(&entity.nbt, &gk("nt", s));
         let units = if get_int(&entity.nbt, &gk("u", s), 1) == 1 { 1 } else { 64 };
-        let want = get_int(&entity.nbt, &gk("a", s), 1).max(1) as u32 * units;
+        let want = get_int(&entity.nbt, &gk("a", s), 0).max(0) as u32 * units;
         let have = match stocked {
             Some(store) => inv_slots(game, store, |v| v.iter().flatten().filter(|st| *st.item == *item).map(|st| st.count).sum::<u32>()).unwrap_or(0),
             _ => network_stock(game, pos, &net, &item),
@@ -41641,7 +42373,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         let base = get_int(&entity.nbt, &gk("pb", s), 0).max(0) as u32;
         let age = get_int(&entity.nbt, &gk("pg", s), 0);
         if promised > 0 {
-            let expiry = match get_int(&entity.nbt, &gk("px", s), 0) {
+            let expiry = match get_int(&entity.nbt, &gk("px", s), -1) {
                 0 => 600,
                 m if m < 0 => i32::MAX,
                 m => m * 1200,
@@ -41654,6 +42386,9 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
         let conns = gauge_conns(&entity.nbt, s);
         let paused = gauge_links(&entity.nbt, s).iter().any(|l| prop_on(game, *l, "powered"));
+        if paused {
+            powered |= 1 << s;
+        }
         let mut dest = get_text(&entity.nbt, &gk("d", s));
         // a restocker's goods go to its Packager's address unless the panel names another
         if let (true, true, Some(d)) = (restocker, dest.trim().is_empty(), attached) {
@@ -41721,6 +42456,10 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         ordered = get_int(&entity.nbt, &gk("o", s), 1).max(1) as u32;
                     }
                 }
+                let count = get_int(&entity.nbt, &gk("fc", s), 0);
+                put_int(&mut entity.nbt, &gk("fc", s), count.wrapping_add(1));
+                put_int(&mut entity.nbt, &gk("ok", s), i32::from(ordered > 0));
+                asked = true;
                 if ordered > 0 {
                     if promised == 0 {
                         put_int(&mut entity.nbt, &gk("pb", s), have as i32);
@@ -41731,14 +42470,18 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             }
         }
         put_int(&mut entity.nbt, &gk("pr", s), promised as i32);
-        if have >= want {
+        if want > 0 && have >= want {
             any = true;
         }
         if promised > 0 {
             waiting |= 1 << s;
         }
     }
-    let mut changed = false;
+    let mut changed = asked;
+    if get_int(&entity.nbt, "pw", 0) != powered {
+        put_int(&mut entity.nbt, "pw", powered);
+        changed = true;
+    }
     if get_int(&entity.nbt, "wt", 0) != waiting {
         put_int(&mut entity.nbt, "wt", waiting);
         changed = true;
@@ -41759,73 +42502,548 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 // An empty-handed click on a panel opens it. It shows the panel's item, the amount it keeps (in items, or in stacks of
 // the item), the address its requests go to (typed; Enter or the check saves it) and what it has asked for and not yet
 // got. Every change is a button press to the server, which keeps the panel in the block (so all see it).
-static GAUGE_VIEW: Mutex<(String, i32, i32, String, String, i32)> = Mutex::new((String::new(), 1, 1, String::new(), String::new(), 0));
-// the ingredients of the active panel, as the screen draws them: what each is and how many a craft takes
-static GAUGE_CONNS: Mutex<Vec<(String, i32)>> = Mutex::new(Vec::new());
 const GAUGE_KEY: i32 = 500_000;
 const GAUGE_ENTER: i32 = 5011;
 const GAUGE_BACK: i32 = 5012;
-const GAUGE_UNITS: i32 = 5010;
 const GAUGE_STEPS: [(i32, &str); 6] = [(-64, "-64"), (-16, "-16"), (-1, "-1"), (1, "+1"), (16, "+16"), (64, "+64")];
-// FactoryPanelScreen on Create's own texture: the recipe piece (200 x 96 at u 32, v 0), or the restocker's title and
-// single slot, over FACTORY_GAUGE_BOTTOM (200 x 64 at v 176): address tag, promise expiry, reset and confirm.
-const GAUGE_BOX: [f32; 4] = [23.0, 104.0, 146.0, 18.0];
-const GAUGE_OK: [f32; 4] = [167.0, 135.0, 18.0, 18.0];
-const GAUGE_RESET: [f32; 4] = [145.0, 135.0, 18.0, 18.0];
-const GAUGE_EXPIRY: [f32; 4] = [67.0, 135.0, 18.0, 18.0];
-const GAUGE_MECH: [f32; 4] = [93.0, 137.0, 32.0, 14.0];
-const GAUGE_PLUS: [f32; 4] = [31.0, 67.0, 18.0, 18.0];
-const GAUGE_AMOUNT_DOWN: [f32; 4] = [4.0, 137.0, 11.0, 14.0];
-const GAUGE_UNITS_BOX: [f32; 4] = [16.0, 137.0, 26.0, 14.0];
-const GAUGE_AMOUNT_UP: [f32; 4] = [43.0, 137.0, 11.0, 14.0];
-const GAUGE_OUT_DOWN: [f32; 4] = [153.0, 68.0, 14.0, 14.0];
-const GAUGE_OUT_UP: [f32; 4] = [169.0, 68.0, 14.0, 14.0];
-// the chosen ingredient's - and +, and its Remove
-const GAUGE_REMOVE: [f32; 4] = [44.0, 28.0, 14.0, 14.0];
-fn gauge_conn_button(plus: bool) -> [f32; 4] {
-    [if plus { 27.0 } else { 10.0 }, 28.0, 14.0, 14.0]
+// FactoryPanelScreen, laid out as in the jar: Recipe Settings (or Restocker Settings for a panel on a Packager) over
+// the bottom piece with the address tag, promised packages, promise expiry, reset and save. A scroll wheel is a drag on
+// a touch screen; a left click is a tap.
+#[derive(Clone, Default)]
+struct GaugeView {
+    item: String,
+    amount: i32,
+    units: i32,
+    addr: String,
+    buf: String,
+    promised: i32,
+    output: i32,
+    expiry: i32,
+    restocker: bool,
+    mechanical: bool,
+    craftable: bool,
+    links: bool,
+    conns: Vec<(String, i32)>,
+    pattern: Vec<String>,
 }
-static GAUGE_PICKED: Mutex<usize> = Mutex::new(0);
 
-fn gauge_cell(k: usize) -> [f32; 4] {
-    [67.0 + (k % 3) as f32 * 20.0, 27.0 + (k / 3) as f32 * 20.0, 18.0, 18.0]
+static GAUGE_VIEW: Mutex<Option<GaugeView>> = Mutex::new(None);
+static GAUGE_AT: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+// the drag or tap under way (what, which, where it started), and the finished one waiting for the block
+static GAUGE_DRAG: Mutex<Option<(u8, usize, [f32; 2])>> = Mutex::new(None);
+static GAUGE_COMMIT: Mutex<Option<([i32; 3], u8, usize, i32)>> = Mutex::new(None);
+// "Move this gauge" was pressed: who, and the panel to move
+static GAUGE_MOVE: Mutex<Option<HashMap<String, ([i32; 3], usize)>>> = Mutex::new(None);
+
+const GD_INPUT: u8 = 0;
+const GD_OUTPUT: u8 = 1;
+const GD_EXPIRY: u8 = 2;
+const GD_AMOUNT: u8 = 3;
+
+fn gauge_view() -> GaugeView {
+    GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn gauge_height(v: &GaugeView) -> f32 {
+    if v.restocker { 104.0 } else { 160.0 }
+}
+
+fn gauge_name_box() -> Option<[f32; 4]> {
+    let v = gauge_view();
+    (gauge_mode() == GM_PANEL).then(|| [23.0, gauge_height(&v) - 56.0, 146.0, 18.0])
+}
+
+fn gauge_input_slot(k: usize, restocker: bool) -> [f32; 4] {
+    let (x, y) = if restocker { (88.0, 12.0) } else { (68.0, 28.0) };
+    [x + (k % 3) as f32 * 20.0, y + (k / 3) as f32 * 20.0, 16.0, 16.0]
+}
+
+const GAUGE_OUTPUT: [f32; 4] = [160.0, 48.0, 16.0, 16.0];
+const GAUGE_CRAFT: [f32; 4] = [31.0, 27.0, 18.0, 18.0];
+const GAUGE_PLUS: [f32; 4] = [31.0, 47.0, 18.0, 18.0];
+const GAUGE_RELOCATE: [f32; 4] = [31.0, 67.0, 18.0, 18.0];
+// Which of the gauge's screens is showing: the panel's, the amount board or the item picker. Set as it is opened.
+static GAUGE_MODE: Mutex<u8> = Mutex::new(0);
+const GM_PANEL: u8 = 0;
+const GM_BOARD: u8 = 1;
+const GM_SET_ITEM: u8 = 2;
+// whoever opened the amount board: it closes when a value is let go
+static GAUGE_BOARD_OWNER: Mutex<Option<u128>> = Mutex::new(None);
+// the item picker open: who, its window, the gauge and the panel
+static GAUGE_SET: Mutex<Option<(u128, i32, [i32; 3], usize)>> = Mutex::new(None);
+// gauges whose outline has to be sent again after a panel was broken off: (where, at which tick)
+static GAUGE_RESEND: Mutex<Vec<([i32; 3], i64)>> = Mutex::new(Vec::new());
+
+fn gauge_mode() -> u8 {
+    *GAUGE_MODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn gauge_set_mode(mode: u8) {
+    *GAUGE_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+// FactoryPanelSetItemScreen: the confirm button
+const GAUGE_SET_OK: [f32; 4] = [144.0, 63.0, 18.0, 18.0];
+
+// ValueSettingsScreen for this board (values 0 to 100, a milestone every 10, rows Items and Stacks): the window's corner
+// in the screen, the width of its labels and of its bar.
+const BOARD_X: f32 = 8.0;
+const BOARD_Y: f32 = 30.0;
+const BOARD_LABEL: f32 = 33.0;
+const BOARD_BAR: f32 = 247.0;
+
+// getCoordinateOfValue
+fn gauge_board_x(value: i32) -> f32 {
+    let mut x = BOARD_X + ((value.max(1) - 1) / 10) as f32 * 4.0 + value as f32 * 2.0 + 1.5 + BOARD_LABEL + 18.0;
+    if value % 10 == 0 {
+        x += 2.0;
+    }
+    if value > 0 {
+        x += 4.0;
+    }
+    x
+}
+
+fn gauge_board_y(row: usize) -> f32 {
+    BOARD_Y + (row as f32 + 0.5) * 11.0 - 0.5
+}
+
+// getClosestCoordinate
+fn gauge_board_closest(at: [f32; 2]) -> (usize, i32) {
+    let row = usize::from((at[1] - gauge_board_y(1)).abs() < (at[1] - gauge_board_y(0)).abs());
+    let value = (0..=100).min_by(|a, b| (gauge_board_x(*a) - at[0]).abs().total_cmp(&(gauge_board_x(*b) - at[0]).abs())).unwrap_or(0);
+    (row, value)
+}
+
+// ValueSettingsScreen.renderBrassFrame
+fn gauge_brass_frame(game: &Game<'_>, batch: &mut HudBatch, x: f32, y: f32, w: f32, h: f32) {
+    const V: &str = "create:gui/value_settings";
+    game.native_sprite(batch, V, [65.0, 9.0, 4.0, 4.0], [x, y, 4.0, 4.0]);
+    game.native_sprite(batch, V, [70.0, 9.0, 4.0, 4.0], [x + w - 4.0, y, 4.0, 4.0]);
+    game.native_sprite(batch, V, [65.0, 19.0, 4.0, 4.0], [x, y + h - 4.0, 4.0, 4.0]);
+    game.native_sprite(batch, V, [70.0, 19.0, 4.0, 4.0], [x + w - 4.0, y + h - 4.0, 4.0, 4.0]);
+    game.native_sprite(batch, V, [65.0, 14.0, 3.0, 4.0], [x, y + 4.0, 3.0, h - 8.0]);
+    game.native_sprite(batch, V, [71.0, 14.0, 3.0, 4.0], [x + w - 3.0, y + 4.0, 3.0, h - 8.0]);
+    let mut done = 0.0f32;
+    while done < w - 8.0 {
+        let part = (w - 8.0 - done).min(256.0);
+        game.native_sprite(batch, V, [0.0, 24.0, part, 3.0], [x + 4.0 + done, y, part, 3.0]);
+        game.native_sprite(batch, V, [0.0, 27.0, part, 3.0], [x + 4.0 + done, y + h - 3.0, part, 3.0]);
+        done += part;
+    }
+}
+
+// ValueSettingsScreen.renderWindow
+fn gauge_board_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], v: &GaugeView, drag: bool) {
+    const V: &str = "create:gui/value_settings";
+    let (x, y) = (origin[0] + BOARD_X, origin[1] + BOARD_Y);
+    let width = BOARD_LABEL + 14.0 + BOARD_BAR + 10.0;
+    let outer = [80.0, 9.0, 1.0, 1.0];
+    game.native_sprite(batch, V, outer, [x - 11.0, y - 17.0, width + 13.0, 55.0]);
+    game.native_sprite(batch, V, outer, [x - 10.0, y - 18.0, width + 11.0, 1.0]);
+    game.native_sprite(batch, V, outer, [x - 10.0, y + 38.0, width + 11.0, 1.0]);
+    let middle = x - 11.0 + (width + 13.0) / 2.0;
+    centred(game, batch, "Target Amount in Storage", middle, y - 14.0, 0xFFDDDDDD);
+    centred(game, batch, "Release to confirm", middle, y + 28.0, 0xFFDDDDDD);
+    gauge_brass_frame(game, batch, x + BOARD_LABEL + 14.0, y - 3.0, BOARD_BAR + 8.0, 27.0);
+    game.native_sprite(batch, V, [75.0, 9.0, 1.0, 1.0], [x + BOARD_LABEL + 17.0, y, BOARD_BAR + 2.0, 21.0]);
+    let start = x + BOARD_LABEL + 18.0;
+    for (row, name) in ["Items", "Stacks"].into_iter().enumerate() {
+        let ry = y + row as f32 * 11.0;
+        game.native_sprite(batch, V, [0.0, 31.0, BOARD_LABEL + 8.0, 11.0], [x - 4.0, ry, BOARD_LABEL + 8.0, 11.0]);
+        game.native_sprite(batch, V, [7.0, 0.0, BOARD_BAR, 8.0], [start, ry + 1.0, BOARD_BAR, 8.0]);
+        game.native_text(batch, name, [x, ry + 1.0], 0xFF442000, false);
+        for k in 0..11 {
+            game.native_sprite(batch, V, [0.0, 0.0, 7.0, 8.0], [start + k as f32 * 24.0, ry + 1.0, 7.0, 8.0]);
+        }
+    }
+    gauge_brass_frame(game, batch, x - 7.0, y - 3.0, BOARD_LABEL + 14.0, 27.0);
+    // the cursor, under the finger while it is down
+    let cursor = game.native_cursor();
+    let (row, value) = if drag {
+        gauge_board_closest([cursor[0] - origin[0], cursor[1] - origin[1]])
+    } else {
+        (usize::from(v.units != 1), v.amount.clamp(0, 100))
+    };
+    let text = if value == 0 { "Inactive".to_string() } else { value.to_string() };
+    let w = game.native_text_width(&text).ceil();
+    let cx = (origin[0] + gauge_board_x(value) - w / 2.0).floor();
+    let cy = (origin[1] + gauge_board_y(row)).floor();
+    game.native_sprite(batch, V, [0.0, 9.0, 3.0, 14.0], [cx - 3.0, cy - 7.0, 3.0, 14.0]);
+    game.native_sprite(batch, V, [4.0, 9.0, w.min(56.0), 14.0], [cx, cy - 7.0, w, 14.0]);
+    game.native_sprite(batch, V, [61.0, 9.0, 3.0, 14.0], [cx + w, cy - 7.0, 3.0, 14.0]);
+    game.native_text(batch, &text, [cx, cy - 3.0], 0xFF442000, false);
+}
+
+// FactoryPanelSetItemScreen
+fn gauge_set_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let [ox, oy] = origin;
+    game.native_sprite(batch, "create:gui/requester", [16.0, 160.0, 184.0, 88.0], [ox - 5.0, oy, 184.0, 88.0]);
+    game.native_sprite(batch, "create:gui/player_inventory", [0.0, 0.0, 176.0, 108.0], [ox + 5.0, oy + 94.0, 176.0, 108.0]);
+    game.native_text(batch, "Inventory", [ox + 13.0, oy + 100.0], 0xFF404040, false);
+    centred(game, batch, "Place Item to Monitor", ox + 87.0, oy + 4.0, 0xFF3D3C48);
+    game.native_item(batch, GAUGE_BLOCK, [ox + 180.0, oy + 48.0], 48.0);
+    let cursor = game.native_cursor();
+    let over = inside([cursor[0] - ox, cursor[1] - oy], GAUGE_SET_OK);
+    gauge_button(game, batch, origin, GAUGE_SET_OK, [0.0, 16.0], over);
+}
+
+fn gauge_player(game: &Game<'_>) -> Option<u128> {
+    game.native_acting_player().or_else(|| game.native_host_player()).map(|p| p.uuid)
+}
+
+// An empty panel tapped with an empty hand: the item picker (one ghost slot over the inventory).
+fn gauge_set_open(game: &mut Game<'_>, pos: [i32; 3], s: usize) -> bool {
+    let Some(uuid) = gauge_player(game) else { return false };
+    game.native_with_mod_block_entity(pos, |e| put_int(&mut e.nbt, "ap", s as i32));
+    game.native_block_entity_sync(pos);
+    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    gauge_set_mode(GM_SET_ITEM);
+    let title = horizon_client::text::Text::literal("Factory Gauge");
+    let Some(window) = open_item_menu_logged(game, uuid, GAUGE_BLOCK, title, vec![None], vec![0], Vec::new()) else {
+        gauge_set_mode(GM_PANEL);
+        return false;
+    };
+    *GAUGE_SET.lock().unwrap_or_else(|e| e.into_inner()) = Some((uuid, window, pos, s));
+    true
+}
+
+fn gauge_set_clicked(game: &mut Game<'_>, uuid: u128, window: i32, button: i32, mode: i32) -> bool {
+    let open = *GAUGE_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((who, at_window, pos, s)) = open else { return false };
+    if who != uuid || at_window != window || gauge_mode() != GM_SET_ITEM {
+        return false;
+    }
+    if mode == -1 {
+        if button == GAUGE_ENTER {
+            *GAUGE_SET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            game.native_close_menu(uuid);
+        }
+        return true;
+    }
+    if game.native_block(pos) != GAUGE_BLOCK {
+        return true;
+    }
+    let item = game.native_menu_items(uuid).first().and_then(|i| i.as_ref().map(|i| i.item.to_string())).unwrap_or_default();
+    game.native_with_mod_block_entity(pos, |e| {
+        put_text(&mut e.nbt, &gk("i", s), &item);
+        if e.nbt.get(&JavaString::from(gk("a", s).as_str())).is_none() {
+            put_int(&mut e.nbt, &gk("a", s), 0);
+        }
+    });
+    game.native_block_entity_sync(pos);
+    true
+}
+
+// Holding a panel that monitors something, with an empty hand, opens the amount board (Java: holding the use button on
+// its filter slot; a long press on a touch screen is an attack, so that is the hold here).
+fn gauge_hold(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    if game.held().is_some() {
+        return;
+    }
+    let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
+    let Some(s) = gauge_panel_aimed(game, pos, present) else { return };
+    let item = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, &gk("i", s))).unwrap_or_default();
+    if item.is_empty() {
+        return;
+    }
+    let Some(uuid) = gauge_player(game) else { return };
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return;
+    }
+    game.native_with_mod_block_entity(pos, |e| put_int(&mut e.nbt, "ap", s as i32));
+    game.native_block_entity_sync(pos);
+    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    *GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(uuid);
+    gauge_set_mode(GM_BOARD);
+    let title = horizon_client::text::Text::literal("Factory Gauge");
+    if open_item_menu_logged(game, uuid, GAUGE_BLOCK, title, vec![None], Vec::new(), Vec::new()).is_none() {
+        gauge_set_mode(GM_PANEL);
+    }
+}
+
+// The panel a ray hits first, taking each as the box it is (a click on its side counts for it, not the one behind).
+fn gauge_panel_aimed(game: &Game<'_>, pos: [i32; 3], present: u32) -> Option<usize> {
+    let (o, d) = game.aim()?;
+    let mut best: Option<(f64, usize)> = None;
+    for (s, slot) in gauge_slots(game, pos).iter().enumerate() {
+        if present >> s & 1 == 0 {
+            continue;
+        }
+        let a = axis_of(slot.normal);
+        let (mut near, mut far) = (0.0f64, f64::MAX);
+        let mut hit = true;
+        for k in 0..3 {
+            let half = if k == a { 0.094 } else { 0.25 };
+            let (lo, hi) = (slot.center[k] - half, slot.center[k] + half);
+            if d[k].abs() < 1e-9 {
+                hit &= o[k] >= lo && o[k] <= hi;
+                continue;
+            }
+            let (t0, t1) = ((lo - o[k]) / d[k], (hi - o[k]) / d[k]);
+            near = near.max(t0.min(t1));
+            far = far.min(t0.max(t1));
+        }
+        if hit && near <= far && best.map_or(true, |b| near < b.0) {
+            best = Some((near, s));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+// "Move this gauge", then a click on a block: the panel goes to the spot aimed at, onto the same kind of surface.
+fn gauge_moving(game: &Game<'_>) -> bool {
+    let who = acting_key(game);
+    GAUGE_MOVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.contains_key(&who))
+}
+
+fn gauge_move_spot(game: &mut Game<'_>, pos: [i32; 3]) {
+    let who = acting_key(game);
+    let moving = GAUGE_MOVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&who);
+    let Some((from, from_s)) = moving else { return };
+    if game.native_block(from) != GAUGE_BLOCK {
+        say(game, "Gauge relocation aborted");
+        return;
+    }
+    let normal = gauge_orient(game, from).2;
+    if aim_face_hit(game, pos).map(|h| h.0) != Some(normal) {
+        say(game, "Blocks must have the same orientation");
+        return;
+    }
+    let to = add3(pos, normal);
+    let there = game.native_block(to).to_string();
+    if there == GAUGE_BLOCK {
+        gauge_move_to(game, to, from, from_s);
+        return;
+    }
+    if !is_air_name(&there) {
+        say(game, "Gauge relocation aborted");
+        return;
+    }
+    if !near(from, to, 24.0) {
+        say(game, "Blocks are too far away from each other");
+        return;
+    }
+    let Some((o, d)) = game.aim() else { return };
+    let dim = game.dim.id().to_string();
+    let state = game.world.block(from[0], from[1], from[2]);
+    if !game.native_set_block(&dim, to, state, 3) {
+        say(game, "Gauge relocation aborted");
+        return;
+    }
+    game.native_with_mod_block_entity(to, |e| put_int(&mut e.nbt, "ps", 0));
+    let to_s = gauge_quarter_hit(game, to, o, d).unwrap_or(from_s);
+    gauge_move(game, from, from_s, to, to_s);
+    say(game, "Gauge moved to new position");
+}
+
+// link icon, packages, expiry, reset, save: along the bottom of a window `h` high
+fn gauge_bottom(h: f32) -> [[f32; 4]; 5] {
+    [[9.0, h - 24.0, 16.0, 16.0], [68.0, h - 24.0, 16.0, 16.0], [97.0, h - 24.0, 28.0, 16.0], [145.0, h - 25.0, 18.0, 18.0], [167.0, h - 25.0, 18.0, 18.0]]
+}
+
+// What a drag from `from` to `to` scrolls: up or right is more, down or left is less.
+fn gauge_scrolled(from: [f32; 2], to: [f32; 2]) -> i32 {
+    let (right, up) = (to[0] - from[0], from[1] - to[1]);
+    ((if right.abs() > up.abs() { right } else { up }) / 4.0) as i32
 }
 
 fn gauge_hit(at: [f32; 2]) -> Option<i32> {
-    let inside = |r: [f32; 4]| at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3];
-    let restocker = GAUGE_EXTRA.lock().unwrap_or_else(|e| e.into_inner()).2;
-    for (r, id) in [(GAUGE_OK, GAUGE_ENTER), (GAUGE_RESET, 5014), (GAUGE_EXPIRY, 5015), (GAUGE_AMOUNT_DOWN, 5003), (GAUGE_AMOUNT_UP, 5004), (GAUGE_UNITS_BOX, GAUGE_UNITS)] {
-        if inside(r) {
-            return Some(id);
-        }
+    let v = gauge_view();
+    match gauge_mode() {
+        GM_BOARD => return None,
+        GM_SET_ITEM => return inside(at, GAUGE_SET_OK).then_some(GAUGE_ENTER),
+        _ => {}
     }
-    if restocker {
+    let [link, packages, _, reset, ok] = gauge_bottom(gauge_height(&v));
+    if inside(at, ok) {
+        return Some(GAUGE_ENTER);
+    }
+    if inside(at, reset) {
+        return Some(5014);
+    }
+    if inside(at, packages) {
+        return Some(5020);
+    }
+    if v.links && inside(at, link) {
+        return Some(5021);
+    }
+    if v.restocker {
         return None;
     }
-    for (r, id) in [(GAUGE_MECH, 5018), (GAUGE_PLUS, 5013), (GAUGE_OUT_DOWN, 5016), (GAUGE_OUT_UP, 5017)] {
-        if inside(r) {
-            return Some(id);
-        }
+    if inside(at, GAUGE_PLUS) {
+        return Some(5013);
     }
-    let count = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).len();
-    if count > 0 {
-        let picked = (*GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner())).min(count - 1) as i32;
-        if inside(gauge_conn_button(false)) {
-            return Some(6000 + picked * 2);
-        }
-        if inside(gauge_conn_button(true)) {
-            return Some(6001 + picked * 2);
-        }
-        if inside(GAUGE_REMOVE) {
-            return Some(6200 + picked);
-        }
+    if inside(at, GAUGE_RELOCATE) {
+        return Some(5019);
     }
-    None
+    (v.craftable && inside(at, GAUGE_CRAFT)).then_some(5018)
 }
-// expected output, promise expiry, restocker, Mechanical Crafting
-static GAUGE_EXTRA: Mutex<(i32, i32, bool, bool)> = Mutex::new((1, 0, false, false));
-// the 3x3 the crafters get, while Mechanical Crafting is on
-static GAUGE_PATTERN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn gauge_press_at(screen: &NativeScreenView<'_>) {
+    let at = local(screen);
+    let v = gauge_view();
+    let mut found = None;
+    if gauge_mode() == GM_BOARD {
+        found = Some((GD_AMOUNT, 0));
+    } else if gauge_mode() == GM_PANEL {
+        if inside(at, gauge_bottom(gauge_height(&v))[2]) {
+            found = Some((GD_EXPIRY, 0));
+        }
+        if !v.restocker && !v.mechanical {
+            if let Some(k) = (0..v.conns.len().min(9)).find(|k| inside(at, gauge_input_slot(*k, false))) {
+                found = Some((GD_INPUT, k));
+            }
+            if inside(at, GAUGE_OUTPUT) {
+                found = Some((GD_OUTPUT, 0));
+            }
+        }
+    }
+    *GAUGE_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = found.map(|(what, k)| (what, k, at));
+}
+
+fn gauge_release(screen: &NativeScreenView<'_>) {
+    let Some((what, k, from)) = GAUGE_DRAG.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let at = local(screen);
+    // the board takes its row and value from where the finger is let go
+    let (k, value) = if what == GD_AMOUNT { gauge_board_closest(at) } else { (k, gauge_scrolled(from, at)) };
+    let pos = *GAUGE_AT.lock().unwrap_or_else(|e| e.into_inner());
+    // an input let go where it was pressed is a click: it disconnects
+    if let Some(pos) = pos.filter(|_| value != 0 || what == GD_AMOUNT || what == GD_INPUT) {
+        *GAUGE_COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, what, k, value));
+    }
+}
+
+// The finished drag, taken by its block.
+fn gauge_commit(pos: [i32; 3], nbt: &mut Compound) -> bool {
+    let mut slot = GAUGE_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((key, what, k, value)) = *slot else { return false };
+    if key != pos {
+        return false;
+    }
+    *slot = None;
+    let a = get_int(nbt, "ap", 0).clamp(0, 3) as usize;
+    match what {
+        GD_INPUT => {
+            let mut v = gauge_conns(nbt, a);
+            if k >= v.len() {
+                return false;
+            }
+            if value == 0 {
+                v.remove(k);
+            } else {
+                v[k].2 = v[k].2.saturating_add(value).clamp(1, 64);
+            }
+            gauge_set_conns(nbt, a, &v);
+        }
+        GD_OUTPUT => {
+            let now = get_int(nbt, &gk("o", a), 1);
+            put_int(nbt, &gk("o", a), now.saturating_add(value).clamp(1, 64));
+        }
+        GD_EXPIRY => {
+            let now = get_int(nbt, &gk("px", a), -1);
+            put_int(nbt, &gk("px", a), now.saturating_add(value).clamp(-1, 30));
+        }
+        _ => {
+            put_int(nbt, &gk("a", a), value.clamp(0, 100));
+            put_int(nbt, &gk("u", a), i32::from(k == 0));
+        }
+    }
+    true
+}
+
+// FactoryPanelScreen's relocation: panel `from_s` of `from` goes to the empty quarter `to_s` of `to`, keeping its
+// settings and every connection to and from it.
+fn gauge_move(game: &mut Game<'_>, from: [i32; 3], from_s: usize, to: [i32; 3], to_s: usize) {
+    const KEYS: [&str; 15] = ["i", "d", "cn", "lk", "nt", "a", "u", "o", "pr", "pb", "pg", "pt", "px", "mc", "hv"];
+    let taken = game.native_with_mod_block_entity(from, |e| {
+        let values: Vec<Option<Tag>> = KEYS.iter().map(|k| e.nbt.get(&JavaString::from(gk(k, from_s).as_str())).cloned()).collect();
+        for k in KEYS {
+            e.nbt.remove(&JavaString::from(gk(k, from_s).as_str()));
+        }
+        let left = gauge_present(&e.nbt) & !(1 << from_s);
+        put_int(&mut e.nbt, "ps", left as i32);
+        (values, left)
+    });
+    let Some((values, mut left)) = taken else { return };
+    let now = game.native_with_mod_block_entity(to, |e| {
+        for (k, value) in KEYS.iter().zip(values) {
+            let key = JavaString::from(gk(k, to_s).as_str());
+            match value {
+                Some(v) => {
+                    e.nbt.insert(key, v);
+                }
+                None => {
+                    e.nbt.remove(&key);
+                }
+            }
+        }
+        let present = gauge_present(&e.nbt) | 1 << to_s;
+        put_int(&mut e.nbt, "ps", present as i32);
+        present
+    });
+    let Some(present) = now else { return };
+    if from == to {
+        left = present;
+    }
+    gauge_flags(game, to, present);
+    let dim = game.dim.id().to_string();
+    let mut all: Vec<[i32; 3]> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|g| g.0 == dim).map(|g| g.1).collect();
+    for p in [from, to] {
+        if !all.contains(&p) {
+            all.push(p);
+        }
+    }
+    for at in all {
+        if game.native_block(at) != GAUGE_BLOCK {
+            continue;
+        }
+        game.native_with_mod_block_entity(at, |e| {
+            for other in 0..4 {
+                let mut v = gauge_conns(&e.nbt, other);
+                let mut changed = false;
+                for c in v.iter_mut() {
+                    if c.0 == from && c.1 == from_s {
+                        (c.0, c.1, changed) = (to, to_s, true);
+                    }
+                }
+                if changed {
+                    gauge_set_conns(&mut e.nbt, other, &v);
+                }
+            }
+        });
+        game.native_block_entity_sync(at);
+    }
+    if left == 0 {
+        game.native_set_block(&dim, from, BlockStateId(0), 3);
+    } else {
+        gauge_flags(game, from, left);
+        game.native_block_entity_sync(from);
+    }
+}
+
+// The click that ends "Move this gauge".
+fn gauge_move_to(game: &mut Game<'_>, pos: [i32; 3], from: [i32; 3], from_s: usize) {
+    let aimed = game.aim().and_then(|(o, d)| gauge_quarter_hit(game, pos, o, d));
+    let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
+    let Some(to_s) = aimed.filter(|s| present >> s & 1 == 0) else {
+        say(game, "Gauge relocation aborted");
+        return;
+    };
+    let (a, b) = (gauge_orient(game, from), gauge_orient(game, pos));
+    if game.native_block(from) != GAUGE_BLOCK || (a.0, a.1) != (b.0, b.1) {
+        say(game, "Blocks must have the same orientation");
+        return;
+    }
+    if !near(from, pos, 24.0) {
+        say(game, "Blocks are too far away from each other");
+        return;
+    }
+    gauge_move(game, from, from_s, pos, to_s);
+    say(game, "Gauge moved to new position");
+}
+
 static GAUGE_WANT: Mutex<Option<HashMap<String, ([i32; 3], usize)>>> = Mutex::new(None);
 
 // The panel a click means: the quarter aimed at, else (a finger does not always land in it) the nearest one there is.
@@ -41855,179 +43073,271 @@ fn typed_above(game: &Game<'_>, batch: &mut HudBatch, buf: &str, centre: f32, to
     centred(game, batch, &text, centre, top - 12.0, 0xFFFFFFFF);
 }
 
+// a count as an item slot shows it, at its bottom right
+fn gauge_count(game: &Game<'_>, batch: &mut HudBatch, text: &str, slot: [f32; 2]) {
+    let w = game.native_text_width(text);
+    game.native_text(batch, text, [slot[0] + 17.0 - w, slot[1] + 9.0], 0xFFFFFFFF, true);
+}
+
+fn gauge_button(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], r: [f32; 4], icon: [f32; 2], over: bool) {
+    let at = [origin[0] + r[0], origin[1] + r[1]];
+    game.native_sprite(batch, "create:gui/widgets", [if over { 18.0 } else { 0.0 }, 0.0, 18.0, 18.0], [at[0], at[1], 18.0, 18.0]);
+    game.native_sprite(batch, "create:gui/icons", [icon[0], icon[1], 16.0, 16.0], [at[0] + 1.0, at[1] + 1.0, 16.0, 16.0]);
+}
+
 fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    const SHEET: &str = "create:gui/factory_gauge";
+    const HEADER: u32 = 0xFF5391E1;
+    const WHITE: u32 = 0xFFFFFFFF;
+    const GRAY: u32 = 0xFFAAAAAA;
+    const DARK: u32 = 0xFF777777;
+    const TITLE: u32 = 0xFF3D3C48;
     let (ox, oy) = (origin[0], origin[1]);
     let cursor = game.native_cursor();
     let at = [cursor[0] - ox, cursor[1] - oy];
-    let (item, amount, units, addr, buf, promised) = GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (output, expiry, restocker, mechanical) = *GAUGE_EXTRA.lock().unwrap_or_else(|e| e.into_inner());
-    let fg = "create:gui/factory_gauge";
-    let spot = |r: [f32; 4]| [ox + r[0], oy + r[1], r[2], r[3]];
-    if restocker {
-        game.native_sprite(batch, fg, [32.0, 0.0, 200.0, 56.0], [ox, oy, 200.0, 56.0]);
-        game.native_sprite(batch, fg, [32.0, 112.0, 200.0, 40.0], [ox, oy + 56.0, 200.0, 40.0]);
-    } else {
-        game.native_sprite(batch, fg, [32.0, 0.0, 200.0, 96.0], [ox, oy, 200.0, 96.0]);
-    }
-    game.native_sprite(batch, fg, [32.0, 176.0, 200.0, 64.0], [ox, oy + 96.0, 200.0, 64.0]);
-    let title = if item.is_empty() { "Factory Gauge".to_string() } else { pretty_name(&item) };
-    centred(game, batch, &title, ox + 96.0, oy + 4.0, 0xFFFFFFFF);
-    let button = |batch: &mut HudBatch, r: [f32; 4], text: &str, lit: bool| {
-        game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], GOLD_DARK);
-        game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], if lit { 0xFFD8BC83 } else { BEIGE });
-        let w = game.native_text_width(text);
-        game.native_text(batch, text, [ox + r[0] + (r[2] - w) / 2.0, oy + r[1] + (r[3] - 8.0) / 2.0], 0xFF3A2412, false);
-    };
-    if restocker {
-        if !item.is_empty() {
-            game.native_item(batch, &item, [ox + 88.0, oy + 68.0], 16.0);
+    let v = gauge_view();
+    let drag = *GAUGE_DRAG.lock().unwrap_or_else(|e| e.into_inner());
+    let dragged = |what: u8, k: usize| drag.filter(|d| d.0 == what && d.1 == k).map(|d| gauge_scrolled(d.2, at));
+    let mut tip: Vec<(String, u32)> = Vec::new();
+    let line = |tip: &mut Vec<(String, u32)>, text: &str, color: u32| tip.push((text.to_string(), color));
+
+    match gauge_mode() {
+        GM_BOARD => {
+            gauge_board_draw(game, batch, origin, &v, drag.map_or(false, |d| d.0 == GD_AMOUNT));
+            return;
         }
-        centred(game, batch, "Restocker", ox + 96.0, oy + 28.0, 0xFFF3E3B8);
+        GM_SET_ITEM => {
+            gauge_set_draw(game, batch, origin);
+            return;
+        }
+        _ => {}
+    }
+
+    let h = gauge_height(&v);
+    let [link, packages, expiry, reset, ok] = gauge_bottom(h);
+    if v.restocker {
+        game.native_sprite(batch, SHEET, [32.0, 0.0, 192.0, 96.0], [ox, oy - 16.0, 192.0, 96.0]);
+        game.native_sprite(batch, SHEET, [32.0, 112.0, 192.0, 40.0], [ox, oy, 192.0, 40.0]);
     } else {
-        let conns = GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let picked = (*GAUGE_PICKED.lock().unwrap_or_else(|e| e.into_inner())).min(conns.len().saturating_sub(1));
-        let pattern = GAUGE_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        game.native_sprite(batch, SHEET, [32.0, 0.0, 192.0, 96.0], [ox, oy, 192.0, 96.0]);
+    }
+    game.native_sprite(batch, SHEET, [32.0, 176.0, 200.0, 64.0], [ox, oy + h - 64.0, 200.0, 64.0]);
+    let title = if v.restocker { "Restocker Settings" } else { "Recipe Settings" };
+    centred(game, batch, title, ox + 97.0, oy + if v.restocker { -12.0 } else { 4.0 }, TITLE);
+
+    // the big gauge at the side, with the monitored item on it
+    let down = if v.restocker { 0.0 } else { 60.0 };
+    game.native_item(batch, GAUGE_BLOCK, [ox + 195.0, oy + 55.0 + down], 64.0);
+    if !v.item.is_empty() {
+        game.native_item(batch, &v.item, [ox + 214.0, oy + 68.0 + down], 26.0);
+    }
+
+    // the ingredients
+    let name = if v.item.is_empty() { "Empty panel".to_string() } else { pretty_name(&v.item) };
+    if v.restocker {
+        let r = gauge_input_slot(0, true);
+        if !v.item.is_empty() {
+            game.native_item(batch, &v.item, [ox + r[0], oy + r[1]], 16.0);
+        }
+        if inside(at, r) {
+            tip.push((format!("Sending {name}"), HEADER));
+            line(&mut tip, "whenever local stock level", GRAY);
+            line(&mut tip, "is below the target amount", GRAY);
+        }
+    } else if v.mechanical {
         for k in 0..9 {
-            let r = gauge_cell(k);
-            if mechanical {
-                if let Some(cell) = pattern.get(k).filter(|c| !c.is_empty()) {
-                    game.native_item(batch, cell, [ox + r[0] + 1.0, oy + r[1] + 1.0], 16.0);
-                }
-                continue;
+            let r = gauge_input_slot(k, false);
+            if let Some(cell) = v.pattern.get(k).filter(|c| !c.is_empty()) {
+                game.native_item(batch, cell, [ox + r[0], oy + r[1]], 16.0);
             }
-            if let Some((input, count)) = conns.get(k) {
-                if k == picked {
-                    game.native_fill(batch, spot(r), 0x60FFFFFF);
-                }
-                if !input.is_empty() {
-                    game.native_item(batch, input, [ox + r[0] + 1.0, oy + r[1] + 1.0], 16.0);
-                }
-                game.native_text(batch, &count.to_string(), [ox + r[0] + 10.0, oy + r[1] + 10.0], 0xFFFFFFFF, true);
+            if inside(at, r) {
+                line(&mut tip, "Packaged Ingredients", HEADER);
+                line(&mut tip, "Unpackage into connected", GRAY);
+                line(&mut tip, "mechanical crafters (3x3)", GRAY);
             }
         }
-        if !item.is_empty() {
-            game.native_item(batch, &item, [ox + 160.0, oy + 48.0], 16.0);
-        }
-        game.native_text(batch, &output.to_string(), [ox + 171.0, oy + 57.0], 0xFFFFFFFF, true);
-        button(batch, GAUGE_OUT_DOWN, "-", gauge_hit(at) == Some(5016));
-        button(batch, GAUGE_OUT_UP, "+", gauge_hit(at) == Some(5017));
-        if !conns.is_empty() && !mechanical {
-            button(batch, gauge_conn_button(false), "-", false);
-            button(batch, gauge_conn_button(true), "+", false);
-            button(batch, GAUGE_REMOVE, "x", false);
-        }
-        if mechanical && pattern.is_empty() {
-            centred(game, batch, "No recipe", ox + 96.0, oy + 86.0, 0xFFFF8A80);
-        }
-        button(batch, GAUGE_MECH, "Mech", mechanical);
-    }
-    // bottom: the address tag, the target amount, the promise expiry
-    let tag = if !buf.is_empty() {
-        format!("{buf}_")
-    } else if addr.is_empty() {
-        "Type an address".to_string()
     } else {
-        addr.clone()
-    };
-    typed_above(game, batch, &buf, ox + 96.0, oy);
-    if !restocker && GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        centred(game, batch, "+ then close, then tap the ingredient gauge", ox + 96.0, oy + 89.0, 0xFFF3E3B8);
+        for (k, (input, count)) in v.conns.iter().take(9).enumerate() {
+            let r = gauge_input_slot(k, false);
+            let count = (*count + dragged(GD_INPUT, k).unwrap_or(0)).clamp(1, 64);
+            if !input.is_empty() {
+                game.native_item(batch, input, [ox + r[0], oy + r[1]], 16.0);
+                gauge_count(game, batch, &count.to_string(), [ox + r[0], oy + r[1]]);
+            }
+            if dragged(GD_INPUT, k).is_some() || (drag.is_none() && inside(at, r)) {
+                if input.is_empty() {
+                    line(&mut tip, "Empty panel", HEADER);
+                } else {
+                    tip.push((format!("Send {} x{count}", pretty_name(input)), HEADER));
+                    line(&mut tip, "Drag to change amount", GRAY);
+                }
+                line(&mut tip, "Tap to disconnect", DARK);
+            }
+        }
+        if v.conns.is_empty() && inside(at, [68.0, 28.0, 60.0, 60.0]) {
+            line(&mut tip, "Recipe ingredients", HEADER);
+            line(&mut tip, "Ingredients can be added by", GRAY);
+            line(&mut tip, "connecting other factory gauges", GRAY);
+        }
     }
-    game.native_text(batch, &tag, [ox + GAUGE_BOX[0] + 14.0, oy + GAUGE_BOX[1] + 5.0], if buf.is_empty() && addr.is_empty() { 0xFF9A8F78 } else { 0xFF3A2412 }, false);
-    button(batch, GAUGE_AMOUNT_DOWN, "-", gauge_hit(at) == Some(5003));
-    button(batch, GAUGE_AMOUNT_UP, "+", gauge_hit(at) == Some(5004));
-    let target = if units == 1 { amount.to_string() } else { format!("{amount}s") };
-    button(batch, GAUGE_UNITS_BOX, &target, gauge_hit(at) == Some(GAUGE_UNITS));
-    let expires = match expiry {
+
+    // what one craft gives
+    if !v.restocker {
+        let count = (v.output + dragged(GD_OUTPUT, 0).unwrap_or(0)).clamp(1, 64);
+        let spot = [ox + GAUGE_OUTPUT[0], oy + GAUGE_OUTPUT[1]];
+        if !v.item.is_empty() {
+            game.native_item(batch, &v.item, spot, 16.0);
+            gauge_count(game, batch, &count.to_string(), spot);
+        }
+        if dragged(GD_OUTPUT, 0).is_some() || (drag.is_none() && inside(at, [159.0, 47.0, 18.0, 18.0])) {
+            tip.push((format!("Expecting {name} x{count}"), HEADER));
+            line(&mut tip, "The amount of output returning", GRAY);
+            line(&mut tip, "after each successful request", GRAY);
+            if !v.mechanical {
+                line(&mut tip, "Drag to change", DARK);
+            }
+        }
+        gauge_button(game, batch, origin, GAUGE_PLUS, [0.0, 0.0], inside(at, GAUGE_PLUS));
+        gauge_button(game, batch, origin, GAUGE_RELOCATE, [64.0, 192.0], inside(at, GAUGE_RELOCATE));
+        if inside(at, GAUGE_PLUS) {
+            line(&mut tip, "Add new connection", WHITE);
+        }
+        if inside(at, GAUGE_RELOCATE) {
+            line(&mut tip, "Move this gauge", WHITE);
+        }
+        if v.craftable {
+            gauge_button(game, batch, origin, GAUGE_CRAFT, [32.0, 0.0], v.mechanical || inside(at, GAUGE_CRAFT));
+            if inside(at, GAUGE_CRAFT) {
+                line(&mut tip, "Use Mechanical Crafting", WHITE);
+            }
+        }
+    }
+
+    // the address on its tag
+    let typing = !v.buf.is_empty() && v.buf != v.addr;
+    let tag = if typing { format!("{}_", v.buf) } else { v.addr.clone() };
+    game.native_text(batch, &tag, [ox + 36.0, oy + h - 51.0], 0xFF555555, false);
+    if inside(at, [23.0, h - 56.0, 146.0, 18.0]) {
+        let (idle, given, one, two) = if v.restocker {
+            ("Send items to...", "Sending to", "Enter the address that will", "cause packages to arrive here.")
+        } else {
+            ("Send inputs to...", "Sending inputs to", "Enter the address where", "this recipe is crafted.")
+        };
+        if v.addr.is_empty() {
+            line(&mut tip, idle, HEADER);
+            line(&mut tip, one, GRAY);
+            line(&mut tip, two, GRAY);
+            line(&mut tip, "Tap to type", DARK);
+        } else {
+            line(&mut tip, given, HEADER);
+            line(&mut tip, &v.addr, GRAY);
+        }
+    }
+    typed_above(game, batch, if typing { &v.buf } else { "" }, ox + 96.0, oy + h - 64.0);
+
+    if v.links {
+        game.native_item(batch, "create:redstone_link", [ox + link[0], oy + link[1]], 16.0);
+        if inside(at, link) {
+            line(&mut tip, "Gauge has connected links", HEADER);
+            line(&mut tip, "Tap to disconnect", DARK);
+        }
+    }
+
+    // the packages on their way
+    game.native_item(batch, PACKAGE_ITEM, [ox + packages[0], oy + packages[1]], 16.0);
+    gauge_count(game, batch, &v.promised.to_string(), [ox + packages[0], oy + packages[1]]);
+    if inside(at, packages) {
+        if v.promised == 0 {
+            line(&mut tip, "No open promises", HEADER);
+            line(&mut tip, if v.restocker { "When items are sent, a promise" } else { "When inputs are sent, a promise" }, GRAY);
+            line(&mut tip, if v.restocker { "is held until they arrive." } else { "is held until outputs arrive." }, GRAY);
+            line(&mut tip, "This prevents over-sending.", GRAY);
+        } else {
+            line(&mut tip, "Promised items", HEADER);
+            tip.push((format!("{name} x{}", v.promised), WHITE));
+            line(&mut tip, "Tap to reset", DARK);
+        }
+    }
+
+    let minutes = (v.expiry + dragged(GD_EXPIRY, 0).unwrap_or(0)).clamp(-1, 30);
+    let expires = match minutes {
+        -1 => " /".to_string(),
         0 => "30s".to_string(),
-        m if m < 0 => "--".to_string(),
         m => format!("{m}m"),
     };
-    let w = game.native_text_width(&expires);
-    game.native_text(batch, &expires, [ox + GAUGE_EXPIRY[0] + 9.0 - w / 2.0, oy + GAUGE_EXPIRY[1] + 5.0], 0xFFFFFFFF, true);
-    button(batch, GAUGE_RESET, "x", gauge_hit(at) == Some(5014));
-    if gauge_hit(at) == Some(GAUGE_ENTER) {
-        game.native_fill(batch, spot(GAUGE_OK), 0x40FFFFFF);
+    game.native_text(batch, &expires, [ox + expiry[0] + 3.0, oy + expiry[1] + 4.0], 0xFFEEEEEE, true);
+    if dragged(GD_EXPIRY, 0).is_some() || (drag.is_none() && inside(at, expiry)) {
+        line(&mut tip, if minutes < 0 { "Promises do not expire" } else { "Promises expire after" }, HEADER);
+        line(&mut tip, "Drag to change", DARK);
     }
-    if promised > 0 {
-        centred(game, batch, &format!("Promised: {promised}"), ox + 96.0, oy + 124.0, 0xFFF3E3B8);
+
+    gauge_button(game, batch, origin, reset, [16.0, 0.0], inside(at, reset));
+    gauge_button(game, batch, origin, ok, [0.0, 16.0], inside(at, ok));
+    if inside(at, reset) {
+        line(&mut tip, "Reset all settings", WHITE);
+    }
+    if inside(at, ok) {
+        line(&mut tip, "Save and close", WHITE);
+    }
+    if !tip.is_empty() {
+        // below the window while dragging, so the number stays in view
+        let y = if drag.is_some() { oy + h + 8.0 } else { cursor[1] };
+        switch_tooltip(game, batch, &tip, [cursor[0], y]);
     }
 }
 
 // On the client while the screen is open: the active panel, as the block has it.
 fn gauge_client(game: &mut Game<'_>) {
-    if !game.remote_menu_type().map_or(false, |m| m == GAUGE_BLOCK) {
+    let open = game.remote_menu_type().map_or(false, |m| m == GAUGE_BLOCK);
+    let pos = if open { menu_pos(game, &|b| b == GAUGE_BLOCK) } else { None };
+    let Some(pos) = pos else {
+        *GAUGE_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
-    }
-    let Some(pos) = menu_pos(game, &|b| b == GAUGE_BLOCK) else { return };
-    let view = game
-        .native_with_mod_block_entity(pos, |e| {
-            let a = get_int(&e.nbt, "ap", 0).clamp(0, 3) as usize;
-            (
-                get_text(&e.nbt, &gk("i", a)),
-                get_int(&e.nbt, &gk("a", a), 1),
-                get_int(&e.nbt, &gk("u", a), 1),
-                get_text(&e.nbt, &gk("d", a)),
-                get_text(&e.nbt, "gb"),
-                get_int(&e.nbt, &gk("pr", a), 0),
-            )
-        })
-        .unwrap_or_default();
-    *GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
-    let extra = game.native_with_mod_block_entity(pos, |e| {
+    };
+    *GAUGE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    let read = game.native_with_mod_block_entity(pos, |e| {
         let a = get_int(&e.nbt, "ap", 0).clamp(0, 3) as usize;
-        (get_int(&e.nbt, &gk("o", a), 1), get_int(&e.nbt, &gk("px", a), 0), get_int(&e.nbt, "rsb", 0) != 0, get_int(&e.nbt, &gk("mc", a), 0) == 1)
+        let view = GaugeView {
+            item: get_text(&e.nbt, &gk("i", a)),
+            amount: get_int(&e.nbt, &gk("a", a), 0),
+            units: get_int(&e.nbt, &gk("u", a), 1),
+            addr: get_text(&e.nbt, &gk("d", a)),
+            buf: get_text(&e.nbt, "gb"),
+            promised: get_int(&e.nbt, &gk("pr", a), 0),
+            output: get_int(&e.nbt, &gk("o", a), 1),
+            expiry: get_int(&e.nbt, &gk("px", a), -1),
+            restocker: get_int(&e.nbt, "rsb", 0) != 0,
+            mechanical: get_int(&e.nbt, &gk("mc", a), 0) == 1,
+            craftable: false,
+            links: !gauge_links(&e.nbt, a).is_empty(),
+            conns: Vec::new(),
+            pattern: Vec::new(),
+        };
+        (view, gauge_conns(&e.nbt, a))
     });
-    let mut extra = extra.unwrap_or((1, 0, false, false));
-    let active = game.native_with_mod_block_entity(pos, |e| {
-        let a = get_int(&e.nbt, "ap", 0).clamp(0, 3) as usize;
-        gauge_conns(&e.nbt, a)
-    });
-    let mut list: Vec<(String, i32)> = Vec::new();
-    for (sp, ss, amt) in active.unwrap_or_default() {
+    let Some((mut view, conns)) = read else { return };
+    for (sp, ss, amt) in conns {
         let item = game.native_with_mod_block_entity(sp, |e| get_text(&e.nbt, &gk("i", ss))).unwrap_or_default();
-        list.push((item, amt));
+        view.conns.push((item, amt));
     }
-    let mut pattern = Vec::new();
-    if extra.3 {
-        let target = GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-        let inputs: Vec<String> = list.iter().map(|l| l.0.clone()).collect();
-        if let Some((cells, output)) = gauge_recipe(game, &target, &inputs) {
-            pattern = cells;
-            extra.0 = output as i32;
+    if !view.restocker && !view.item.is_empty() && !view.conns.is_empty() {
+        let inputs: Vec<String> = view.conns.iter().map(|l| l.0.clone()).collect();
+        if let Some((cells, output)) = gauge_recipe(game, &view.item, &inputs) {
+            view.craftable = true;
+            if view.mechanical {
+                view.output = output as i32;
+                view.pattern = cells;
+            }
         }
     }
-    *GAUGE_PATTERN.lock().unwrap_or_else(|e| e.into_inner()) = pattern;
-    *GAUGE_EXTRA.lock().unwrap_or_else(|e| e.into_inner()) = extra;
-    *GAUGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    *GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
 }
 
 // On the server.
 fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
     let a = get_int(&entity.nbt, "ap", 0).clamp(0, 3) as usize;
     match id {
-        5001..=5006 => {
-            let step = GAUGE_STEPS[(id - 5001) as usize].0;
-            let now = get_int(&entity.nbt, &gk("a", a), 1);
-            put_int(&mut entity.nbt, &gk("a", a), (now + step).clamp(1, 9999));
-        }
-        6000..=6017 => {
-            let k = ((id - 6000) / 2) as usize;
-            let plus = (id - 6000) % 2 == 1;
-            let mut v = gauge_conns(&entity.nbt, a);
-            if let Some(c) = v.get_mut(k) {
-                c.2 = (c.2 + if plus { 1 } else { -1 }).clamp(1, 64);
-            }
-            gauge_set_conns(&mut entity.nbt, a, &v);
-        }
-        6200..=6208 => {
-            let k = (id - 6200) as usize;
-            let mut v = gauge_conns(&entity.nbt, a);
-            if k < v.len() {
-                v.remove(k);
-                gauge_set_conns(&mut entity.nbt, a, &v);
-            }
-        }
         5018 => {
             let on = get_int(&entity.nbt, &gk("mc", a), 0) == 1;
             put_int(&mut entity.nbt, &gk("mc", a), i32::from(!on));
@@ -42035,7 +43345,8 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
         5013 => {
             let who = acting_key(game);
             GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(who, (pos, a));
-            say(game, "Close this screen and use the ingredient's gauge to connect it");
+            say(game, "Now tap the ingredient's gauge to connect it");
+            close_screen(game);
             return;
         }
         5014 => {
@@ -42043,32 +43354,23 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
                 put_text(&mut entity.nbt, &gk(key, a), "");
             }
             put_text(&mut entity.nbt, "gb", "");
-            for key in ["a", "u", "o"] {
+            for key in ["u", "o"] {
                 put_int(&mut entity.nbt, &gk(key, a), 1);
             }
-            for key in ["pr", "pb", "pg", "pt", "px", "mc"] {
+            for key in ["a", "pr", "pb", "pg", "pt", "mc"] {
                 put_int(&mut entity.nbt, &gk(key, a), 0);
             }
+            put_int(&mut entity.nbt, &gk("px", a), -1);
         }
-        5015 => {
-            let next = match get_int(&entity.nbt, &gk("px", a), 0) {
-                0 => 1,
-                1 => 5,
-                5 => 15,
-                15 => 60,
-                60 => -1,
-                _ => 0,
-            };
-            put_int(&mut entity.nbt, &gk("px", a), next);
+        5019 => {
+            let who = acting_key(game);
+            GAUGE_MOVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(who, (pos, a));
+            say(game, "Click a spot to relocate this panel to...");
+            close_screen(game);
+            return;
         }
-        5016 | 5017 => {
-            let now = get_int(&entity.nbt, &gk("o", a), 1);
-            put_int(&mut entity.nbt, &gk("o", a), (now + if id == 5017 { 1 } else { -1 }).clamp(1, 64));
-        }
-        GAUGE_UNITS => {
-            let u = get_int(&entity.nbt, &gk("u", a), 1);
-            put_int(&mut entity.nbt, &gk("u", a), 1 - u);
-        }
+        5020 => put_int(&mut entity.nbt, &gk("pr", a), 0),
+        5021 => put_text(&mut entity.nbt, &gk("lk", a), ""),
         GAUGE_KEY..=599_999 => {
             if let Some(ch) = char::from_u32((id - GAUGE_KEY) as u32).filter(|c| !c.is_control()) {
                 let mut t = get_text(&entity.nbt, "gb");
@@ -42094,6 +43396,15 @@ fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, 
         put_text(&mut entity.nbt, &gk("d", a), &typed);
     }
     game.native_block_entity_sync(pos);
+    if id == GAUGE_ENTER || id == 5014 {
+        close_screen(game);
+    }
+}
+
+fn close_screen(game: &mut Game<'_>) {
+    if let Some(uuid) = game.native_acting_player().map(|p| p.uuid) {
+        game.native_close_menu(uuid);
+    }
 }
 
 // ---- the frogport: the frog, its screen, the chain point it is attached to ----
@@ -42475,6 +43786,7 @@ fn frog_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     centred(game, batch, "Package Frogport", ox + 107.0, oy + 5.0, 0xFFFFFFFF);
     let typed = FROG_BUF.lock().unwrap_or_else(|e| e.into_inner()).clone();
     game.native_text(batch, &format!("{typed}_"), [ox + FROG_BOX[0] + 4.0, oy + FROG_BOX[1] + 7.0], 0xFF592424, false);
+    typed_above(game, batch, &typed, ox + 107.0, oy + 16.0);
     let over = frog_hit([cursor[0] - ox, cursor[1] - oy]).is_some();
     if over {
         game.native_fill(batch, [ox + FROG_OK[0], oy + FROG_OK[1], FROG_OK[2], FROG_OK[3]], 0x40FFFFFF);
@@ -42667,13 +43979,96 @@ pub fn block_signal_at(level: &GameLevel<'_>, state: BlockStateId, pos: BlockPos
 }
 
 
+// When each panel's last request was seen to change, for the bulb's flash: (request count, client tick).
+static GAUGE_BULB: Mutex<Option<HashMap<([i32; 3], usize), (i32, i64)>>> = Mutex::new(None);
+
+// bulb: LerpedFloat.chase(0, 0.175, EXP) after being set to 1 by a request
+fn gauge_flash(game: &Game<'_>, pos: [i32; 3], s: usize, count: i32) -> f32 {
+    let now = game.ticks as i64;
+    let mut map = GAUGE_BULB.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = map.get_or_insert_with(HashMap::new).entry((pos, s)).or_insert((count, now - 200));
+    if seen.0 != count {
+        *seen = (count, now);
+    }
+    0.825f32.powi((now - seen.1).clamp(0, 200) as i32)
+}
+
+// Color.mixColors
+fn gauge_mix(a: u32, b: u32, p: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (x, y) = ((a >> shift & 255) as f32, (b >> shift & 255) as f32);
+        ((x + (y - x) * p).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+// One piece of a connection, as the partial models of factory_gauge/connections: the top of a flat strip from `at`
+// towards `facing`, half a block long, tinted.
+fn gauge_strip(game: &Game<'_>, draw: &mut BlockEntityDraw, at: [f64; 2], facing: &str, arrow: bool, animate: bool, lift: f32, tint: u32) {
+    let (lo, hi, uv): ([f32; 2], [f32; 2], [f32; 4]) = match facing {
+        "north" => ([-2.0, -8.0], [2.0, 0.0], if arrow { [12.0, 0.0, 16.0, 8.0] } else { [4.0, 0.0, 8.0, 8.0] }),
+        "south" => ([-2.0, 0.0], [2.0, 8.0], if arrow { [8.0, 0.0, 12.0, 8.0] } else { [0.0, 0.0, 4.0, 8.0] }),
+        "east" => ([0.0, -2.0], [8.0, 2.0], if arrow { [8.0, 8.0, 16.0, 12.0] } else { [0.0, 8.0, 8.0, 12.0] }),
+        _ => ([-8.0, -2.0], [0.0, 2.0], if arrow { [8.0, 12.0, 16.0, 16.0] } else { [0.0, 12.0, 8.0, 16.0] }),
+    };
+    let (ax, az) = (at[0] as f32, at[1] as f32);
+    let y = 0.15 / 16.0 + lift;
+    let (x0, z0, x1, z1) = (ax + lo[0] / 16.0, az + lo[1] / 16.0, ax + hi[0] / 16.0, az + hi[1] / 16.0);
+    // the models' top faces are turned by 180 degrees
+    let corners = [[x1, y, z1], [x1, y, z0], [x0, y, z0], [x0, y, z1]];
+    if animate && game.native_draw_quad(draw, "create:block/factory_panel_connections_animated", corners, uv, tint) {
+        return;
+    }
+    game.native_draw_quad(draw, "create:block/factory_panel_connections", corners, uv, tint);
+}
+
+// FactoryPanelConnection.getPath: along x then z in half block steps to the panel at `end`; `d` is where it comes from,
+// from there.
+fn gauge_path(end: [f64; 2], d: [f64; 3]) -> Vec<([f64; 2], &'static str)> {
+    let mut a = [end[0] + d[0], end[1] + d[2]];
+    let mut steps: Vec<([f64; 2], &'static str)> = Vec::new();
+    while (a[0] - end[0]).abs() > 0.25 {
+        let up = end[0] > a[0];
+        steps.push((a, if up { "east" } else { "west" }));
+        a[0] += if up { 0.5 } else { -0.5 };
+    }
+    while (a[1] - end[1]).abs() > 0.25 {
+        let up = end[1] > a[1];
+        steps.push((a, if up { "south" } else { "north" }));
+        a[1] += if up { 0.5 } else { -0.5 };
+    }
+    steps
+}
+
+// the lift of a piece: (yOffset + direction.get2DDataValue() % 2 * 0.125) / 512
+fn gauge_lift(offset: f32, facing: &str) -> f32 {
+    (offset + if matches!(facing, "west" | "east") { 0.125 } else { 0.0 }) / 512.0
+}
+
+// The bulb's glowing cube (factory_gauge/bulb_light and bulb_red), a hair over the one in the panel's model.
+fn gauge_light(game: &Game<'_>, draw: &mut BlockEntityDraw, red: bool) {
+    let uv = if red { [11.0, 8.0, 13.0, 10.0] } else { [9.0, 8.0, 11.0, 10.0] };
+    let (x0, y0, z0) = (-0.03 / 16.0, 0.97 / 16.0, 5.97 / 16.0);
+    let (x1, y1, z1) = (2.03 / 16.0, 3.03 / 16.0, 8.03 / 16.0);
+    let faces = [
+        [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        [[x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [x0, y1, z0]],
+        [[x0, y1, z1], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1]],
+        [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]],
+        [[x1, y1, z1], [x1, y0, z1], [x1, y0, z0], [x1, y1, z0]],
+    ];
+    for corners in faces {
+        game.native_draw_quad(draw, "create:block/factory_panel", corners, uv, 0xFFFFFF);
+    }
+}
+
 fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let present = gauge_present(&entity.nbt);
     if filter_slot_aimed(game, pos, GAUGE_BLOCK).map_or(false, |f| present >> f.key.saturating_sub(110) & 1 == 1) {
         slot_frame_submit(game, pos, GAUGE_BLOCK, draw);
     }
     let (xs, ys, normal) = gauge_orient(game, pos);
-    let waiting = get_int(&entity.nbt, "wt", 0);
+    let held_by_redstone = get_int(&entity.nbt, "pw", 0);
     let restocking = get_int(&entity.nbt, "rsb", 0);
     let slots = gauge_slots(game, pos);
     for s in 0..4usize {
@@ -42681,7 +44076,21 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
             continue;
         }
         let (qx, qz) = ((s % 2) as f32, (s / 2) as f32);
-        let bulb = waiting >> s & 1 == 1;
+        // FactoryPanelModel: the bulb is there once an amount is set
+        let item = get_text(&entity.nbt, &gk("i", s));
+        let want = get_int(&entity.nbt, &gk("a", s), 0).max(0);
+        let have = get_int(&entity.nbt, &gk("hv", s), 0).max(0);
+        let promised = get_int(&entity.nbt, &gk("pr", s), 0).max(0);
+        let need = want * if get_int(&entity.nbt, &gk("u", s), 1) == 1 { 1 } else { 64 };
+        let conns = gauge_conns(&entity.nbt, s);
+        let restocker = restocking >> s & 1 == 1;
+        let powered = held_by_redstone >> s & 1 == 1;
+        let missing = !restocker && !conns.is_empty() && get_text(&entity.nbt, &gk("d", s)).trim().is_empty();
+        let satisfied = need > 0 && have >= need;
+        let covered = have + promised >= need;
+        let bulb = want > 0;
+        let flash = gauge_flash(game, pos, s, get_int(&entity.nbt, &gk("fc", s), 0));
+        let glow = if satisfied || powered { 1.0 } else { flash };
         let model = match (restocking >> s & 1 == 1, bulb) {
             (false, false) => "create:gauge_panel_part",
             (false, true) => "create:gauge_panel_bulb_part",
@@ -42693,8 +44102,10 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
         draw.rotate_about([1.0, 0.0, 0.0], -((xs * 90) as f32), [0.5, 0.5, 0.5]);
         draw.translate([0.5 * qx, 0.0, 0.5 * qz]);
         game.native_draw_block(draw, model, &[]);
+        if bulb && glow > 0.125 {
+            gauge_light(game, draw, powered || missing);
+        }
         draw.pop();
-        let item = get_text(&entity.nbt, &gk("i", s));
         let Some(slot) = slots.get(s) else { continue };
         let mut at = [0.0f32; 3];
         for k in 0..3 {
@@ -42704,39 +44115,64 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
         // how many there are of how many to keep, always (green once there are enough)
         if !item.is_empty() {
             let have = get_int(&entity.nbt, &gk("hv", s), 0).max(0);
-            let want = get_int(&entity.nbt, &gk("a", s), 1).max(1);
+            let want = get_int(&entity.nbt, &gk("a", s), 0).max(0);
             let stacks = get_int(&entity.nbt, &gk("u", s), 1) != 1;
-            let (count, enough) = if stacks { (have / 64, have >= want * 64) } else { (have, have >= want) };
-            let text = format!("{count}/{want}{}", if stacks { "s" } else { "" });
+            let (count, enough) = if stacks { (have / 64, want > 0 && have >= want * 64) } else { (have, want > 0 && have >= want) };
+            let text = if want == 0 { count.to_string() } else { format!("{count}/{want}{}", if stacks { "s" } else { "" }) };
             slot_digits(game, pos, slot, draw, &text, if enough { 0x80FF80 } else { 0xFFFFFF }, 0.14, 0.13);
         }
-        // a line from each ingredient panel to this one
-        for (sp, ss, _) in gauge_conns(&entity.nbt, s) {
+        // FactoryPanelBehaviour.getIngredientStatusColor, then the flash of a request on top
+        let mut tint: u32 = if want == 0 || missing || powered {
+            0x888898
+        } else if satisfied {
+            0x9EFF7F
+        } else if covered {
+            0x22AFAF
+        } else {
+            0x3D6EBD
+        };
+        let mut offset = 1.0 + if covered { 1.0 } else if satisfied { 0.0 } else { 2.0 };
+        if !powered && !satisfied && flash > 0.01 {
+            let ok = get_int(&entity.nbt, &gk("ok", s), 0) == 1;
+            let p = 1.0 - (1.0 - flash) * (1.0 - flash);
+            tint = gauge_mix(tint, if ok { 0xEAF2EC } else { 0xE5654B }, p);
+            if !covered {
+                offset += if ok { 1.0 } else { 2.0 } * p;
+            }
+        }
+        let animate = !missing && !satisfied && !powered;
+        let end = [0.25 + 0.5 * f64::from(qx), 0.25 + 0.5 * f64::from(qz)];
+        let turned = |draw: &mut BlockEntityDraw| {
+            draw.rotate_about([0.0, 1.0, 0.0], -((ys * 90) as f32), [0.5, 0.5, 0.5]);
+            draw.rotate_about([1.0, 0.0, 0.0], -((xs * 90) as f32), [0.5, 0.5, 0.5]);
+        };
+        // the redstone links that hold this panel: red, dark until powered
+        for link in gauge_links(&entity.nbt, s) {
+            let centre = [f64::from(link[0]) + 0.5, f64::from(link[1]) + 0.5, f64::from(link[2]) + 0.5];
+            let d = gauge_unrotate([centre[0] - slot.center[0], centre[1] - slot.center[1], centre[2] - slot.center[2]], xs, ys);
+            if d[1].abs() > 0.5 || d[0].abs() + d[2].abs() > 20.0 {
+                continue;
+            }
+            let steps = gauge_path(end, d);
+            let red = if powered { 0xEF0000 } else { 0x580101 };
+            for (i, (at, facing)) in steps.iter().enumerate() {
+                draw.push();
+                turned(draw);
+                gauge_strip(game, draw, *at, facing, i + 1 == steps.len(), false, gauge_lift(0.5, facing), red);
+                draw.pop();
+            }
+        }
+        // a path from each ingredient panel to this one
+        for (sp, ss, _) in conns {
             let Some(from) = gauge_slots(game, sp).get(ss).map(|f| f.center) else { continue };
-            // FactoryPanelRenderer.renderPath: the connection runs over the wall in half block steps, along one axis and then
-            // the other, with the arrow as its last step into this panel (the partial models of factory_gauge/connections)
+            // over the wall in half block steps, with the arrow as the last step into this panel
             let d = gauge_unrotate([from[0] - slot.center[0], from[1] - slot.center[1], from[2] - slot.center[2]], xs, ys);
             if d[1].abs() < 0.2 && (d[0].abs() > 0.2 || d[2].abs() > 0.2) && d[0].abs() + d[2].abs() <= 20.0 {
-                let end = [0.25 + 0.5 * f64::from(qx), 0.25 + 0.5 * f64::from(qz)];
-                let mut a = [end[0] + d[0], end[1] + d[2]];
-                let mut steps: Vec<([f64; 2], &str)> = Vec::new();
-                while (a[0] - end[0]).abs() > 0.25 {
-                    let up = end[0] > a[0];
-                    steps.push((a, if up { "east" } else { "west" }));
-                    a[0] += if up { 0.5 } else { -0.5 };
-                }
-                while (a[1] - end[1]).abs() > 0.25 {
-                    let up = end[1] > a[1];
-                    steps.push((a, if up { "south" } else { "north" }));
-                    a[1] += if up { 0.5 } else { -0.5 };
-                }
-                let last = steps.len().saturating_sub(1);
+                let steps = gauge_path(end, d);
                 for (i, (at, facing)) in steps.iter().enumerate() {
                     draw.push();
-                    draw.rotate_about([0.0, 1.0, 0.0], -((ys * 90) as f32), [0.5, 0.5, 0.5]);
-                    draw.rotate_about([1.0, 0.0, 0.0], -((xs * 90) as f32), [0.5, 0.5, 0.5]);
-                    draw.translate([at[0] as f32, 0.0, at[1] as f32]);
-                    game.native_draw_block(draw, "create:gauge_connection_part", &[("kind", if i == last { "arrow" } else { "line" }), ("facing", *facing)]);
+                    turned(draw);
+                    gauge_strip(game, draw, *at, facing, i + 1 == steps.len(), animate, gauge_lift(offset, facing), tint);
                     draw.pop();
                 }
                 continue;
@@ -42756,7 +44192,7 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
                 *c = *c / len * 0.03;
             }
             let rel = |p: [f64; 3], sgn: f64| [(p[0] - f64::from(pos[0]) + u[0] * sgn) as f32, (p[1] - f64::from(pos[1]) + u[1] * sgn) as f32, (p[2] - f64::from(pos[2]) + u[2] * sgn) as f32];
-            game.native_draw_quad(draw, "block/white_concrete", [rel(from, 1.0), rel(from, -1.0), rel(to, -1.0), rel(to, 1.0)], [0.0, 0.0, 16.0, 16.0], 0xC9A04A);
+            game.native_draw_quad(draw, "block/white_concrete", [rel(from, 1.0), rel(from, -1.0), rel(to, -1.0), rel(to, 1.0)], [0.0, 0.0, 16.0, 16.0], tint);
             // the arrow head at the end that takes the ingredient in: a triangle across the line, its tip on this panel
             let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             if dl > 0.35 {
@@ -42770,7 +44206,7 @@ fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity,
                     ]
                 };
                 let tip = rel(to, 0.0);
-                game.native_draw_quad(draw, "block/white_concrete", [tip, wing(1.0), wing(-1.0), tip], [0.0, 0.0, 16.0, 16.0], 0xE8C060);
+                game.native_draw_quad(draw, "block/white_concrete", [tip, wing(1.0), wing(-1.0), tip], [0.0, 0.0, 16.0, 16.0], tint);
             }
         }
     }
@@ -43285,7 +44721,7 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         gauge_unlink(game, pos, present.trailing_zeros() as usize);
         return;
     }
-    let aimed = game.aim().and_then(|(o, d)| gauge_quarter_hit(game, pos, o, d));
+    let aimed = gauge_panel_aimed(game, pos, present).or_else(|| game.aim().and_then(|(o, d)| gauge_quarter_hit(game, pos, o, d)));
     let s = aimed
         .filter(|s| present >> s & 1 == 1)
         .unwrap_or_else(|| present.trailing_zeros() as usize);
@@ -43295,12 +44731,13 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         for key in ["i", "d", "cn", "lk", "nt"] {
             put_text(&mut e.nbt, &gk(key, s), "");
         }
-        for key in ["a", "u", "o"] {
+        for key in ["u", "o"] {
             put_int(&mut e.nbt, &gk(key, s), 1);
         }
-        for key in ["pr", "pb", "pg", "pt", "px", "mc"] {
+        for key in ["a", "pr", "pb", "pg", "pt", "mc"] {
             put_int(&mut e.nbt, &gk(key, s), 0);
         }
+        put_int(&mut e.nbt, &gk("px", s), -1);
         // the other panels of this block stop taking from it
         for other in 0..4 {
             let mut v = gauge_conns(&e.nbt, other);
@@ -43311,6 +44748,9 @@ pub fn gauge_break(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     gauge_flags(game, pos, left);
     game.native_block_entity_sync(pos);
     gauge_unlink(game, pos, s);
+    // the player's game puts its old block back after the canceled break: send the outline again after that
+    let now = game.ticks as i64;
+    GAUGE_RESEND.lock().unwrap_or_else(|e| e.into_inner()).extend([(pos, now + 4), (pos, now + 20)]);
     if !game.creative {
         let at = at_player(game, pos);
         game.spawn_item(stack_of(GAUGE_BLOCK, 1), at, [0.0, 0.0, 0.0], 0);
@@ -43644,6 +45084,170 @@ fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: 
             let quad = [corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0)];
             game.native_draw_quad(draw, "block/white_concrete", quad, [0.0, 0.0, 16.0, 16.0], color);
             game.native_draw_quad(draw, "block/white_concrete", [quad[3], quad[2], quad[1], quad[0]], [0.0, 0.0, 16.0, 16.0], color);
+        }
+    }
+}
+
+// ---- seats, Nixie Tubes and dyeing ----
+fn is_seat(block: &str) -> bool {
+    block.starts_with("create:") && block.ends_with("_seat")
+}
+
+fn is_nixie(block: &str) -> bool {
+    block.starts_with("create:") && block.ends_with("nixie_tube")
+}
+
+// The seat or tube of another colour takes this one's place, facing as it did.
+fn recolour(game: &mut Game<'_>, pos: [i32; 3], block: &str, colour: &str) {
+    let next = if is_seat(block) {
+        format!("create:{colour}_seat")
+    } else if colour == "orange" {
+        "create:nixie_tube".to_string()
+    } else {
+        format!("create:{colour}_nixie_tube")
+    };
+    if next == block {
+        return;
+    }
+    let Some(state) = game.pack.assets.registry.default_state(&next) else { return };
+    let kept: Vec<(&str, String)> = ["facing", "waterlogged"]
+        .into_iter()
+        .filter_map(|k| game.native_block_property(pos, k).map(|v| (k, v.to_string())))
+        .collect();
+    let dim = game.dim.id().to_string();
+    if game.native_set_block(&dim, pos, state, 3) {
+        for (k, v) in kept {
+            game.native_set_block_property(pos, k, &v);
+        }
+        if !game.creative {
+            take_held(game, 1);
+        }
+    }
+}
+
+// A small mob that gets onto a free seat stays on it until the seat is used or broken.
+fn seat_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    let wait = get_int(&entity.nbt, "cd", 0);
+    if wait > 0 {
+        put_int(&mut entity.nbt, "cd", wait - 1);
+        return;
+    }
+    let (x, y, z) = (f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.3, f64::from(pos[2]) + 0.5);
+    let held = get_int(&entity.nbt, "mb", 0) as u32;
+    let near_seat = |px: f64, py: f64, pz: f64, reach: f64| (px - x).abs() < reach && (pz - z).abs() < reach && (py - y).abs() < 0.9;
+    let found = game
+        .mobs
+        .iter()
+        .position(|m| held != 0 && m.id == held && near_seat(m.position.x, m.position.y, m.position.z, 1.5))
+        .or_else(|| {
+            game.mobs
+                .iter()
+                .position(|m| m.width() <= 0.9 && !m.kind.id.ends_with("player") && near_seat(m.position.x, m.position.y, m.position.z, 0.5))
+        });
+    let next = match found {
+        Some(i) => {
+            let m = &mut game.mobs[i];
+            m.position.x = x;
+            m.position.y = y;
+            m.position.z = z;
+            m.velocity.x = 0.0;
+            m.velocity.y = 0.0;
+            m.velocity.z = 0.0;
+            m.id as i32
+        }
+        None => 0,
+    };
+    if next != held as i32 {
+        put_int(&mut entity.nbt, "mb", next);
+    }
+}
+
+fn seat_eject(game: &mut Game<'_>, pos: [i32; 3], rider: i32) {
+    if let Some(m) = game.mobs.iter_mut().find(|m| m.id == rider as u32) {
+        m.position.x = f64::from(pos[0]) + 1.5;
+        m.position.y = f64::from(pos[1]) + 0.6;
+    }
+    game.native_with_mod_block_entity(pos, |e| {
+        put_int(&mut e.nbt, "mb", 0);
+        put_int(&mut e.nbt, "cd", 40);
+    });
+}
+
+// Tubes in a row facing the same way spell the text out, two characters each.
+fn nixie_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
+    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let right = [f[2], 0, -f[0]];
+    let step = |p: [i32; 3], n: i32| [p[0] + right[0] * n, p[1], p[2] + right[2] * n];
+    let same = |game: &Game<'_>, p: [i32; 3]| is_nixie(&game.native_block(p)) && game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) == Some(f);
+    let mut origin = at;
+    for _ in 0..32 {
+        if !same(game, step(origin, -1)) {
+            break;
+        }
+        origin = step(origin, -1);
+    }
+    let text: Vec<char> = lines.iter().filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>().join(" ").chars().collect();
+    for n in 0..32 {
+        let p = step(origin, n);
+        if !same(game, p) {
+            break;
+        }
+        let part: String = text.iter().skip(n as usize * 2).take(2).collect();
+        let changed = game.native_with_mod_block_entity(p, |e| {
+            if get_text(&e.nbt, "text") == part {
+                false
+            } else {
+                put_text(&mut e.nbt, "text", &part);
+                true
+            }
+        });
+        if changed == Some(true) {
+            game.native_block_entity_sync(p);
+        }
+    }
+}
+
+// The two glowing characters, seen from the front and the back, in the tube's colour.
+fn nixie_submit(game: &Game<'_>, pos: [i32; 3], block: &str, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+    let text = get_text(&entity.nbt, "text");
+    let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let colour = match block.strip_prefix("create:").and_then(|b| b.strip_suffix("_nixie_tube")).unwrap_or("orange") {
+        "white" => 0xF9FFFE,
+        "magenta" => 0xFF6BF0,
+        "light_blue" => 0x7FD8FF,
+        "yellow" => 0xFFE95C,
+        "lime" => 0x9BFF3D,
+        "pink" => 0xFF9FC0,
+        "gray" => 0x8A969C,
+        "light_gray" => 0xC8C8C0,
+        "cyan" => 0x2BF0F0,
+        "purple" => 0xC060FF,
+        "blue" => 0x6070FF,
+        "brown" => 0xC08050,
+        "green" => 0x80C020,
+        "red" => 0xFF4040,
+        "black" => 0x404048,
+        _ => 0xFF9D32,
+    };
+    for side in [1.0f64, -1.0] {
+        let n = [f64::from(f[0]) * side, 0.0, f64::from(f[2]) * side];
+        let right = [n[2], 0.0, -n[0]];
+        for (ci, c) in text.chars().take(2).enumerate() {
+            let px = 0.045f64;
+            let left = (ci as f64 - 1.0) * 6.0 * px + px / 2.0;
+            let at = |x: f64, y: f64| {
+                [(0.5 + n[0] * 0.2 + right[0] * x) as f32, (0.45 + y) as f32, (0.5 + n[2] * 0.2 + right[2] * x) as f32]
+            };
+            for (row, bits) in glyph(c).iter().enumerate() {
+                for x in 0..5 {
+                    if bits >> (4 - x) & 1 == 0 {
+                        continue;
+                    }
+                    let (x0, x1) = (left + x as f64 * px, left + (x + 1) as f64 * px);
+                    let (y0, y1) = (3.5 * px - row as f64 * px, 3.5 * px - (row as f64 + 1.0) * px);
+                    game.native_draw_quad(draw, "block/white_concrete", [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)], [0.0, 0.0, 16.0, 16.0], colour);
+                }
+            }
         }
     }
 }
