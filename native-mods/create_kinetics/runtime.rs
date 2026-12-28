@@ -6153,7 +6153,7 @@ fn belt_spill(game: &mut Game<'_>, p: [i32; 3]) {
 
 // The world runs on a server thread, even in single player: chat written there is never seen.
 fn say(game: &mut Game<'_>, text: &str) {
-    game.native_tell(text);
+    game.native_hotbar_tell(text);
 }
 
 // Takes the belt through `at` apart: the end pieces turn back into shafts, the middle ones vanish, and a
