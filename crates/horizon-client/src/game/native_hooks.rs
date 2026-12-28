@@ -3443,7 +3443,7 @@ impl Game<'_> {
     /// A line over the acting player's hotbar. Unlike `native_chat` it reaches
     /// a player whose world runs on another thread or machine (single player's
     /// own included): `as_guest` sends the message on.
-    pub(super) fn native_tell(&mut self, text: &str) {
+    pub(super) fn native_hotbar_tell(&mut self, text: &str) {
         self.message = Some((text.to_owned(), std::time::Instant::now()));
     }
     /// A line in chat from the client.
