@@ -7026,7 +7026,7 @@ fn pipe_attachment(game: &Game<'_>, pos: [i32; 3], d: [i32; 3]) -> u8 {
     {
         return 4;
     }
-    if (nb == PIPE || nb == ENC_PIPE) && pipe_open(game, q, back) {
+    if ((nb == PIPE || nb == ENC_PIPE) && pipe_open(game, q, back)) || (nb == GLASS && fluid_port(game, q, back)) {
         let mut axes = [false; 3];
         for e in DIRS.iter() {
             if pipe_open(game, pos, *e) {
@@ -8920,8 +8920,19 @@ fn fluid_placement(
     answer: &mut Option<Option<BlockStateId>>,
 ) {
     if name == GLASS {
-        let look = nearest_looking(context.yaw, context.pitch);
-        if let Some(s) = level.native_state_with_property(state, "axis", axis_char(axis_of(look))) {
+        // along the pipe, tank or pump it is put against; else toward one beside it; else the way looked
+        let fluid = |d: [i32; 3]| {
+            let at = BlockPos::new(context.pos.x + d[0], context.pos.y + d[1], context.pos.z + d[2]);
+            let n = level.facts.get(level.block_state(at)).name.to_string();
+            is_fluid_block(&n) || matches!(n.as_str(), SMART_PIPE | PUMP | VALVE | HOSE | BASIN_BLOCK)
+        };
+        let normal = context.face.normal();
+        let axis = if fluid(neg(normal)) {
+            axis_of(normal)
+        } else {
+            DIRS.iter().find(|d| fluid(**d)).map_or_else(|| axis_of(nearest_looking(context.yaw, context.pitch)), |d| axis_of(*d))
+        };
+        if let Some(s) = level.native_state_with_property(state, "axis", axis_char(axis)) {
             *answer = Some(Some(s));
         }
         return;
@@ -16886,7 +16897,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             }
         }
         // the threshold switch's amounts and what it reads
-        for key in ["on", "off", "inv", "stk", "kind", "lvl", "cap", "state"] {
+        for key in ["on", "off", "inv", "stk", "kind", "lvl", "cap", "state", "sp"] {
             if let Some(v) = entity.nbt.get(&JavaString::from(key)) {
                 c.insert(JavaString::from(key), v.clone());
             }
@@ -17597,6 +17608,13 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         if fresh_click(game, pos) {
             let ok = frog_attach(game, pos);
             sfx(game, if ok { "minecraft:block.chain.place" } else { "minecraft:block.note_block.bass" }, pos, 0.8, if ok { 1.0 } else { 0.7 });
+        }
+        *canceled = true;
+        return;
+    }
+    if clicked == ELEV_PULLEY && held_item.is_none() && !sneaking(game) {
+        if fresh_click(game, pos) {
+            elev_switch(game, pos);
         }
         *canceled = true;
         return;
@@ -25069,6 +25087,9 @@ pub fn gui_layer_post(game: &mut Game<'_>, layer: &str, batch: &mut HudBatch) {
         if let Some(preview) = from.and_then(|from| chain_preview(game, from, &[])) {
             game.native_text(batch, &preview.2, [8.0, 56.0], 0xFF000000 | preview.1, true);
         }
+    }
+    if let Some((_, _, Some((_, color, text)))) = frog_preview(game) {
+        game.native_text(batch, text, [8.0, 56.0], 0xFF000000 | color, true);
     }
     let Some((o, d)) = game.aim() else { return };
     let mut hit: Option<[i32; 3]> = None;
@@ -40662,6 +40683,7 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     let links = chain_links(&entity.nbt);
     game.native_draw_block(draw, "create:chain_conveyor_casing_part", &[]);
     chain_preview_draw(game, pos, &links, draw);
+    frog_preview_draw(game, pos, draw);
     // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let deg = spin_degrees(pos, 1, speed, draw);
@@ -41109,8 +41131,7 @@ fn elev_cabin(game: &mut Game<'_>, pulley: [i32; 3], ext: i32) -> Vec<([i32; 3],
 
 // RedstoneContactBlock in an elevator: the cabin's contacts, and those in the shaft facing them at any height,
 // become Elevator Contacts when the pulley starts.
-fn elev_convert(game: &mut Game<'_>, pulley: [i32; 3]) {
-    let ext = elev_ext(game, pulley);
+fn elev_convert(game: &mut Game<'_>, pulley: [i32; 3], ext: i32) {
     for (p, name) in elev_cabin(game, pulley, ext) {
         if name != CONTACT_BLOCK {
             continue;
@@ -41200,9 +41221,31 @@ fn controls_on_elevator(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     elev_cabin(game, pulley, ext).iter().any(|(p, _)| *p == pos)
 }
 
+fn elev_switch(game: &mut Game<'_>, pos: [i32; 3]) {
+    let (on, speed) = game
+        .native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "eon", 0) == 1, get_f32(&e.nbt, "speed")))
+        .unwrap_or_default();
+    if !on && speed == 0.0 {
+        say(game, "The Elevator Pulley needs rotation");
+        return;
+    }
+    game.native_with_mod_block_entity(pos, |e| {
+        put_int(&mut e.nbt, "eon", i32::from(!on));
+        put_int(&mut e.nbt, "etgt", -1);
+    });
+    if on {
+        elev_contacts_update(game, pos, None);
+    }
+    say(game, if on { "Elevator off" } else { "Elevator on" });
+    sfx(game, "minecraft:block.iron_trapdoor.close", pos, 0.6, if on { 0.8 } else { 1.2 });
+}
+
 // Sends the cabin to the floor at height `floor_y`: where its own contact will be level with it.
 fn elev_go(game: &mut Game<'_>, pulley: [i32; 3], floor_y: i32) -> bool {
-    if game.native_with_mod_block_entity(pulley, |e| elev_assembled(&e.nbt)).unwrap_or(false) {
+    let busy_or_off = game
+        .native_with_mod_block_entity(pulley, |e| elev_assembled(&e.nbt) || get_int(&e.nbt, "eon", 0) == 0)
+        .unwrap_or(false);
+    if busy_or_off {
         return false;
     }
     let ext = elev_ext(game, pulley);
@@ -41400,27 +41443,49 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return false;
     }
+    if get_int(nbt, "eon", 0) == 0 {
+        // turned off: a lifted cabin is set down where it has got to, and nothing else is done
+        if !elev_assembled(nbt) {
+            return false;
+        }
+        let down = get_f32(nbt, "ed").round() as i32;
+        elev_land(game, pos, nbt, down);
+        elev_contacts_update(game, pos, None);
+        return true;
+    }
+    let mut reached = false;
     if speed != 0.0 && !elev_assembled(nbt) {
-        elev_convert(game, pos);
+        // the first block under the pulley is the top of the cabin, however far down it is
+        if nbt.get(&JavaString::from("eext")).is_none() || (game.ticks as i64).rem_euclid(5) == 0 {
+            if let Some(k) = (1..=ELEV_REACH).find(|k| !is_air(&game.native_block(pcell(pos, ELEV_DOWN, *k)))) {
+                if nbt.get(&JavaString::from("eext")).is_none() || get_int(nbt, "eext", 0) != k - 1 {
+                    put_int(nbt, "eext", k - 1);
+                    put_int(nbt, "etgt", -1);
+                    reached = true;
+                }
+            }
+        }
+        // the pulley's own entity is in hand here: its rope length is passed, not looked up
+        elev_convert(game, pos, get_int(nbt, "eext", 0));
     }
     let target = get_int(nbt, "etgt", -1);
     if !elev_assembled(nbt) {
         if target < 0 {
-            return false;
+            return reached;
         }
         let ext = get_int(nbt, "eext", 0);
         if target == ext {
             put_int(nbt, "etgt", -1);
-            return false;
+            return reached;
         }
         if speed.abs() < 0.01 {
-            return false;
+            return reached;
         }
         // lift the cabin
         let list = elev_collect(game, pos, ext);
         if list.is_empty() {
             put_int(nbt, "etgt", -1);
-            return false;
+            return reached;
         }
         let carried = carried_set(pos, &list);
         let bes = bearing_entities(game, pos, &list);
@@ -41518,6 +41583,9 @@ fn contact_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity)
 // A click on a contact: the floors of its elevator go into the screen's data (how many, the cabin's, then each).
 fn contact_click(game: &mut Game<'_>, pos: [i32; 3]) {
     let Some(pulley) = elev_find_pulley(game, pos) else { return };
+    if game.native_with_mod_block_entity(pulley, |e| get_int(&e.nbt, "eon", 0) == 0).unwrap_or(false) {
+        say(game, "The elevator is off: right-click its pulley with an empty hand");
+    }
     let floors = elev_floors(game, pulley);
     let ext = elev_ext(game, pulley);
     let cabin = elev_cabin(game, pulley, ext);
@@ -42411,8 +42479,12 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         game.native_block_entity_sync(pos);
         // letting go of a value confirms it and closes the board
         if confirms {
-            if let Some(uuid) = GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                game.native_close_menu(uuid);
+            let owner = GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match owner {
+                Some(uuid) => {
+                    game.native_close_menu(uuid);
+                }
+                None => gauge_set_mode(GM_PANEL),
             }
         }
     }
@@ -42640,6 +42712,10 @@ const GAUGE_OUTPUT: [f32; 4] = [160.0, 48.0, 16.0, 16.0];
 const GAUGE_CRAFT: [f32; 4] = [31.0, 27.0, 18.0, 18.0];
 const GAUGE_PLUS: [f32; 4] = [31.0, 47.0, 18.0, 18.0];
 const GAUGE_RELOCATE: [f32; 4] = [31.0, 67.0, 18.0, 18.0];
+// opens the amount board from the panel's screen
+const GAUGE_AMOUNT: [f32; 4] = [31.0, 86.0, 18.0, 18.0];
+const GAUGE_AMOUNT_RESTOCK: [f32; 4] = [31.0, 12.0, 18.0, 18.0];
+const GAUGE_AMOUNT_KEY: i32 = 5030;
 // Which of the gauge's screens is showing: the panel's, the amount board or the item picker. Set as it is opened.
 static GAUGE_MODE: Mutex<u8> = Mutex::new(0);
 const GM_PANEL: u8 = 0;
@@ -42816,7 +42892,8 @@ fn gauge_set_clicked(game: &mut Game<'_>, uuid: u128, window: i32, button: i32, 
 // Holding a panel that monitors something, with an empty hand, opens the amount board (Java: holding the use button on
 // its filter slot; a long press on a touch screen is an attack, so that is the hold here).
 fn gauge_hold(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
-    if game.held().is_some() {
+    // only while crouching: on a touch screen a long press is also how a block is broken
+    if game.held().is_some() || !crouching(game) {
         return;
     }
     let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
@@ -42946,6 +43023,9 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
     }
     if v.links && inside(at, link) {
         return Some(5021);
+    }
+    if !v.item.is_empty() && inside(at, if v.restocker { GAUGE_AMOUNT_RESTOCK } else { GAUGE_AMOUNT }) {
+        return Some(GAUGE_AMOUNT_KEY);
     }
     if v.restocker {
         return None;
@@ -43203,6 +43283,18 @@ fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     let title = if v.restocker { "Restocker Settings" } else { "Recipe Settings" };
     centred(game, batch, title, ox + 97.0, oy + if v.restocker { -12.0 } else { 4.0 }, TITLE);
 
+    if !v.item.is_empty() {
+        let r = if v.restocker { GAUGE_AMOUNT_RESTOCK } else { GAUGE_AMOUNT };
+        game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], GOLD_DARK);
+        game.native_fill(batch, [ox + r[0] + 1.0, oy + r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], BEIGE);
+        let text = format!("{}{}", v.amount, if v.units == 1 { "" } else { "s" });
+        centred(game, batch, &text, ox + r[0] + 9.0, oy + r[1] + 5.0, TITLE);
+        if inside(at, r) {
+            line(&mut tip, "Target Amount", HEADER);
+            line(&mut tip, "Tap to set it", GRAY);
+        }
+    }
+
     // the big gauge at the side, with the monitored item on it
     let down = if v.restocker { 0.0 } else { 60.0 };
     game.native_item(batch, GAUGE_BLOCK, [ox + 195.0, oy + 55.0 + down], 64.0);
@@ -43416,6 +43508,11 @@ fn gauge_client(game: &mut Game<'_>) {
 fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
     let a = get_int(&entity.nbt, "ap", 0).clamp(0, 3) as usize;
     match id {
+        GAUGE_AMOUNT_KEY => {
+            // no owner: letting a value go comes back to this screen instead of closing it
+            *GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            gauge_set_mode(GM_BOARD);
+        }
         5018 => {
             let on = get_int(&entity.nbt, &gk("mc", a), 0) == 1;
             put_int(&mut entity.nbt, &gk("mc", a), i32::from(!on));
@@ -43845,6 +43942,22 @@ fn frog_placing(game: &mut Game<'_>, pos: [i32; 3], face: [i32; 3]) {
     }
 }
 
+// The chain point seen from the middle of the bottom face of a Frogport at `pos`.
+fn frog_rel(point: [f64; 3], pos: [i32; 3]) -> [f64; 3] {
+    [point[0] - (f64::from(pos[0]) + 0.5), point[1] - f64::from(pos[1]), point[2] - (f64::from(pos[2]) + 0.5)]
+}
+
+fn frog_check(point: [f64; 3], pos: [i32; 3]) -> Result<(), &'static str> {
+    let rel = frog_rel(point, pos);
+    if rel[1] < 0.0 {
+        Err("Cannot connect downward")
+    } else if rel.iter().map(|v| v * v).sum::<f64>().sqrt() > PORT_REACH {
+        Err("Too far away")
+    } else {
+        Ok(())
+    }
+}
+
 fn frog_take_selection(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     let found = {
         let mut guard = FROG_SEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -43857,19 +43970,11 @@ fn frog_take_selection(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -
         return false;
     }
     let point = frog_point(a, off, t);
-    let rel = [
-        point[0] - (f64::from(pos[0]) + 0.5),
-        point[1] - f64::from(pos[1]),
-        point[2] - (f64::from(pos[2]) + 0.5),
-    ];
-    if rel[1] < 0.0 {
-        say(game, "Cannot connect downward");
+    if let Err(why) = frog_check(point, pos) {
+        say(game, why);
         return false;
     }
-    if rel.iter().map(|v| v * v).sum::<f64>().sqrt() > PORT_REACH {
-        say(game, "Too far away");
-        return false;
-    }
+    let rel = frog_rel(point, pos);
     nbt.insert(JavaString::from("ct"), Tag::IntArray(vec![a[0], a[1], a[2], off[0], off[1], off[2], t]));
     let tongue = [rel[0], rel[1] - 0.5, rel[2]].map(|v| (v * 1000.0) as i32);
     nbt.insert(JavaString::from("fto"), Tag::IntArray(tongue.to_vec()));
@@ -44239,7 +44344,12 @@ fn gauge_light(game: &Game<'_>, draw: &mut BlockEntityDraw, red: bool) {
 }
 
 fn factory_gauge_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let present = gauge_present(&entity.nbt);
+    let present = if entity.nbt.get(&JavaString::from("ps")).is_some() {
+        gauge_present(&entity.nbt)
+    } else {
+        let shown = game.native_block_property(pos, "panels").map(|v| v.to_string()).unwrap_or_default();
+        ['a', 'b', 'c', 'd'].iter().enumerate().filter(|(_, c)| shown != "none" && shown.contains(**c)).fold(0u32, |m, (k, _)| m | 1 << k)
+    };
     if filter_slot_aimed(game, pos, GAUGE_BLOCK).map_or(false, |f| present >> f.key.saturating_sub(110) & 1 == 1) {
         slot_frame_submit(game, pos, GAUGE_BLOCK, draw);
     }
@@ -44840,6 +44950,7 @@ fn gauge_flags(game: &mut Game<'_>, pos: [i32; 3], present: u32) {
     }
     if game.native_block_property(pos, "panels").map_or(true, |now| now.as_str() != name.as_str()) {
         game.native_set_block_property(pos, "panels", &name);
+        game.native_block_entity_sync(pos);
     }
 }
 
@@ -45193,7 +45304,7 @@ fn chain_aimed(game: &Game<'_>, near_block: [i32; 3]) -> Option<[i32; 3]> {
 
 // ---- the Chain Conveyor's connection preview (ChainConveyorConnectionHandler) ----
 // Where the aim would take the chain from `from`, the line's colour and what to say about it.
-fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<([f64; 3], u32, String)> {
+fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<([f64; 3], u32, String, Option<[i32; 3]>)> {
     let (o, d) = game.aim()?;
     // the first solid thing within reach, else a point out along the aim
     let mut point = [o[0] + d[0] * 5.0, o[1] + d[1] * 5.0, o[2] + d[2] * 5.0];
@@ -45210,10 +45321,10 @@ fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<
         }
     }
     let Some(to) = target else {
-        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string()));
+        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string(), None));
     };
     if to == from {
-        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string()));
+        return Some((point, 0xE0E0E0, "Aim at another Chain Conveyor".to_string(), None));
     }
     let off = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let cost = chain_cost(off);
@@ -45230,18 +45341,11 @@ fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<
     } else {
         (0x6CFF6C, format!("Connect: {cost} chains"))
     };
-    Some((end, color, text))
+    Some((end, color, text, Some(off)))
 }
 
-// A dashed line from the conveyor picked first to the preview's end, drawn by that conveyor.
-fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: &mut BlockEntityDraw) {
-    let picked = CHAIN_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.values().any(|p| *p == pos));
-    if !picked || !game.held().map_or(false, |h| *h.item == *"minecraft:iron_chain") {
-        return;
-    }
-    let Some((end, color, _)) = chain_preview(game, pos, links) else { return };
-    let start = [0.5f64, f64::from(CHAIN_Y), 0.5];
-    let to = [end[0] - f64::from(pos[0]), end[1] - f64::from(pos[1]), end[2] - f64::from(pos[2])];
+// A dashed line between two points given from this block's corner.
+fn preview_line(game: &Game<'_>, draw: &mut BlockEntityDraw, start: [f64; 3], to: [f64; 3], color: u32) {
     let v = [to[0] - start[0], to[1] - start[1], to[2] - start[2]];
     let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let count = (length / 0.35).ceil().clamp(1.0, 120.0) as i32;
@@ -45261,6 +45365,79 @@ fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: 
             game.native_draw_quad(draw, "block/white_concrete", quad, [0.0, 0.0, 16.0, 16.0], color);
             game.native_draw_quad(draw, "block/white_concrete", [quad[3], quad[2], quad[1], quad[0]], [0.0, 0.0, 16.0, 16.0], color);
         }
+    }
+}
+
+// The chains to be, from the conveyor picked first, drawn by that conveyor: both strands when the aim is on a second
+// conveyor, else one line to the point aimed at.
+fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: &mut BlockEntityDraw) {
+    let picked = CHAIN_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.values().any(|p| *p == pos));
+    if !picked || !game.held().map_or(false, |h| *h.item == *"minecraft:iron_chain") {
+        return;
+    }
+    let Some((end, color, _, target)) = chain_preview(game, pos, links) else { return };
+    let wide = |p: [f32; 3]| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+    match target {
+        Some(off) if off[0] != 0 || off[2] != 0 => {
+            let (from, to) = chain_strand(off, false);
+            preview_line(game, draw, wide(from), wide(to), color);
+            // the strand coming back, which the other conveyor draws
+            let (from, to) = chain_strand([-off[0], -off[1], -off[2]], false);
+            let shift = |p: [f32; 3]| {
+                let p = wide(p);
+                [p[0] + f64::from(off[0]), p[1] + f64::from(off[1]), p[2] + f64::from(off[2])]
+            };
+            preview_line(game, draw, shift(from), shift(to), color);
+        }
+        _ => {
+            let to = [end[0] - f64::from(pos[0]), end[1] - f64::from(pos[1]), end[2] - f64::from(pos[2])];
+            preview_line(game, draw, [0.5, f64::from(CHAIN_Y), 0.5], to, color);
+        }
+    }
+}
+
+// The Frogport's preview: the picked chain point, the cell the Frogport would go in, and whether they can connect.
+fn frog_preview(game: &Game<'_>) -> Option<([i32; 3], [f64; 3], Option<([i32; 3], u32, &'static str)>)> {
+    if !game.held().map_or(false, |h| *h.item == *FROGPORT_BLOCK) {
+        return None;
+    }
+    let (a, off, t) = FROG_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.values().next().map(|s| (s.0, s.1, s.2)))?;
+    let point = frog_point(a, off, t);
+    let Some((o, d)) = game.aim() else { return Some((a, point, None)) };
+    let mut free: Option<[i32; 3]> = None;
+    for step in 0..=100 {
+        let r = f64::from(step) * 0.05;
+        let cell = [(o[0] + d[0] * r).floor() as i32, (o[1] + d[1] * r).floor() as i32, (o[2] + d[2] * r).floor() as i32];
+        if is_air(&game.native_block(cell)) {
+            free = Some(cell);
+            continue;
+        }
+        let spot = free.map(|c| match frog_check(point, c) {
+            Ok(()) => (c, 0x9EDE73, "Can Connect"),
+            Err(why) => (c, 0xFF7171, why),
+        });
+        return Some((a, point, spot));
+    }
+    Some((a, point, None))
+}
+
+fn frog_preview_draw(game: &Game<'_>, pos: [i32; 3], draw: &mut BlockEntityDraw) {
+    let Some((a, point, spot)) = frog_preview(game) else { return };
+    if a != pos {
+        return;
+    }
+    let local = [point[0] - f64::from(pos[0]), point[1] - f64::from(pos[1]), point[2] - f64::from(pos[2])];
+    let color = spot.map_or(0x9EDE73, |s| s.1);
+    // the marker on the chain
+    for axis in 0..3 {
+        let (mut from, mut to) = (local, local);
+        from[axis] -= 0.2;
+        to[axis] += 0.2;
+        preview_line(game, draw, from, to, color);
+    }
+    if let Some((c, ..)) = spot {
+        let port = [f64::from(c[0] - pos[0]) + 0.5, f64::from(c[1] - pos[1]) + 0.5, f64::from(c[2] - pos[2]) + 0.5];
+        preview_line(game, draw, local, port, color);
     }
 }
 
