@@ -11199,6 +11199,11 @@ fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
 // Takes a block down and gives it back as a drop.
 fn wrench_dismantle(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
     let st = game.world.block(pos[0], pos[1], pos[2]);
+    // a backtank has no loot table: the wrench hands its item out with the data, as breaking it does
+    let block = game.native_block(pos).to_string();
+    if is_backtank(&block) {
+        backtank_destroyed(game, pos, &block);
+    }
     let drops = game.block_loot_at(pos, st, None);
     let dim = game.dim.id().to_string();
     if !game.native_set_block(&dim, pos, BlockStateId(0), 3) {
@@ -17711,13 +17716,13 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if packager_like(&clicked) || port_like(&clicked) || clicked == REQUESTER_BLOCK {
         let held = game.held().cloned();
         let named = held.as_ref().map_or(false, |h| !name_text(h).is_empty());
-        let handled = if port_like(&clicked) {
+        let handled = if packager_like(&clicked) {
+            packager_handles(game, pos, held.as_ref())
+        } else if port_like(&clicked) {
             named
-        } else if clicked == REQUESTER_BLOCK {
-            // sneaking with an item sets what it asks for (a named one its address); otherwise it opens its screen
-            named || (held.is_some() && sneaking(game))
         } else {
-            held.is_none() || named
+            // the requester: sneaking with an item sets what it asks for (a named one its address); else its screen
+            named || (held.is_some() && sneaking(game))
         };
         if handled {
             if fresh_click(game, pos) {
@@ -32649,8 +32654,9 @@ fn ctrl_ms() -> i64 {
 }
 // what the controller is sending: button -> (where from, frequency key, tick it was last held)
 static CTRL_TX: Mutex<Option<HashMap<usize, ([i32; 3], String, i64)>>> = Mutex::new(None);
-// the air of a backtank item that is being placed, for the block entity it is about to get
-static PENDING_AIR: Mutex<Option<(i32, i64)>> = Mutex::new(None);
+// the backtank items that are being placed (clicked block, air, the whole item), for the block entities they are about
+// to get. Wall clock, not game ticks: the window and the server count their ticks apart.
+static PENDING_TANKS: Mutex<Vec<([i32; 3], i32, String, std::time::Instant)>> = Mutex::new(Vec::new());
 
 fn ctrl_get() -> Ctrl {
     CTRL.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
@@ -33152,8 +33158,10 @@ pub fn use_item_on(
     }
     if is_backtank(&item) {
         let air = air_of(game, stack);
-        if let Ok(mut g) = PENDING_AIR.lock() {
-            *g = Some((air, game.ticks as i64));
+        let data = flt_data_hex(&[Some(stack.clone())]);
+        if let Ok(mut g) = PENDING_TANKS.lock() {
+            g.retain(|t| t.0 != pos && t.3.elapsed().as_secs() < 5);
+            g.push((pos, air, data, std::time::Instant::now()));
         }
         return;
     }
@@ -33388,14 +33396,18 @@ fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
     if game.native_window() {
         return;
     }
-    let now = game.ticks as i64;
     if get_int(nbt, "init", 0) == 0 {
         put_int(nbt, "init", 1);
-        let pending = PENDING_AIR.lock().ok().and_then(|mut g| g.take());
-        if let Some((air, at)) = pending {
-            if now - at <= 40 {
-                put_int(nbt, "ai", air.clamp(0, TANK_AIR));
-            }
+        // the block went onto the clicked block or next to it
+        let pending = PENDING_TANKS.lock().ok().and_then(|mut g| {
+            let i = g.iter().position(|t| {
+                t.3.elapsed().as_secs() < 5 && (0..3).map(|a| (t.0[a] - pos[a]).abs()).sum::<i32>() <= 1
+            })?;
+            Some(g.remove(i))
+        });
+        if let Some((_, air, data, _)) = pending {
+            put_int(nbt, "ai", air.clamp(0, TANK_AIR));
+            put_text(nbt, "bts", &data);
         }
         game.native_block_entity_sync(pos);
     }
@@ -33429,13 +33441,17 @@ fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
 }
 
 fn backtank_destroyed(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
-    let air = game
-        .native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "ai", 0))
-        .unwrap_or(0);
-    let mut s = stack_of(name, 1);
-    if air > 0 {
-        with_air(game, &mut s, air);
-    }
+    let (air, data) = game
+        .native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "ai", 0), get_text(&e.nbt, "bts")))
+        .unwrap_or_default();
+    // the item as it was placed (its name and enchantments), with the air the block has now
+    let mut s = flt_data_decode(&data)
+        .into_iter()
+        .next()
+        .filter(|s| *s.item == *name)
+        .unwrap_or_else(|| stack_of(name, 1));
+    s.count = 1;
+    with_air(game, &mut s, air);
     let at = [
         f64::from(pos[0]) + 0.5,
         f64::from(pos[1]) + 0.5,
@@ -33547,14 +33563,20 @@ pub fn inventory_tick(game: &mut Game<'_>, slot: i32, _selected: bool) {
 
 // LecternControllerBlock.hasAnalogOutputSignal / getAnalogOutputSignal: a lectern controller always gives 15.
 pub fn has_analog_output(level: &GameLevel<'_>, state: BlockStateId, output: &mut bool) {
-    if level.facts.get(state).name.to_string() == LECTERN_CTRL {
+    let name = level.facts.get(state).name.to_string();
+    if name == LECTERN_CTRL || packager_like(&name) {
         *output = true;
     }
 }
 
 pub fn analog_output(level: &GameLevel<'_>, state: BlockStateId, output: &mut i32) {
-    if level.facts.get(state).name.to_string() == LECTERN_CTRL {
+    let name = level.facts.get(state).name.to_string();
+    if name == LECTERN_CTRL {
         *output = 15;
+    }
+    if packager_like(&name) {
+        let full = level.native_state_with_property(state, "full", "true") == Some(state);
+        *output = if full { 15 } else { 0 };
     }
 }
 
@@ -38900,121 +38922,234 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     }
     let dim = game.dim.id().to_string();
     let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
-    let front = add3(pos, f);
     let back = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
-    let toward_us = direction_of([-f[0], -f[1], -f[2]]);
     let mut changed = false;
-    // a package waiting to go out
-    if let Some(pkg) = entity.items[9].clone() {
-        match game.native_insert_item(front, toward_us, pkg) {
-            None => {
-                entity.items[9] = None;
-                changed = true;
-            }
-            Some(left) => entity.items[9] = Some(left),
-        }
-    }
+    // a finished package waits in slot 9 until a funnel, hopper, chute or frogport takes it (PackagerItemHandler)
     if repackager && repack(game, entity) {
         changed = true;
+        let addr = packager_address(game, pos, "");
+        if let Some(pkg) = entity.items[9].as_mut().filter(|_| !addr.is_empty()) {
+            set_name(pkg, &addr);
+        }
     }
-    // a package that came in is opened into the container behind, one a tick
-    let behind = direction_of(f);
+    // PackagerBlockEntity.animationTicks: nothing else is started while the tray moves
+    let busy = get_int(&entity.nbt, "bz", 0);
+    if busy > 0 {
+        put_int(&mut entity.nbt, "bz", busy - 1);
+    }
+    // a package that came in is opened into the container behind (unwrapBox)
     for i in 0..9 {
-        if repackager {
+        if repackager || busy > 0 {
             break;
         }
         let Some(st) = entity.items[i].clone() else { continue };
         if !is_package(&st.item) {
             continue;
         }
-        let contents = st.extra.as_ref().map(|d| d.container.clone()).unwrap_or_default();
-        let mut rest: Vec<(u8, ItemStack)> = Vec::new();
+        let Some(left) = packager_unwrap(game, back, direction_of(f), &st) else { continue };
+        entity.items[i] = left;
         let opened = get_int(&entity.nbt, "an", 0);
         put_int(&mut entity.nbt, "an", opened.wrapping_add(1));
-        game.native_block_entity_sync(pos);
-        let into_crafters = !repackager && game.native_block(back) == "create:mechanical_crafter";
-        let recipe = match comp_get(game, &st, PACKAGE_RECIPE) {
-            Ok(Some(Tag::String(v))) => String::from_utf16_lossy(&v.0),
-            _ => String::new(),
-        };
-        for (k, s) in contents {
-            if into_crafters {
-                let given = crafter_fill(game, back, &s.item, s.count, &recipe);
-                if given < s.count {
-                    let mut left = s.clone();
-                    left.count -= given;
-                    rest.push((k, left));
-                }
-                continue;
-            }
-            let target = if repackager { front } else { back };
-            if let Some(left) = game.native_insert_item(target, if repackager { toward_us } else { behind }, s) {
-                rest.push((k, left));
-            }
-        }
-        if rest.is_empty() {
-            entity.items[i] = None;
-        } else {
-            let mut again = st;
-            if let Some(d) = again.extra.as_mut() {
-                d.container = rest;
-            }
-            entity.items[i] = Some(again);
-        }
+        put_int(&mut entity.nbt, "bz", PACK_CYCLE as i32);
         changed = true;
         break;
     }
     if !repackager && entity.items[9].is_none() && pack_queued(game, entity, back) {
         changed = true;
+        let addr = packager_address(game, pos, &get_text(&entity.nbt, "addr"));
+        if let Some(pkg) = entity.items[9].as_mut().filter(|p| !addr.is_empty() && name_text(p).trim().is_empty()) {
+            set_name(pkg, &addr);
+        }
     }
-    // a pulse packs, and so does a click on it (PackagerBlockEntity.activate; the button rests for 40 ticks)
+    // Redstone (PackagerBlock.neighborChanged, lazyTick): a rising signal packs, and a held one tries again every ten
+    // ticks. A packager with a Stock Link on it takes its orders from the network and ignores redstone.
     let signal = game.native_neighbor_signal(&dim, pos) > 0;
     let before = get_int(&entity.nbt, "in", 0) != 0;
     put_int(&mut entity.nbt, "in", i32::from(signal));
     set_flag(game, pos, "powered", signal);
-    let cool = get_int(&entity.nbt, "cool", 0);
-    if cool > 0 {
-        put_int(&mut entity.nbt, "cool", cool - 1);
+    let linked = !repackager && prop_on(game, pos, "linked");
+    let pulse = signal && !linked && (!before || game.ticks % 10 == 0);
+    if repackager && pulse && entity.items[9].is_none() && repackager_pull(game, entity, back) {
+        changed = true;
     }
-    let clicked = get_int(&entity.nbt, "go", 0) > 0;
-    if clicked {
-        put_int(&mut entity.nbt, "go", 0);
-    }
-    if !repackager && ((signal && !before) || clicked) && entity.items[9].is_none() {
+    if !repackager && pulse && busy <= 0 && entity.items[9].is_none() {
         let mut stacks: Vec<ItemStack> = Vec::new();
         for i in 0..9 {
             if entity.items[i].as_ref().map_or(false, |s| !is_package(&s.item)) {
                 stacks.extend(entity.items[i].take());
             }
         }
+        let mut ready: Option<ItemStack> = None;
         if stacks.is_empty() {
-            let taken = inv_slots(game, back, |v| {
-                let mut out: Vec<ItemStack> = Vec::new();
-                for slot in v.iter_mut() {
-                    if out.len() >= 9 {
-                        break;
-                    }
-                    if let Some(st) = slot.take() {
-                        out.push(st);
-                    }
-                }
-                out
-            });
-            stacks = taken.unwrap_or_default();
-            if !stacks.is_empty() {
-                game.container_changed((back[0], back[1], back[2]));
+            (stacks, ready) = packager_take(game, back);
+        }
+        let addr = packager_address(game, pos, &get_text(&entity.nbt, "addr"));
+        if !stacks.is_empty() {
+            let seed = game.ticks as u64 ^ (u64::from(pos[0] as u32) << 20) ^ (u64::from(pos[2] as u32) << 40);
+            ready = Some(make_package(stacks, &addr, seed));
+        } else if let Some(pkg) = ready.as_mut() {
+            // a box found in the storage goes out as it is, readdressed if there is a sign or name
+            if !addr.is_empty() {
+                set_name(pkg, &addr);
             }
         }
-        if !stacks.is_empty() {
-            let addr = packager_address(game, pos, &get_text(&entity.nbt, "addr"));
-            let seed = game.ticks as u64 ^ (u64::from(pos[0] as u32) << 20) ^ (u64::from(pos[2] as u32) << 40);
-            entity.items[9] = Some(make_package(stacks, &addr, seed));
+        if ready.is_some() {
+            entity.items[9] = ready;
+            put_int(&mut entity.nbt, "bz", PACK_CYCLE as i32);
             changed = true;
         }
     }
+    // the comparator reads 15 while a finished package is waiting
+    set_flag(game, pos, "full", entity.items[9].is_some() && get_int(&entity.nbt, "bz", 0) <= 0);
     if changed {
         game.native_block_entity_sync(pos);
     }
+}
+
+// The slots behind a packager, with the other half of a double chest.
+fn packager_snapshot(game: &mut Game<'_>, at: [i32; 3]) -> Vec<([i32; 3], Vec<Option<ItemStack>>)> {
+    let name = game.native_block(at).to_string();
+    let mut spots = vec![at];
+    if name.ends_with("chest") {
+        spots.extend(SIX.iter().map(|d| add3(at, *d)).filter(|q| game.native_block(*q) == name));
+    }
+    spots.into_iter().filter_map(|q| inv_slots(game, q, |v| v.clone()).map(|v| (q, v))).collect()
+}
+
+// PackagerBlockEntity.unwrapBox. None: nothing happened. Some(rest): what is left of the box (a crafter wall takes
+// what it has places for; storage takes all of it or none).
+fn packager_unwrap(game: &mut Game<'_>, back: [i32; 3], behind: Direction, st: &ItemStack) -> Option<Option<ItemStack>> {
+    let contents = st.extra.as_ref().map(|d| d.container.clone()).unwrap_or_default();
+    if contents.is_empty() {
+        return Some(None);
+    }
+    let into_crafters = game.native_block(back) == "create:mechanical_crafter";
+    let recipe = match comp_get(game, st, PACKAGE_RECIPE) {
+        Ok(Some(Tag::String(v))) => String::from_utf16_lossy(&v.0),
+        _ => String::new(),
+    };
+    let snapshot = if into_crafters { Vec::new() } else { packager_snapshot(game, back) };
+    let mut rest: Vec<(u8, ItemStack)> = Vec::new();
+    let mut moved = false;
+    for (k, s) in contents {
+        if into_crafters {
+            let given = crafter_fill(game, back, &s.item, s.count, &recipe);
+            moved |= given > 0;
+            if given < s.count {
+                let mut left = s.clone();
+                left.count -= given;
+                rest.push((k, left));
+            }
+            continue;
+        }
+        let had = s.count;
+        match game.native_insert_item(back, behind, s) {
+            Some(left) => {
+                moved |= left.count < had;
+                rest.push((k, left));
+            }
+            None => moved = true,
+        }
+    }
+    if rest.is_empty() {
+        return Some(None);
+    }
+    if !snapshot.is_empty() {
+        for (q, slots) in snapshot {
+            let _ = inv_slots(game, q, |v| *v = slots);
+            game.container_changed((q[0], q[1], q[2]));
+        }
+        return None;
+    }
+    if !moved {
+        return None;
+    }
+    let mut again = st.clone();
+    if let Some(d) = again.extra.as_mut() {
+        d.container = rest;
+    }
+    Some(Some(again))
+}
+
+// PackagerBlockEntity.attemptToSend without an order: up to nine stacks out of the storage, alike ones joined.
+// Shulker boxes stay; a package met before anything else is sent as it is.
+fn packager_take(game: &mut Game<'_>, back: [i32; 3]) -> (Vec<ItemStack>, Option<ItemStack>) {
+    let mut out: Vec<ItemStack> = Vec::new();
+    let Some(mut slots) = inv_slots(game, back, |v| v.clone()) else { return (out, None) };
+    let mut ready = None;
+    let mut took = false;
+    for slot in slots.iter_mut() {
+        let Some(st) = slot.as_mut() else { continue };
+        if st.item.ends_with("shulker_box") {
+            continue;
+        }
+        if is_package(&st.item) {
+            if out.is_empty() {
+                ready = slot.take();
+                took = true;
+                break;
+            }
+            continue;
+        }
+        let max = dep_max_stack(game, &st.item);
+        for have in out.iter_mut() {
+            if st.count > 0 && same_stack(have, st) && have.count < max {
+                let n = (max - have.count).min(st.count);
+                have.count += n;
+                st.count -= n;
+                took = true;
+            }
+        }
+        if st.count > 0 && out.len() < 9 {
+            let mut part = st.clone();
+            part.count = st.count.min(max);
+            st.count -= part.count;
+            out.push(part);
+            took = true;
+        }
+        if st.count == 0 {
+            *slot = None;
+        }
+    }
+    if took {
+        let _ = inv_slots(game, back, |v| *v = slots);
+        game.container_changed((back[0], back[1], back[2]));
+    }
+    (out, ready)
+}
+
+// RepackagerBlockEntity.attemptToRepackage: on redstone it takes the packages for one address out of the storage.
+fn repackager_pull(game: &mut Game<'_>, entity: &mut ModBlockEntity, back: [i32; 3]) -> bool {
+    if (0..9).any(|i| entity.items[i].is_some()) {
+        return false;
+    }
+    let got = inv_slots(game, back, |v| {
+        let mut out: Vec<ItemStack> = Vec::new();
+        let mut addr: Option<String> = None;
+        for slot in v.iter_mut() {
+            if out.len() >= 9 {
+                break;
+            }
+            let Some(st) = slot.as_ref() else { continue };
+            if !is_package(&st.item) {
+                continue;
+            }
+            let to = name_text(st);
+            if *addr.get_or_insert_with(|| to.clone()) == to {
+                out.extend(slot.take());
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    if got.is_empty() {
+        return false;
+    }
+    game.container_changed((back[0], back[1], back[2]));
+    for (i, pkg) in got.into_iter().enumerate() {
+        entity.items[i] = Some(pkg);
+    }
+    true
 }
 
 // ---- the repackager, the placard and the factory gauge ----
@@ -39503,8 +39638,9 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 for d in SIX {
                     let at = add3(pos, d);
                     let own = addr.clone();
+                    let first = if packager_like(&game.native_block(at)) { 9 } else { 0 };
                     let taken = inv_slots(game, at, |v| {
-                        for slot in v.iter_mut() {
+                        for slot in v.iter_mut().skip(first) {
                             let take = slot.as_ref().map_or(false, |st| {
                                 let to = name_text(st);
                                 is_package(&st.item) && !(own.trim().is_empty() && to.trim().is_empty()) && (own.trim().is_empty() || !address_matches(&to, &own))
@@ -39765,7 +39901,35 @@ fn order_from(game: &mut Game<'_>, at: [i32; 3], item: &str, want: u32, dest: &s
         }
         take
     });
-    take.unwrap_or(0)
+    let take = take.unwrap_or(0);
+    if take > 0 {
+        stock_link_flash(game, at);
+    }
+    take
+}
+
+// PackagerBlockEntity.flashLink and PackagerLinkBlockEntity.playEffect: each Stock Link on the packager chirps and
+// sends up a wifi signal.
+fn stock_link_flash(game: &mut Game<'_>, packager: [i32; 3]) {
+    use horizon_client::particles::ParticleOptions;
+    for d in SIX {
+        let p = add3(packager, d);
+        if game.native_block(p) != STOCK_LINK_BLOCK || panel_attached(game, p) != Some([-d[0], -d[1], -d[2]]) {
+            continue;
+        }
+        sfx(game, "create:stock_link", p, 0.75, 1.25);
+        let face = game.native_block_property(p, "face").map(|v| v.to_string()).unwrap_or_default();
+        let out = game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)).unwrap_or([0, 0, 1]);
+        let mut at = [f64::from(p[0]) + 0.5, f64::from(p[1]) + 0.5, f64::from(p[2]) + 0.5];
+        for k in 0..3 {
+            at[k] += f64::from(out[k]) * 0.125;
+        }
+        if face == "wall" {
+            at[1] += 0.25;
+        }
+        at[1] += if face == "ceiling" { -1.0 } else { 1.0 };
+        let _ = game.native_send_particles(&ParticleOptions::named("create:wifi"), None, at, [0.0; 3], 0.0, 1);
+    }
 }
 
 // Packs the oldest order waiting here, with whatever else goes to the same place for the same recipe: up to nine stacks.
@@ -39880,13 +40044,7 @@ fn network_order_for(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, i
 // item as what to ask for, and how many of it are in the hand as how many; an empty hand clears them.
 fn network_click(game: &mut Game<'_>, pos: [i32; 3], block: &str, held: Option<ItemStack>) {
     let requester = block == REQUESTER_BLOCK;
-    if packager_like(block) && held.is_none() {
-        game.native_with_mod_block_entity(pos, |e| {
-            if get_int(&e.nbt, "cool", 0) <= 0 {
-                put_int(&mut e.nbt, "go", 1);
-                put_int(&mut e.nbt, "cool", 40);
-            }
-        });
+    if packager_like(block) && packager_use(game, pos, block, held.as_ref()) {
         return;
     }
     let name = held.as_ref().map(name_text).unwrap_or_default();
@@ -39906,6 +40064,61 @@ fn network_click(game: &mut Game<'_>, pos: [i32; 3], block: &str, held: Option<I
         }
         Some(_) => {}
     });
+}
+
+// PackagerBlock.useItemOn: a waiting package is taken by hand, a package held is unpacked into the storage behind.
+// Sneaking with an item places it instead, as do the wrench and the parts that go onto a packager.
+fn packager_handles(game: &mut Game<'_>, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
+    if let Some(h) = held {
+        let item = h.item.to_string();
+        if sneaking(game) || item == "create:wrench" || item == STOCK_LINK_BLOCK || item == GAUGE_BLOCK || item == FROGPORT_BLOCK {
+            return false;
+        }
+        if is_package(&item) || !name_text(h).is_empty() {
+            return true;
+        }
+    }
+    game.native_with_mod_block_entity(pos, |e| e.items.get(9).map_or(false, |s| s.is_some())).unwrap_or(false)
+}
+
+fn packager_use(game: &mut Game<'_>, pos: [i32; 3], block: &str, held: Option<&ItemStack>) -> bool {
+    let waiting = game
+        .native_with_mod_block_entity(pos, |e| {
+            if get_int(&e.nbt, "bz", 0) > 0 { None } else { e.items.get_mut(9).and_then(|s| s.take()) }
+        })
+        .flatten();
+    if let Some(pkg) = waiting {
+        let at = at_player(game, pos);
+        game.spawn_item(pkg, at, [0.0, 0.0, 0.0], 0);
+        game.native_block_entity_sync(pos);
+        return true;
+    }
+    let Some(h) = held else { return true };
+    if !is_package(&h.item) {
+        return false;
+    }
+    let free = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "bz", 0) <= 0 && e.items.get(9).map_or(true, |s| s.is_none()));
+    if block != PACKAGER_BLOCK || free != Some(true) {
+        return true;
+    }
+    let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return true };
+    let back = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
+    let mut one = h.clone();
+    one.count = 1;
+    if let Some(left) = packager_unwrap(game, back, direction_of(f), &one) {
+        take_held(game, 1);
+        if let Some(rest) = left {
+            let at = at_player(game, pos);
+            game.spawn_item(rest, at, [0.0, 0.0, 0.0], 0);
+        }
+        game.native_with_mod_block_entity(pos, |e| {
+            let opened = get_int(&e.nbt, "an", 0);
+            put_int(&mut e.nbt, "an", opened.wrapping_add(1));
+            put_int(&mut e.nbt, "bz", PACK_CYCLE as i32);
+        });
+        game.native_block_entity_sync(pos);
+    }
+    true
 }
 
 // ---- the display link and the display board ----
