@@ -17872,7 +17872,8 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         *canceled = true;
         return;
     }
-    if held_item.as_deref() == Some("create:wrench") && name.starts_with("create:") {
+    let pipe_swap = (name == PIPE || name == GLASS) && !crouching(game);
+    if held_item.as_deref() == Some("create:wrench") && name.starts_with("create:") && !pipe_swap {
         let crafter = name == "create:mechanical_crafter";
         if sneaking(game) || !crafter {
             if fresh_click(game, pos) {
@@ -17976,9 +17977,15 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                         n += 1;
                     }
                 }
-                let straight = (0..3).find(|a| open[*a][0] && open[*a][1]);
+                // two facing ends, one end (its line), or a pipe on its own (flat along x)
+                let straight = match n {
+                    0 => Some(0),
+                    1 => (0..3).find(|a| open[*a][0] || open[*a][1]),
+                    2 => (0..3).find(|a| open[*a][0] && open[*a][1]),
+                    _ => None,
+                };
                 match straight {
-                    Some(a) if n == 2 => {
+                    Some(a) => {
                         if let Some(st) = game.pack.assets.registry.default_state(GLASS) {
                             if game.native_set_block(&dim, pos, st, 3) {
                                 game.native_set_block_property(pos, "axis", axis_char(a));
@@ -32271,7 +32278,7 @@ fn link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             best = best.max(e.sig);
         }
     }
-    best = best.max(ctrl_signal(&key, pos, now));
+    best = best.max(ctrl_signal(&key, pos));
     let cur = game
         .native_block_property(pos, "power")
         .and_then(|v| v.to_string().parse::<i32>().ok())
@@ -32361,11 +32368,36 @@ fn link_submit(
     }
 }
 
+// The frequency box closest to where the line of sight meets the plane of the boxes, within a quarter block of it.
+fn link_slot_near(game: &Game<'_>, pos: [i32; 3]) -> Option<FilterSlot> {
+    let (o, d) = game.aim()?;
+    let mut best: Option<(f64, FilterSlot)> = None;
+    for slot in link_slots(game, pos) {
+        let a = axis_of(slot.normal);
+        if d[a].abs() < 1e-9 || d[a] * f64::from(slot.normal[a]) >= 0.0 {
+            continue;
+        }
+        let t = (slot.center[a] - o[a]) / d[a];
+        let gap = (0..3).filter(|k| *k != a).map(|k| (o[k] + d[k] * t - slot.center[k]).powi(2)).sum::<f64>().sqrt();
+        if t > 0.0 && gap <= 0.25 && best.as_ref().map_or(true, |b| gap < b.0) {
+            best = Some((gap, slot));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 // Right-click on a link. A frequency box (aim at it, it gets a frame): an item sets that box, a sneaking click removes
 // it. Anywhere else on the link: a wrench, or sneaking with an empty hand, switches between transmitter and receiver.
 fn link_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<&str>, canceled: &mut bool) -> bool {
     let sneak = sneaking(game);
-    let aimed = filter_slot_aimed(game, pos, LINK_BLOCK);
+    let aimed = filter_slot_aimed(game, pos, LINK_BLOCK).or_else(|| {
+        // the wrench is left strict, so that off the boxes it still switches the link
+        if held.is_none() || held == Some("create:wrench") {
+            None
+        } else {
+            link_slot_near(game, pos)
+        }
+    });
     // sneaking with a block in hand off the boxes is a normal placement
     if sneak && held.is_some() && held != Some("create:wrench") && aimed.is_none() {
         return false;
@@ -32580,6 +32612,13 @@ struct Ctrl {
 }
 
 static CTRL: Mutex<Option<Ctrl>> = Mutex::new(None);
+
+// The controller is read by the client and heard by the server, which count their ticks apart: what both look at is
+// timed on one clock, in milliseconds.
+fn ctrl_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64 + 1000
+}
 // what the controller is sending: button -> (where from, frequency key, tick it was last held)
 static CTRL_TX: Mutex<Option<HashMap<usize, ([i32; 3], String, i64)>>> = Mutex::new(None);
 // the air of a backtank item that is being placed, for the block entity it is about to get
@@ -32789,7 +32828,7 @@ fn creative(game: &Game<'_>) -> bool {
 // toggle() / toggleBindMode(pos): from IDLE into ACTIVE / BIND, from any other mode back to IDLE.
 fn ctrl_toggle(game: &mut Game<'_>, bind_at: Option<[i32; 3]>) {
     let mut c = ctrl_get();
-    c.last = game.ticks as i64;
+    c.last = ctrl_ms();
     log::info!("create: controller toggle: was active {}", c.active || c.bind);
     if c.active || c.bind {
         ctrl_put(c);
@@ -32855,7 +32894,6 @@ fn ctrl_tick(game: &mut Game<'_>) {
         game.native_controls_locked = false;
         return;
     }
-    let now = game.ticks as i64;
     let spectator = game.player.as_ref().map(|p| p.spectator).unwrap_or(false);
     // the escape key resets it (InputConstants.isKeyDown(window, 256))
     if spectator || game.keys.contains(&winit::keyboard::KeyCode::Escape) {
@@ -32944,7 +32982,7 @@ fn ctrl_tick(game: &mut Game<'_>) {
             let m = g.get_or_insert_with(HashMap::new);
             for i in 0..6 {
                 if pressed[i] && c.freq[i].len() > 1 {
-                    m.insert(i, (at, c.freq[i].clone(), now));
+                    m.insert(i, (at, c.freq[i].clone(), ctrl_ms()));
                 } else {
                     m.remove(&i);
                 }
@@ -32960,13 +32998,14 @@ fn ctrl_tick(game: &mut Game<'_>) {
 }
 
 // The strongest controller signal for a receiver of frequency `key` at `pos`.
-fn ctrl_signal(key: &str, pos: [i32; 3], now: i64) -> i32 {
+fn ctrl_signal(key: &str, pos: [i32; 3]) -> i32 {
+    let now = ctrl_ms();
     let mut best = 0;
     if let Ok(g) = CTRL_TX.lock() {
         if let Some(m) = g.as_ref() {
             for (p, k, at) in m.values() {
                 if k == key
-                    && now - *at <= 10
+                    && now - *at <= 500
                     && (p[0] - pos[0])
                         .abs()
                         .max((p[1] - pos[1]).abs())
@@ -33094,9 +33133,9 @@ fn controller_use(game: &mut Game<'_>, target: Option<([i32; 3], String)>, claim
         return;
     }
     let mut c = ctrl_get();
-    if now - c.last < 6 {
+    if ctrl_ms() - c.last < 300 {
         // the use key held down repeats: that is one click, not many
-        c.last = now;
+        c.last = ctrl_ms();
         ctrl_put(c);
         *claimed = true;
         return;
@@ -40583,6 +40622,18 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 
 // Draws each chain from this conveyor to a conveyor after it in position (the other end draws nothing), as links of
 // the vanilla chain along the line, and the packages on the chains.
+// Where this conveyor's strand to the one `off` away leaves this wheel and meets the other, from this block's corner:
+// 35 degrees off the line at a radius of 1.25, so the two conveyors' strands run side by side.
+fn chain_strand(off: [i32; 3], reversed: bool) -> ([f32; 3], [f32; 3]) {
+    let side = if reversed { -35.0f32 } else { 35.0 };
+    let a = (off[0] as f32).atan2(off[2] as f32) - side.to_radians();
+    let b = a + (180.0 + 2.0 * side).to_radians();
+    (
+        [0.5 + 1.25 * a.sin(), 1.0, 0.5 + 1.25 * a.cos()],
+        [off[0] as f32 + 0.5 + 1.25 * b.sin(), off[1] as f32 + 1.0, off[2] as f32 + 0.5 + 1.25 * b.cos()],
+    )
+}
+
 fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let links = chain_links(&entity.nbt);
     game.native_draw_block(draw, "create:chain_conveyor_casing_part", &[]);
@@ -40594,8 +40645,6 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
     game.native_draw_block(draw, "create:chain_conveyor_shaft_part", &[]);
     draw.pop();
-    let start = |l: [i32; 3]| [0.5f32 + l[0] as f32, 1.0 + l[1] as f32, 0.5 + l[2] as f32];
-    let here = [0.5f32, 1.0, 0.5];
     for off in &links {
         // the guard (conveyor_ports) turned toward each link
         if off[0] != 0 || off[2] != 0 {
@@ -40605,12 +40654,8 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
             game.native_draw_block(draw, "create:chain_conveyor_ports_part", &[]);
             draw.pop();
         }
-        if [0, 0, 0] >= [off[0], off[1], off[2]] && *off != [0, 0, 0] {
-            // the one whose position comes first draws the chain
-            continue;
-        }
-        let to = start(*off);
-        let v = [to[0] - here[0], to[1] - here[1], to[2] - here[2]];
+        let (from, to) = chain_strand(*off, speed < 0.0);
+        let v = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         if len < 0.1 {
             continue;
@@ -40627,7 +40672,7 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
         let n = len.ceil().max(1.0) as i32;
         for i in 0..n {
             let t = (i as f32 + 0.5) / n as f32;
-            let at = [here[0] + v[0] * t, here[1] + v[1] * t, here[2] + v[2] * t];
+            let at = [from[0] + v[0] * t, from[1] + v[1] * t, from[2] + v[2] * t];
             draw.push();
             draw.translate(at);
             draw.rotate_about(axis, deg, [0.0, 0.0, 0.0]);
@@ -40643,9 +40688,9 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
         let (Ok(li), Ok(prog)) = (li.parse::<i32>(), prog.parse::<f32>()) else { continue };
         let mut at = [0.5f32, 1.45, 0.5];
         if li >= 0 && (li as usize) < links.len() {
-            let to = start(links[li as usize]);
+            let (from, to) = chain_strand(links[li as usize], speed < 0.0);
             let t = prog / 1000.0;
-            at = [here[0] + (to[0] - here[0]) * t, here[1] + (to[1] - here[1]) * t - 0.45, here[2] + (to[2] - here[2]) * t];
+            at = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t - 0.45, from[2] + (to[2] - from[2]) * t];
         }
         let stack = ItemStack { item: Arc::from(item), count: 1, damage: 0, extra: None };
         draw.push();
@@ -43633,9 +43678,12 @@ fn frog_attach(game: &mut Game<'_>, port: [i32; 3]) -> bool {
     let eye = [pl.position[0], pl.position[1] + 1.62, pl.position[2]];
     let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
     let mut best: Option<(f64, [i32; 3], [i32; 3], i32)> = None;
-    for dx in -12..=12 {
+    // the chain passing closest to the port, for when none is looked at
+    let mut near_port: Option<(f64, [i32; 3], [i32; 3], i32)> = None;
+    let mouth = [f64::from(port[0]) + 0.5, f64::from(port[1]) + 0.5, f64::from(port[2]) + 0.5];
+    for dx in -24..=24 {
         for dy in -12..=12 {
-            for dz in -12..=12 {
+            for dz in -24..=24 {
                 let c = [port[0] + dx, port[1] + dy, port[2] + dz];
                 if game.native_block(c) != CHAIN_BLOCK {
                     continue;
@@ -43651,11 +43699,19 @@ fn frog_attach(game: &mut Game<'_>, port: [i32; 3]) -> bool {
                     if dist < 1.5 && best.map_or(true, |(bd, ..)| dist < bd) {
                         best = Some((dist, c, off, (u * 1000.0).round() as i32));
                     }
+                    let e = [b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2]];
+                    let along = (0..3).map(|k| (mouth[k] - a0[k]) * e[k]).sum::<f64>()
+                        / (0..3).map(|k| e[k] * e[k]).sum::<f64>().max(1e-9);
+                    let along = along.clamp(0.0, 1.0);
+                    let gap = (0..3).map(|k| (a0[k] + e[k] * along - mouth[k]).powi(2)).sum::<f64>().sqrt();
+                    if gap <= 5.0 && near_port.map_or(true, |(bd, ..)| gap < bd) {
+                        near_port = Some((gap, c, off, (along * 1000.0).round() as i32));
+                    }
                 }
             }
         }
     }
-    let Some((_, a, off, t)) = best else { return false };
+    let Some((_, a, off, t)) = best.or(near_port) else { return false };
     let point = frog_point(a, off, t);
     let rel = [
         ((point[0] - (f64::from(port[0]) + 0.5)) * 1000.0) as i32,
