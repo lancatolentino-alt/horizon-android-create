@@ -14356,6 +14356,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     requester_client(game);
     ride_tick(game);
     frog_client(game);
+    wifi_client(game);
     ticker_client(game);
     switch_client(game);
     elev_client(game);
@@ -39908,10 +39909,22 @@ fn order_from(game: &mut Game<'_>, at: [i32; 3], item: &str, want: u32, dest: &s
     take
 }
 
+// Wifi signals waiting for the window to draw them.
+static WIFI_FLASHES: Mutex<Vec<([f64; 3], std::time::Instant)>> = Mutex::new(Vec::new());
+
+fn wifi_client(game: &mut Game<'_>) {
+    use horizon_client::particles::ParticleOptions;
+    let flashes = WIFI_FLASHES.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    for (at, when) in flashes {
+        if when.elapsed().as_secs() < 2 {
+            game.particles.add_with(&ParticleOptions::named("create:wifi"), at, [0.0; 3], true, true);
+        }
+    }
+}
+
 // PackagerBlockEntity.flashLink and PackagerLinkBlockEntity.playEffect: each Stock Link on the packager chirps and
 // sends up a wifi signal.
 fn stock_link_flash(game: &mut Game<'_>, packager: [i32; 3]) {
-    use horizon_client::particles::ParticleOptions;
     for d in SIX {
         let p = add3(packager, d);
         if game.native_block(p) != STOCK_LINK_BLOCK || panel_attached(game, p) != Some([-d[0], -d[1], -d[2]]) {
@@ -39928,7 +39941,11 @@ fn stock_link_flash(game: &mut Game<'_>, packager: [i32; 3]) {
             at[1] += 0.25;
         }
         at[1] += if face == "ceiling" { -1.0 } else { 1.0 };
-        let _ = game.native_send_particles(&ParticleOptions::named("create:wifi"), None, at, [0.0; 3], 0.0, 1);
+        // particles are drawn by the window, which shares these statics with the server in this process
+        if let Ok(mut g) = WIFI_FLASHES.lock() {
+            g.retain(|f| f.1.elapsed().as_secs() < 2);
+            g.push((at, std::time::Instant::now()));
+        }
     }
 }
 
