@@ -16870,7 +16870,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == LOGIC_BE {
         let mut c = Compound::new();
-        for key in ["f0", "f1", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3"] {
+        for key in ["f0", "f1", "f2", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3"] {
             let text = get_text(&entity.nbt, key);
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
@@ -17532,6 +17532,13 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
         *canceled = true;
         return;
+    }
+    if held_item.as_deref() == Some(FROGPORT_BLOCK) {
+        if let Some(point) = chain_point_aimed(game) {
+            frog_select(game, pos, point);
+            *canceled = true;
+            return;
+        }
     }
     let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
     if is_cloth(&clicked) {
@@ -33027,6 +33034,15 @@ pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
         package_use(game, stack, claimed);
         return;
     }
+    // a chain with only air behind it: no block is clicked, the item is used
+    if &*stack.item == FROGPORT_BLOCK {
+        if let Some(point) = chain_point_aimed(game) {
+            let at = point.0;
+            frog_select(game, at, point);
+            *claimed = true;
+        }
+        return;
+    }
     let stack = &game.held().cloned().filter(|h| h.item == stack.item).unwrap_or_else(|| stack.clone());
     if &*stack.item == CONTROLLER || &*stack.item == FILTER || &*stack.item == ATTR_FILTER {
         log::info!("create: use_item {} (sneaking {})", stack.item, sneaking(game));
@@ -33088,11 +33104,14 @@ pub fn use_item_on(
     game: &mut Game<'_>,
     stack: &ItemStack,
     pos: [i32; 3],
-    _face: [i32; 3],
+    face: [i32; 3],
     claimed: &mut bool,
 ) {
     saved_reapply(game);
     let item = stack.item.to_string();
+    if item == FROGPORT_BLOCK {
+        frog_placing(game, pos, face);
+    }
     if net_item(&item) {
         let net = stack_net(game, stack);
         // only a Stock Link can start a network of its own
@@ -39350,6 +39369,9 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
     }
     let mut changed = false;
+    if entity.nbt.get(&JavaString::from("ct")).is_none() && frog_take_selection(game, pos, &mut entity.nbt) {
+        changed = true;
+    }
     // manualOpenAnimationProgress: the mouth opens while someone has the screen open (their presses come every 10 ticks)
     let open_for = get_int(&entity.nbt, "fopen", 0);
     if open_for > 0 {
@@ -40624,13 +40646,15 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 // the vanilla chain along the line, and the packages on the chains.
 // Where this conveyor's strand to the one `off` away leaves this wheel and meets the other, from this block's corner:
 // 35 degrees off the line at a radius of 1.25, so the two conveyors' strands run side by side.
+const CHAIN_Y: f32 = 0.375;
+
 fn chain_strand(off: [i32; 3], reversed: bool) -> ([f32; 3], [f32; 3]) {
     let side = if reversed { -35.0f32 } else { 35.0 };
     let a = (off[0] as f32).atan2(off[2] as f32) - side.to_radians();
     let b = a + (180.0 + 2.0 * side).to_radians();
     (
-        [0.5 + 1.25 * a.sin(), 1.0, 0.5 + 1.25 * a.cos()],
-        [off[0] as f32 + 0.5 + 1.25 * b.sin(), off[1] as f32 + 1.0, off[2] as f32 + 0.5 + 1.25 * b.cos()],
+        [0.5 + 1.25 * a.sin(), CHAIN_Y, 0.5 + 1.25 * a.cos()],
+        [off[0] as f32 + 0.5 + 1.25 * b.sin(), off[1] as f32 + CHAIN_Y, off[2] as f32 + 0.5 + 1.25 * b.cos()],
     )
 }
 
@@ -40670,13 +40694,22 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
             ([cross[0] / cl, 0.0, cross[2] / cl], dir[1].clamp(-1.0, 1.0).acos().to_degrees())
         };
         let n = len.ceil().max(1.0) as i32;
-        for i in 0..n {
-            let t = (i as f32 + 0.5) / n as f32;
+        let step = len / n as f32;
+        let travel = (draw.game_time as f64 + f64::from(draw.partial)) * speed.abs() / 360.0;
+        let phase = (travel / f64::from(step)).fract() as f32;
+        // one piece more than the length holds: the first and the last are cut off at the ends
+        for i in 0..=n {
+            let start = ((i as f32 - 1.0 + phase) * step).max(0.0);
+            let end = ((i as f32 + phase) * step).min(len);
+            if end - start < 0.01 {
+                continue;
+            }
+            let t = (start + end) * 0.5 / len;
             let at = [from[0] + v[0] * t, from[1] + v[1] * t, from[2] + v[2] * t];
             draw.push();
             draw.translate(at);
             draw.rotate_about(axis, deg, [0.0, 0.0, 0.0]);
-            draw.scale([1.0, len / n as f32, 1.0]);
+            draw.scale([1.0, end - start, 1.0]);
             draw.translate([-0.5, -0.5, -0.5]);
             game.native_draw_block(draw, "minecraft:iron_chain", &[("axis", "y")]);
             draw.pop();
@@ -43644,13 +43677,14 @@ fn frog_node(nbt: &Compound) -> Option<[i32; 3]> {
     frog_chain(nbt).map(|(a, off, t)| if t < 500 { a } else { add3(a, off) })
 }
 
-// The point on the chain, in the world.
+// The point on the chain, in the world: on the strand from conveyor `a` to the one `off` away.
 fn frog_point(a: [i32; 3], off: [i32; 3], t: i32) -> [f64; 3] {
     let k = f64::from(t) / 1000.0;
+    let (from, to) = chain_strand(off, false);
     [
-        f64::from(a[0]) + 0.5 + f64::from(off[0]) * k,
-        f64::from(a[1]) + 1.0 + f64::from(off[1]) * k,
-        f64::from(a[2]) + 0.5 + f64::from(off[2]) * k,
+        f64::from(a[0]) + f64::from(from[0]) + f64::from(to[0] - from[0]) * k,
+        f64::from(a[1]) + f64::from(from[1]) + f64::from(to[1] - from[1]) * k,
+        f64::from(a[2]) + f64::from(from[2]) + f64::from(to[2] - from[2]) * k,
     ]
 }
 
@@ -43689,12 +43723,7 @@ fn frog_attach(game: &mut Game<'_>, port: [i32; 3]) -> bool {
                     continue;
                 }
                 for off in chain_links_at(game, c) {
-                    let b = add3(c, off);
-                    // a chain is looked at from the conveyor that comes first
-                    if c > b {
-                        continue;
-                    }
-                    let (a0, b0) = (frog_point(c, [0, 0, 0], 0), frog_point(c, off, 1000));
+                    let (a0, b0) = (frog_point(c, off, 0), frog_point(c, off, 1000));
                     let (dist, u) = ray_to_chain(eye, look, a0, b0);
                     if dist < 1.5 && best.map_or(true, |(bd, ..)| dist < bd) {
                         best = Some((dist, c, off, (u * 1000.0).round() as i32));
@@ -43755,6 +43784,97 @@ fn chain_send_at(game: &mut Game<'_>, a: [i32; 3], off: [i32; 3], t: i32, pkg: I
         }
     });
     slot
+}
+
+// PackagePortTargetSelectionHandler: with a Frogport in the hand, a click on a chain picks that point (nothing is placed);
+// the Frogport placed next takes it, if the point is within packagePortRange (5) of the middle of its bottom face and
+// not below it. Kept per player: (conveyor, link, thousandths along, the cells the Frogport may be placed in).
+type FrogSel = ([i32; 3], [i32; 3], i32, Vec<[i32; 3]>);
+static FROG_SEL: Mutex<Option<HashMap<String, FrogSel>>> = Mutex::new(None);
+const PORT_REACH: f64 = 5.0;
+
+fn frog_who(game: &Game<'_>) -> String {
+    game.native_acting_player().map(|p| format!("{:?}", p.uuid)).unwrap_or_default()
+}
+
+// The point of a chain under the crosshair, within reach.
+fn chain_point_aimed(game: &mut Game<'_>) -> Option<([i32; 3], [i32; 3], i32)> {
+    let (o, d) = game.aim()?;
+    let here = [o[0].floor() as i32, o[1].floor() as i32, o[2].floor() as i32];
+    let mut best: Option<(f64, [i32; 3], [i32; 3], i32)> = None;
+    for dx in -24..=24 {
+        for dy in -12..=12 {
+            for dz in -24..=24 {
+                let c = [here[0] + dx, here[1] + dy, here[2] + dz];
+                if game.native_block(c) != CHAIN_BLOCK {
+                    continue;
+                }
+                for off in chain_links_at(game, c) {
+                    let (a0, b0) = (frog_point(c, off, 0), frog_point(c, off, 1000));
+                    let (dist, u) = ray_to_chain(o, d, a0, b0);
+                    let reach = (0..3).map(|k| (a0[k] + (b0[k] - a0[k]) * u - o[k]).powi(2)).sum::<f64>().sqrt();
+                    if dist < 0.35 && reach < 7.0 && best.map_or(true, |(bd, ..)| dist < bd) {
+                        best = Some((dist, c, off, (u * 1000.0).round() as i32));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, c, off, t)| (c, off, t))
+}
+
+fn frog_select(game: &mut Game<'_>, at: [i32; 3], point: ([i32; 3], [i32; 3], i32)) {
+    if !fresh_click(game, at) {
+        return;
+    }
+    let who = frog_who(game);
+    FROG_SEL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(who, (point.0, point.1, point.2, Vec::new()));
+    say(game, "Chain point selected: place the Frogport within 5 blocks, level with it or lower");
+    sfx(game, "minecraft:block.chain.hit", at, 0.8, 1.2);
+}
+
+// The Frogport about to be placed: where it can end up.
+fn frog_placing(game: &mut Game<'_>, pos: [i32; 3], face: [i32; 3]) {
+    let who = frog_who(game);
+    let replace = game.native_block(pos) != FROGPORT_BLOCK;
+    if let Some(sel) = FROG_SEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get_mut(&who)) {
+        sel.3 = vec![add3(pos, face)];
+        if replace {
+            sel.3.push(pos);
+        }
+    }
+}
+
+fn frog_take_selection(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
+    let found = {
+        let mut guard = FROG_SEL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return false };
+        let Some(who) = map.iter().find(|(_, s)| s.3.contains(&pos)).map(|(w, _)| w.clone()) else { return false };
+        map.remove(&who)
+    };
+    let Some((a, off, t, _)) = found else { return false };
+    if !chain_links_at(game, a).contains(&off) {
+        return false;
+    }
+    let point = frog_point(a, off, t);
+    let rel = [
+        point[0] - (f64::from(pos[0]) + 0.5),
+        point[1] - f64::from(pos[1]),
+        point[2] - (f64::from(pos[2]) + 0.5),
+    ];
+    if rel[1] < 0.0 {
+        say(game, "Cannot connect downward");
+        return false;
+    }
+    if rel.iter().map(|v| v * v).sum::<f64>().sqrt() > PORT_REACH {
+        say(game, "Too far away");
+        return false;
+    }
+    nbt.insert(JavaString::from("ct"), Tag::IntArray(vec![a[0], a[1], a[2], off[0], off[1], off[2], t]));
+    let tongue = [rel[0], rel[1] - 0.5, rel[2]].map(|v| (v * 1000.0) as i32);
+    nbt.insert(JavaString::from("fto"), Tag::IntArray(tongue.to_vec()));
+    say(game, "Frogport connected to the chain");
+    true
 }
 
 // PackagePortScreen: the address the port catches packages for (an empty one matches packages with none; * is a wildcard)
@@ -45098,7 +45218,7 @@ fn chain_preview(game: &Game<'_>, from: [i32; 3], links: &[[i32; 3]]) -> Option<
     let off = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let cost = chain_cost(off);
     let have = game.held().map_or(0, |h| h.count);
-    let end = [f64::from(to[0]) + 0.5, f64::from(to[1]) + 1.0, f64::from(to[2]) + 0.5];
+    let end = [f64::from(to[0]) + 0.5, f64::from(to[1]) + f64::from(CHAIN_Y), f64::from(to[2]) + 0.5];
     let (color, text) = if links.contains(&off) {
         (0xFFD24A, format!("Already connected: using it removes the chain (+{cost})"))
     } else if chain_len(off) > CHAIN_MAX_LEN {
@@ -45120,7 +45240,7 @@ fn chain_preview_draw(game: &Game<'_>, pos: [i32; 3], links: &[[i32; 3]], draw: 
         return;
     }
     let Some((end, color, _)) = chain_preview(game, pos, links) else { return };
-    let start = [0.5f64, 1.0, 0.5];
+    let start = [0.5f64, f64::from(CHAIN_Y), 0.5];
     let to = [end[0] - f64::from(pos[0]), end[1] - f64::from(pos[1]), end[2] - f64::from(pos[2])];
     let v = [to[0] - start[0], to[1] - start[1], to[2] - start[2]];
     let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
