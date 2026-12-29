@@ -214,6 +214,10 @@ impl Game<'_> {
         if self.host_close_menu(uuid) {
             return;
         }
+        // Inside that player's own turn the server is not at hand here.
+        if self.lan.is_none() && self.lan_acting_uuid == Some(uuid) {
+            super::lan_stations::CLOSE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(conn) = self.native_conn(uuid)
             && let Some(host) = self.lan.as_mut()
             && host

@@ -57,6 +57,11 @@ fn menu_of(kind: StationKind) -> Option<(&'static str, Kind, std::ops::Range<usi
     })
 }
 
+/// A mod asked, during a screen button press, to close the presser's screen
+/// (`native_close_menu`); the press closes it once the player's turn ends.
+pub(super) static CLOSE_ASKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Game<'_> {
     /// A workstation a guest's use opened (`ServerPlayer.openMenu`); false
     /// when guests can't use that one yet.
@@ -438,7 +443,19 @@ impl Game<'_> {
                 // its own host too (`lan.rs:165`), so this one path covers
                 // both single player and a LAN guest.
                 let mut carried = g.carried.clone();
-                self.mod_menu_button(pos, id, &mut carried);
+                // The press runs as the player who made it (as a block use
+                // does): a mod's button can ask who that is, send them a
+                // message and close their screen.
+                CLOSE_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
+                let acted = self.as_guest(host, conn, |game| {
+                    game.mod_menu_button(pos, id, &mut carried);
+                });
+                if acted.is_none() {
+                    self.mod_menu_button(pos, id, &mut carried);
+                }
+                if CLOSE_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    host.hub.close_container(conn);
+                }
                 if host.hub.guest(conn).is_some_and(|g| g.carried != carried) {
                     let net = host.hub.stack(&carried);
                     if let Some(g) = host.hub.guest_mut(conn) {
