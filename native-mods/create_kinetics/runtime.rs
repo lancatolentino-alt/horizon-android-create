@@ -38,7 +38,9 @@ const CRANK_TICKS: i32 = 12;
 const NET_LIMIT: usize = 2048;
 const DEPOT_BLOCK: &str = "create:depot";
 const DEPOT_BE: &str = "create:depot_be";
-const HANDLE_RPM: f32 = 16.0;
+const HANDLE_RPM: f32 = 32.0;
+// ceil(45 degrees / (32 rpm = 9.6 degrees a tick))
+const HANDLE_TICKS: i32 = 5;
 // A flat item (a sheet, an ingot, a stick) lies down; an item with a solid model (a block) does not.
 fn flat_item(game: &Game<'_>, stack: &ItemStack) -> bool {
     !game
@@ -8282,7 +8284,7 @@ fn valve_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32
     let mut open = if nbt.get(&JavaString::from("vo")).is_some() {
         get_f32(nbt, "vo")
     } else {
-        1.0
+        0.0
     };
     if speed.abs() >= 1.0 {
         open = (open + speed * 0.004).clamp(0.0, 1.0);
@@ -16848,6 +16850,12 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     if me.kind == Kind::Valve {
         valve_tick(game, pos, &mut entity.nbt, out.speed);
     }
+    if me.kind == Kind::Handle && out.speed.abs() >= 1.0 {
+        // how far the handle has been turned, for the picture
+        let turned = (get_f32(&entity.nbt, "ha") + out.speed * 0.3).rem_euclid(360.0);
+        put_f32(&mut entity.nbt, "ha", turned);
+        game.native_block_entity_sync(pos);
+    }
     if me.kind == Kind::Fan {
         fan_tick(game, pos, me.front, out.speed);
     }
@@ -17104,6 +17112,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "load", get_int(&entity.nbt, "load", 0));
         put_int(&mut c, "cap", get_int(&entity.nbt, "cap", 0));
         put_f32(&mut c, "sqm", get_f32(&entity.nbt, "sqm"));
+        put_f32(&mut c, "ha", get_f32(&entity.nbt, "ha"));
         // the way to the block feeding this one: a gearbox draws each of its shaft halves by it
         if let Some(p) = get_parent(&entity.nbt) {
             c.insert(JavaString::from("parent"), Tag::IntArray(p.to_vec()));
@@ -18263,18 +18272,25 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if me.kind == Kind::Piston && held_item.is_none() && fresh_click(game, pos) {
         piston_info(game, pos, &me);
     }
-    if me.kind == Kind::Handle {
-        let now = game.ticks as i32;
-        let until = now.wrapping_add(CRANK_TICKS);
-        let _ = game.native_with_mod_block_entity(pos, move |e| {
-            let last = get_int(&e.nbt, "until", now.wrapping_sub(100));
-            if now.wrapping_sub(last) > 10 {
-                let d = get_int(&e.nbt, "hdir", 1);
-                put_int(&mut e.nbt, "hdir", -d);
+    if me.kind == Kind::Handle && held_item.as_deref() != Some("create:wrench") {
+        if fresh_click(game, pos) {
+            let now = game.ticks as i32;
+            let until = now.wrapping_add(HANDLE_TICKS);
+            let dir = if crouching(game) { -1 } else { 1 };
+            let started = game.native_with_mod_block_entity(pos, move |e| {
+                if get_int(&e.nbt, "until", now.wrapping_sub(1)).wrapping_sub(now) > 0 {
+                    return false;
+                }
+                put_int(&mut e.nbt, "hdir", dir);
+                put_int(&mut e.nbt, "until", until);
+                true
+            });
+            if started == Some(true) {
+                sfx(game, "create:cranking", pos, 0.5, 1.0);
             }
-            put_int(&mut e.nbt, "until", until);
-        });
-        sfx(game, "create:cranking", pos, 0.5, 1.0);
+        }
+        *canceled = true;
+        return;
     }
     if me.kind == Kind::Crank {
         let until = (game.ticks as i32).wrapping_add(CRANK_TICKS);
@@ -19611,6 +19627,22 @@ pub fn submit(
         submit_halves(game, pos, block, state, entity, draw);
         return;
     }
+    if block == "create:copper_valve_handle" {
+        let Some(facing) = game.native_block_state_property(state, "facing").map(|v| v.to_string()) else { return };
+        let Some(front) = parse_dir(&facing) else { return };
+        let speed = f64::from(get_f32(&entity.nbt, "speed"));
+        let turned = f64::from(get_f32(&entity.nbt, "ha")) + speed * 0.3 * f64::from(draw.partial);
+        let mut about = [0.0f32; 3];
+        about[axis_of(front)] = 1.0;
+        draw.push();
+        draw.rotate_about(about, turned as f32, [0.5, 0.5, 0.5]);
+        game.native_draw_block(draw, "create:copper_valve_handle_part", &[("facing", facing.as_str())]);
+        draw.pop();
+        if speed == 0.0 {
+            draw.keep();
+        }
+        return;
+    }
     // (part, state property of the block, property of the part, 0 spin / 1 press / 2 wheel)
     let (part, prop, part_prop, anim) = match block {
         "create:shaft"
@@ -20310,6 +20342,18 @@ pub fn placement(
     answer: &mut Option<Option<BlockStateId>>,
 ) {
     let name = level.facts.get(state).name.to_string();
+    if name == CHAIN_BLOCK {
+        // ChainConveyorBlock.getStateForPlacement: the wheel is three blocks wide
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let at = BlockPos::new(context.pos.x + dx, context.pos.y, context.pos.z + dz);
+                if level.facts.get(level.block_state(at)).name.to_string() == CHAIN_BLOCK {
+                    *answer = Some(None);
+                    return;
+                }
+            }
+        }
+    }
     if name == PIPE || name == ENC_PIPE || name == TANK || name == GLASS {
         fluid_placement(level, state, context, &name, answer);
         return;
@@ -20779,7 +20823,14 @@ pub fn placement(
         // Directions where the neighbour can take a shaft end.
         let mut facing = match kind {
             Kind::Motor => neg(look),
-            Kind::Crank | Kind::Handle => neg(look),
+            Kind::Crank | Kind::Handle => {
+                let n = context.face.normal();
+                if n == [0, 0, 0] {
+                    neg(look)
+                } else {
+                    n
+                }
+            }
             Kind::Psi => neg(look),
             Kind::Bearing | Kind::Windmill => neg(look),
             Kind::Drill => look,
@@ -20802,6 +20853,7 @@ pub fn placement(
         if let Some(d) = feeding.first() {
             facing = match kind {
                 Kind::Motor => *d,
+                Kind::Crank | Kind::Handle if context.sneaking => facing,
                 Kind::Crank | Kind::Drill | Kind::Handle | Kind::Fan | Kind::Bearing | Kind::Windmill | Kind::Arm => neg(*d),
                 _ => facing,
             };
@@ -21101,7 +21153,14 @@ pub fn placement(
         // Directions where the neighbour can take a shaft end.
         let mut facing = match kind {
             Kind::Motor => neg(look),
-            Kind::Crank | Kind::Handle => neg(look),
+            Kind::Crank | Kind::Handle => {
+                let n = context.face.normal();
+                if n == [0, 0, 0] {
+                    neg(look)
+                } else {
+                    n
+                }
+            }
             Kind::Psi => neg(look),
             Kind::Bearing | Kind::Windmill => neg(look),
             // as in Create: towards the player, away from them when sneaking
@@ -21131,6 +21190,7 @@ pub fn placement(
         if let Some(d) = feeding.first() {
             facing = match kind {
                 Kind::Motor => *d,
+                Kind::Crank | Kind::Handle if context.sneaking => facing,
                 Kind::Crank
                 | Kind::Drill
                 | Kind::Handle
@@ -35690,6 +35750,10 @@ pub fn tooltip(
     stack: &ItemStack,
     lines: &mut Vec<(horizon_client::text::Text, u32)>,
 ) {
+    if is_backtank(&stack.item) {
+        let line = format!("Air: {}%", air_of(game, stack) * 100 / TANK_AIR);
+        lines.push((horizon_client::text::Text::literal(line), 0xFFAAAAAA));
+    }
     if &*stack.item == FILTER {
         flt_tooltip(game, stack, lines);
         return;
@@ -39007,6 +39071,43 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     }
 }
 
+// The blocks that make up the storage at `at`: a double chest is one inventory of two blocks.
+fn store_spots(game: &Game<'_>, at: [i32; 3]) -> Vec<[i32; 3]> {
+    let mut spots = vec![at];
+    let name = game.native_block(at).to_string();
+    if name.ends_with("chest") {
+        let kind = game.native_block_property(at, "type").map(|v| v.to_string());
+        let facing = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v));
+        if let (Some(kind), Some(f)) = (kind, facing) {
+            let side = match kind.as_str() {
+                "left" => Some(cw(f)),
+                "right" => Some(neg(cw(f))),
+                _ => None,
+            };
+            if let Some(d) = side {
+                let other = add3(at, d);
+                if game.native_block(other) == name {
+                    spots.push(other);
+                }
+            }
+        }
+    }
+    spots
+}
+
+// Everything in the storage at `at`.
+fn store_items(game: &mut Game<'_>, at: [i32; 3]) -> Vec<ItemStack> {
+    let mut out = Vec::new();
+    for q in store_spots(game, at) {
+        out.extend(inv_slots(game, q, |v| v.iter().flatten().cloned().collect::<Vec<_>>()).unwrap_or_default());
+    }
+    out
+}
+
+fn store_count(game: &mut Game<'_>, at: [i32; 3], item: &str) -> u32 {
+    store_items(game, at).iter().filter(|s| *s.item == *item).map(|s| s.count).sum()
+}
+
 // The slots behind a packager, with the other half of a double chest.
 fn packager_snapshot(game: &mut Game<'_>, at: [i32; 3]) -> Vec<([i32; 3], Vec<Option<ItemStack>>)> {
     let name = game.native_block(at).to_string();
@@ -39076,45 +39177,50 @@ fn packager_unwrap(game: &mut Game<'_>, back: [i32; 3], behind: Direction, st: &
 // Shulker boxes stay; a package met before anything else is sent as it is.
 fn packager_take(game: &mut Game<'_>, back: [i32; 3]) -> (Vec<ItemStack>, Option<ItemStack>) {
     let mut out: Vec<ItemStack> = Vec::new();
-    let Some(mut slots) = inv_slots(game, back, |v| v.clone()) else { return (out, None) };
     let mut ready = None;
-    let mut took = false;
-    for slot in slots.iter_mut() {
-        let Some(st) = slot.as_mut() else { continue };
-        if st.item.ends_with("shulker_box") {
-            continue;
+    for spot in store_spots(game, back) {
+        if ready.is_some() {
+            break;
         }
-        if is_package(&st.item) {
-            if out.is_empty() {
-                ready = slot.take();
-                took = true;
-                break;
+        let Some(mut slots) = inv_slots(game, spot, |v| v.clone()) else { continue };
+        let mut took = false;
+        for slot in slots.iter_mut() {
+            let Some(st) = slot.as_mut() else { continue };
+            if st.item.ends_with("shulker_box") {
+                continue;
             }
-            continue;
-        }
-        let max = dep_max_stack(game, &st.item);
-        for have in out.iter_mut() {
-            if st.count > 0 && same_stack(have, st) && have.count < max {
-                let n = (max - have.count).min(st.count);
-                have.count += n;
-                st.count -= n;
+            if is_package(&st.item) {
+                if out.is_empty() {
+                    ready = slot.take();
+                    took = true;
+                    break;
+                }
+                continue;
+            }
+            let max = dep_max_stack(game, &st.item);
+            for have in out.iter_mut() {
+                if st.count > 0 && same_stack(have, st) && have.count < max {
+                    let n = (max - have.count).min(st.count);
+                    have.count += n;
+                    st.count -= n;
+                    took = true;
+                }
+            }
+            if st.count > 0 && out.len() < 9 {
+                let mut part = st.clone();
+                part.count = st.count.min(max);
+                st.count -= part.count;
+                out.push(part);
                 took = true;
             }
+            if st.count == 0 {
+                *slot = None;
+            }
         }
-        if st.count > 0 && out.len() < 9 {
-            let mut part = st.clone();
-            part.count = st.count.min(max);
-            st.count -= part.count;
-            out.push(part);
-            took = true;
+        if took {
+            let _ = inv_slots(game, spot, |v| *v = slots);
+            game.container_changed((spot[0], spot[1], spot[2]));
         }
-        if st.count == 0 {
-            *slot = None;
-        }
-    }
-    if took {
-        let _ = inv_slots(game, back, |v| *v = slots);
-        game.container_changed((back[0], back[1], back[2]));
     }
     (out, ready)
 }
@@ -39885,7 +39991,7 @@ fn stock_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
 fn order_from(game: &mut Game<'_>, at: [i32; 3], item: &str, want: u32, dest: &str, recipe: &str) -> u32 {
     let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return 0 };
     let back = [at[0] - f[0], at[1] - f[1], at[2] - f[2]];
-    let have = inv_slots(game, back, |v| v.iter().flatten().filter(|st| *st.item == *item).map(|st| st.count).sum::<u32>()).unwrap_or(0);
+    let have = store_count(game, back, item);
     let take = game.native_with_mod_block_entity(at, |e| {
         let mut queue = get_text(&e.nbt, "q");
         let queued: u32 = queue
@@ -39968,30 +40074,30 @@ fn pack_queued(game: &mut Game<'_>, entity: &mut ModBlockEntity, back: [i32; 3])
         if room == 0 {
             break;
         }
-        let got = inv_slots(game, back, |v| {
-            let mut out: Vec<ItemStack> = Vec::new();
-            let mut left = need;
-            for slot in v.iter_mut() {
-                if left == 0 || out.len() >= room {
-                    break;
+        let mut got: Vec<ItemStack> = Vec::new();
+        let mut left = need;
+        for spot in store_spots(game, back) {
+            let _ = inv_slots(game, spot, |v| {
+                for slot in v.iter_mut() {
+                    if left == 0 || got.len() >= room {
+                        break;
+                    }
+                    let Some(st) = slot else { continue };
+                    if *st.item != *item {
+                        continue;
+                    }
+                    let n = st.count.min(left);
+                    let mut part = st.clone();
+                    part.count = n;
+                    st.count -= n;
+                    left -= n;
+                    if st.count == 0 {
+                        *slot = None;
+                    }
+                    got.push(part);
                 }
-                let Some(st) = slot else { continue };
-                if *st.item != *item {
-                    continue;
-                }
-                let n = st.count.min(left);
-                let mut part = st.clone();
-                part.count = n;
-                st.count -= n;
-                left -= n;
-                if st.count == 0 {
-                    *slot = None;
-                }
-                out.push(part);
-            }
-            out
-        })
-        .unwrap_or_default();
+            });
+        }
         let total: u32 = got.iter().map(|s| s.count).sum();
         // nothing of it left in the storage: the order for it is dropped
         entry.1 = if total == 0 { 0 } else { need.saturating_sub(total) };
@@ -40003,7 +40109,9 @@ fn pack_queued(game: &mut Game<'_>, entity: &mut ModBlockEntity, back: [i32; 3])
     if taken.is_empty() {
         return false;
     }
-    game.container_changed((back[0], back[1], back[2]));
+    for spot in store_spots(game, back) {
+        game.container_changed((spot[0], spot[1], spot[2]));
+    }
     let mut pkg = make_package(taken, "", game.ticks as u64);
     set_name(&mut pkg, &first.2);
     if !first.3.is_empty() {
@@ -40911,7 +41019,6 @@ fn chain_strand(off: [i32; 3], reversed: bool) -> ([f32; 3], [f32; 3]) {
 
 fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let links = chain_links(&entity.nbt);
-    game.native_draw_block(draw, "create:chain_conveyor_casing_part", &[]);
     chain_preview_draw(game, pos, &links, draw);
     frog_preview_draw(game, pos, draw);
     // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
@@ -40919,6 +41026,7 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     let deg = spin_degrees(pos, 1, speed, draw);
     draw.push();
     draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
+    game.native_draw_block(draw, "create:chain_conveyor_wheel_part", &[]);
     game.native_draw_block(draw, "create:chain_conveyor_shaft_part", &[]);
     draw.pop();
     for off in &links {
@@ -41100,7 +41208,7 @@ fn ticker_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str) -> String {
     for at in packagers {
         let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { continue };
         let back = [at[0] - f[0], at[1] - f[1], at[2] - f[2]];
-        let found = inv_slots(game, back, |v| v.iter().flatten().map(|s| (s.item.to_string(), s.count)).collect::<Vec<_>>()).unwrap_or_default();
+        let found: Vec<(String, u32)> = store_items(game, back).iter().map(|s| (s.item.to_string(), s.count)).collect();
         for (item, count) in found {
             match totals.iter_mut().find(|t| t.0 == item) {
                 Some(t) => t.1 += count,
@@ -42742,7 +42850,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         let units = if get_int(&entity.nbt, &gk("u", s), 1) == 1 { 1 } else { 64 };
         let want = get_int(&entity.nbt, &gk("a", s), 0).max(0) as u32 * units;
         let have = match stocked {
-            Some(store) => inv_slots(game, store, |v| v.iter().flatten().filter(|st| *st.item == *item).map(|st| st.count).sum::<u32>()).unwrap_or(0),
+            Some(store) => store_count(game, store, &item),
             _ => network_stock(game, pos, &net, &item),
         };
         if get_int(&entity.nbt, &gk("hv", s), -1) != have as i32 {
