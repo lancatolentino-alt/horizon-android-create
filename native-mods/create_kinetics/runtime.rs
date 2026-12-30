@@ -16943,6 +16943,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "fano", get_int(&entity.nbt, "fano", 0));
         put_int(&mut c, "fd", get_int(&entity.nbt, "fd", 0));
         put_text(&mut c, "fpk", &get_text(&entity.nbt, "fpk"));
+        put_int(&mut c, "fseq", get_int(&entity.nbt, "fseq", 0));
         if let Some(v) = entity.nbt.get(&JavaString::from("fto")) {
             c.insert(JavaString::from("fto"), v.clone());
         }
@@ -20411,7 +20412,27 @@ pub fn placement(
         directed_placement(level, state, context, answer, "face");
         return;
     }
-    if name == LINK_BLOCK || name == ELEV_CONTACT || name == DISPLAY_LINK_BLOCK || packager_like(&name) {
+    if packager_like(&name) {
+        let holds = |d: [i32; 3]| {
+            let at = BlockPos::new(context.pos.x + d[0], context.pos.y + d[1], context.pos.z + d[2]);
+            let n = level.facts.get(level.block_state(at)).name.to_string();
+            n.ends_with("chest") || n.ends_with("shulker_box") || n.ends_with("furnace") || n.ends_with("item_vault")
+                || matches!(n.as_str(), "minecraft:barrel" | "minecraft:hopper" | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:smoker" | "minecraft:crafter")
+        };
+        // the block clicked first, then any other side
+        let clicked = neg(context.face.normal());
+        let found = std::iter::once(clicked).chain(SIX).find(|d| *d != [0, 0, 0] && holds(*d));
+        let facing = match found {
+            Some(d) => neg(d),
+            None => {
+                let look = nearest_looking(context.yaw, context.pitch);
+                if context.sneaking { look } else { neg(look) }
+            }
+        };
+        *answer = Some(level.native_state_with_property(state, "facing", dir_name(facing)));
+        return;
+    }
+    if name == LINK_BLOCK || name == ELEV_CONTACT || name == DISPLAY_LINK_BLOCK {
         // stuck to the side you clicked, facing out
         *answer = Some(level.native_state_with_property(state, "facing", dir_name(context.face.normal())));
         return;
@@ -39605,7 +39626,7 @@ fn frog_export(game: &mut Game<'_>, pos: [i32; 3], nbt: &Compound, here: &[([i32
         return chain_send_at(game, a, off, t, pkg);
     }
     if let Some(conv) = chain_near_port(game, pos) {
-        return chain_send(game, conv, pkg);
+        return chain_send(game, conv, wheel_angle([pos[0] - conv[0], 0, pos[2] - conv[2]]), pkg);
     }
     if let Some((to, _)) = here.iter().find(|(p, a)| address_matches(&dest, a) && near(*p, pos, PORT_RANGE)) {
         return deliver_to_port(game, *to, pkg);
@@ -39882,7 +39903,7 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
         } else if let Some(conv) = if postbox { None } else { chain_near_port(game, pos) } {
             // FrogportBlockEntity: the package goes out on the chain conveyor by the port
             if let Some(pkg) = left.take() {
-                left = chain_send(game, conv, pkg);
+                left = chain_send(game, conv, wheel_angle([pos[0] - conv[0], 0, pos[2] - conv[2]]), pkg);
             }
         } else if let Some((to, _)) = here.iter().find(|(p, a)| address_matches(&dest, a) && near(*p, pos, PORT_RANGE)) {
             if let Some(pkg) = left.take() {
@@ -40701,6 +40722,13 @@ const CHAIN_SLOTS: usize = 8;
 const CHAIN_PORT_RANGE: f64 = 4.5;
 // blocks a package moves per tick for each rpm
 const CHAIN_SPEED_PER_RPM: f64 = 1.0 / 360.0;
+// degrees a tick per RPM round the wheel: the chain's speed on a radius of 1.25 blocks
+const CHAIN_TURN_PER_RPM: f64 = 57.2958 / (360.0 * 1.25);
+
+// The angle round a wheel (0 towards +z, rising with the wheel's positive turn) of the direction `d`.
+fn wheel_angle(d: [i32; 3]) -> f64 {
+    f64::from(d[0]).atan2(f64::from(d[2])).to_degrees()
+}
 
 // the conveyor each player has picked with a chain, by player
 static CHAIN_SEL: Mutex<Option<HashMap<String, [i32; 3]>>> = Mutex::new(None);
@@ -40863,7 +40891,8 @@ fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str) -> Op
 }
 
 // Puts a package on the conveyor at `at` (it waits at the conveyor until it is sent on); what does not fit is returned.
-fn chain_send(game: &mut Game<'_>, at: [i32; 3], pkg: ItemStack) -> Option<ItemStack> {
+fn chain_send(game: &mut Game<'_>, at: [i32; 3], angle: f64, pkg: ItemStack) -> Option<ItemStack> {
+    let start = (angle.rem_euclid(360.0) * 10.0) as i32;
     let mut slot = Some(pkg);
     game.native_with_mod_block_entity(at, |e| {
         if e.items.len() < CHAIN_SLOTS {
@@ -40874,7 +40903,7 @@ fn chain_send(game: &mut Game<'_>, at: [i32; 3], pkg: ItemStack) -> Option<ItemS
             let mut l = chain_slot_links(&e.nbt);
             let mut pr = chain_slot_progress(&e.nbt);
             l[free] = -1;
-            pr[free] = 0;
+            pr[free] = start;
             e.nbt.insert(JavaString::from("cvl"), Tag::IntArray(l));
             e.nbt.insert(JavaString::from("cvp"), Tag::IntArray(pr));
         }
@@ -40940,20 +40969,34 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     for slot in 0..CHAIN_SLOTS {
         let Some(pkg) = entity.items[slot].clone() else { continue };
         if lk[slot] < 0 {
-            // at the conveyor: to a frogport here, else onto the way to one
+            // on the wheel: it goes round until it is at the port it is for, or where the next chain leaves
+            if speed == 0.0 {
+                continue;
+            }
+            let turn: f64 = if get_f32(&entity.nbt, "speed") < 0.0 { -1.0 } else { 1.0 };
+            let step = (speed * CHAIN_TURN_PER_RPM).max(0.2);
+            let here = f64::from(pr[slot]) / 10.0;
+            let reaches = |to: f64| (turn * (to - here)).rem_euclid(360.0) <= step;
             let dest = name_text(&pkg);
             let ports = chain_ports_near(&dim, pos, now);
             if let Some((to, _)) = ports.iter().find(|(_, a)| address_matches(&dest, a)) {
-                match deliver_to_port(game, *to, pkg) {
-                    None => entity.items[slot] = None,
-                    Some(left) => entity.items[slot] = Some(left),
+                if reaches(wheel_angle([to[0] - pos[0], 0, to[2] - pos[2]])) {
+                    match deliver_to_port(game, *to, pkg) {
+                        None => {
+                            entity.items[slot] = None;
+                            continue;
+                        }
+                        Some(left) => entity.items[slot] = Some(left),
+                    }
                 }
             } else if let Some(Some(k)) = chain_route(game, &dim, pos, &dest) {
-                if k < links.len() {
+                if k < links.len() && reaches(wheel_angle(links[k]) - turn * 35.0) {
                     lk[slot] = k as i32;
                     pr[slot] = 0;
+                    continue;
                 }
             }
+            pr[slot] = ((here + turn * step).rem_euclid(360.0) * 10.0) as i32;
             continue;
         }
         let k = lk[slot] as usize;
@@ -40968,8 +41011,11 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         pr[slot] += ((speed * CHAIN_SPEED_PER_RPM / len) * 1000.0).max(1.0) as i32;
         if pr[slot] >= 1000 {
             let next = add3(pos, links[k]);
+            let turn: f64 = if get_f32(&entity.nbt, "speed") < 0.0 { -1.0 } else { 1.0 };
+            // where the strand meets the next wheel
+            let arrives = wheel_angle(links[k]) + 180.0 + turn * 35.0;
             if game.native_block(next) == CHAIN_BLOCK {
-                if let Some(left) = chain_send(game, next, pkg) {
+                if let Some(left) = chain_send(game, next, arrives, pkg) {
                     entity.items[slot] = Some(left);
                     pr[slot] = 1000;
                 } else {
@@ -41079,17 +41125,31 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
         let mut f = part.split('|');
         let (Some(item), Some(li), Some(prog)) = (f.next(), f.next(), f.next()) else { continue };
         let (Ok(li), Ok(prog)) = (li.parse::<i32>(), prog.parse::<f32>()) else { continue };
-        let mut at = [0.5f32, 1.45, 0.5];
-        if li >= 0 && (li as usize) < links.len() {
+        let (at, heading) = if li >= 0 && (li as usize) < links.len() {
             let (from, to) = chain_strand(links[li as usize], speed < 0.0);
-            let t = prog / 1000.0;
-            at = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t - 0.45, from[2] + (to[2] - from[2]) * t];
-        }
-        let stack = ItemStack { item: Arc::from(item), count: 1, damage: 0, extra: None };
+            let t = (prog / 1000.0).clamp(0.0, 1.0);
+            let v = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            ([from[0] + v[0] * t, from[1] + v[1] * t, from[2] + v[2] * t], v[0].atan2(v[2]).to_degrees())
+        } else {
+            let a = ((f64::from(prog) / 10.0 + speed * CHAIN_TURN_PER_RPM * f64::from(draw.partial)) as f32).to_radians();
+            let turned = if speed < 0.0 { -90.0f32 } else { 90.0 };
+            ([0.5 + 1.25 * a.sin(), CHAIN_Y, 0.5 + 1.25 * a.cos()], a.to_degrees() + turned)
+        };
+        let base = item.trim_start_matches("create:");
+        let size = base.strip_prefix("cardboard_package_").unwrap_or("12x10");
+        // the height of the rigging's little wheel, which rides on the chain
+        let hub: f32 = match size {
+            "10x8" => 16.5,
+            "10x12" => 20.5,
+            "12x12" => 21.5,
+            _ => 19.5,
+        };
         draw.push();
         draw.translate(at);
-        draw.scale([0.5, 0.5, 0.5]);
-        game.native_draw_item(draw, &stack, DisplayContext::Fixed, None, pos_seed(item));
+        draw.rotate_about([0.0, 1.0, 0.0], heading, [0.0, 0.0, 0.0]);
+        draw.translate([-0.5, -hub / 16.0, -0.5]);
+        game.native_draw_block(draw, &format!("create:pkgpart_{base}"), &[]);
+        game.native_draw_block(draw, &format!("create:pkgrig_{size}"), &[]);
         draw.pop();
     }
 }
@@ -43938,6 +43998,8 @@ fn frog_start(nbt: &mut Compound, package: &str, depositing: bool) -> bool {
     put_f32(nbt, "fp", 0.0);
     put_int(nbt, "fd", i32::from(depositing));
     put_text(nbt, "fpk", package);
+    let seq = get_int(nbt, "fseq", 0).wrapping_add(1);
+    put_int(nbt, "fseq", seq);
     true
 }
 
@@ -43966,16 +44028,28 @@ fn frog_advance(nbt: &mut Compound) -> bool {
     changed
 }
 
+// the counter each frogport was last seen with, and the tick it changed
+static FROG_ANIM: Mutex<Option<HashMap<[i32; 3], (i32, i64)>>> = Mutex::new(None);
+
 fn frog_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let _ = pos;
+    let seq = get_int(&entity.nbt, "fseq", 0);
+    let now = game.ticks as i64;
+    let age = {
+        let mut guard = FROG_ANIM.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = guard.get_or_insert_with(HashMap::new).entry(pos).or_insert((seq, now - 100));
+        if seen.0 != seq {
+            *seen = (seq, now);
+        }
+        now - seen.1
+    };
     let target: Option<[f64; 3]> = match entity.nbt.get(&JavaString::from("fto")) {
         Some(Tag::IntArray(v)) if v.len() == 3 => Some([f64::from(v[0]) / 1000.0, f64::from(v[1]) / 1000.0, f64::from(v[2]) / 1000.0]),
         _ => None,
     };
-    let animating = get_int(&entity.nbt, "fan", 0) == 1;
+    let animating = (0..10).contains(&age);
     let depositing = get_int(&entity.nbt, "fd", 0) == 1;
     let partial = f64::from(draw.partial);
-    let progress = f64::from(get_f32(&entity.nbt, "fp")) + 0.1 * partial;
+    let progress = (age as f64 + partial) * 0.1;
     let mut yaw = get_f32(&entity.nbt, "py");
     let mut head_pitch = 80.0f64;
     let mut tongue_pitch = 0.0f64;
@@ -45558,7 +45632,9 @@ static PACK_ANIM: Mutex<Option<HashMap<[i32; 3], (i32, i64)>>> = Mutex::new(None
 const PACK_CYCLE: i64 = 20;
 
 fn packager_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
-    let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
+    let Some(front) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
+    // towards the inventory the packager takes from
+    let f = neg(front);
     let moves = get_int(&entity.nbt, "an", 0);
     let now = game.ticks as i64;
     let age = {
@@ -45574,10 +45650,8 @@ fn packager_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw
     let waiting = get_text(&entity.nbt, "bx");
     let out = if moving {
         ((age as f32 + draw.partial) / PACK_CYCLE as f32 * std::f32::consts::PI).sin().max(0.0) * 0.6
-    } else if waiting.is_empty() {
-        0.0
     } else {
-        0.5
+        0.0
     };
     let along = |d: f32| [f[0] as f32 * d, f[1] as f32 * d, f[2] as f32 * d];
     let turn = |draw: &mut BlockEntityDraw| {
@@ -45600,14 +45674,13 @@ fn packager_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw
     }
     game.native_draw_block(draw, "create:packager_tray_part", &[]);
     draw.pop();
-    if out > 0.01 {
-        if !waiting.is_empty() {
-            let mut at = along(0.1 + out);
-            for k in 0..3 {
-                at[k] += 0.5;
-            }
-            draw_slot_item(game, draw, &waiting, at, [0, 0, 1], 0.55);
+    // the box rides on the tray
+    if !waiting.is_empty() {
+        let mut at = along(out);
+        for k in 0..3 {
+            at[k] += 0.5;
         }
+        draw_slot_item(game, draw, &waiting, at, [0, 0, 1], 0.7);
     }
 }
 
