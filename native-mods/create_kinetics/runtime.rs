@@ -8278,23 +8278,28 @@ fn drain_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) {
 // it and lets the pump through.
 
 fn valve_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32) {
-    if game.serving.is_none() && game.options.dedicated.is_none() {
+    if game.native_window() {
         return;
     }
-    let mut open = if nbt.get(&JavaString::from("vo")).is_some() {
-        get_f32(nbt, "vo")
+    let was = get_f32(nbt, "vo").clamp(0.0, 1.0);
+    let open = if speed.abs() >= 1.0 {
+        let chase = (speed.abs() / 320.0).min(1.0);
+        if speed > 0.0 { (was + chase).min(1.0) } else { (was - chase).max(0.0) }
     } else {
-        0.0
+        was
     };
-    if speed.abs() >= 1.0 {
-        open = (open + speed * 0.004).clamp(0.0, 1.0);
+    if open != was || nbt.get(&JavaString::from("vo")).is_none() {
+        put_f32(nbt, "vo", open);
+        game.native_block_entity_sync(pos);
     }
-    put_f32(nbt, "vo", open);
-    let want = if open >= 0.5 { "true" } else { "false" };
-    let same = game
-        .native_block_property(pos, "enabled")
-        .map(|v| v == want)
-        .unwrap_or(true);
+    let want = if open >= 1.0 {
+        "true"
+    } else if open <= 0.0 {
+        "false"
+    } else {
+        return;
+    };
+    let same = game.native_block_property(pos, "enabled").map(|v| v == want).unwrap_or(true);
     if !same {
         game.native_set_block_property(pos, "enabled", want);
     }
@@ -17114,6 +17119,10 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         put_int(&mut c, "cap", get_int(&entity.nbt, "cap", 0));
         put_f32(&mut c, "sqm", get_f32(&entity.nbt, "sqm"));
         put_f32(&mut c, "ha", get_f32(&entity.nbt, "ha"));
+        // a valve's pointer
+        put_f32(&mut c, "vo", get_f32(&entity.nbt, "vo"));
+        // a backtank's air, for the goggles
+        put_int(&mut c, "ai", get_int(&entity.nbt, "ai", 0));
         // the way to the block feeding this one: a gearbox draws each of its shaft halves by it
         if let Some(p) = get_parent(&entity.nbt) {
             c.insert(JavaString::from("parent"), Tag::IntArray(p.to_vec()));
@@ -18949,7 +18958,22 @@ pub fn submit(
             .map(|v| v.to_string() == "true")
             .unwrap_or(false);
         let speed = f64::from(get_f32(&entity.nbt, "speed"));
-        through_shaft(game, pos, valve_axis(axis_of(front), first), speed, draw);
+        let shaft = valve_axis(axis_of(front), first);
+        through_shaft(game, pos, shaft, speed, draw);
+        let pipe = 3 - axis_of(front) - shaft;
+        let turned = if (pipe != 1 && shaft == 0) || pipe == 1 { 90.0 } else { 0.0 };
+        let yaw = if front[1] != 0 { 0.0 } else { (front[0] as f32).atan2(front[2] as f32).to_degrees() };
+        let tilt = match front[1] {
+            1 => 0.0,
+            -1 => 180.0,
+            _ => 90.0,
+        };
+        draw.push();
+        draw.rotate_about([0.0, 1.0, 0.0], yaw, [0.5, 0.5, 0.5]);
+        draw.rotate_about([1.0, 0.0, 0.0], tilt, [0.5, 0.5, 0.5]);
+        draw.rotate_about([0.0, 1.0, 0.0], turned - 90.0 * get_f32(&entity.nbt, "vo"), [0.5, 0.5, 0.5]);
+        game.native_draw_block(draw, "create:fluid_valve_pointer_part", &[]);
+        draw.pop();
         if speed == 0.0 {
             draw.keep();
         }
@@ -20707,49 +20731,46 @@ pub fn placement(
         }
         level.native_state_with_property(state, "axis", axis_char(axis))
     } else if kind == Kind::Valve {
-        // The pipe runs along the axis you look along; the shaft goes across it, towards a shaft beside the valve.
-        // Against a pipe, tank or pump it lines up with it (the clicked face decides the axis); beside one it
-        // takes that axis; with nothing to join it follows the axis of the face you clicked, then your look.
+        // `facing` is the side with the indicator; the pipe and the shaft run along the two other axes.
+        // The pipe joins what it is placed against or beside, else it runs away from the player.
         let normal = context.face.normal();
-        let mut pipe = if normal == [0, 0, 0] { axis_of(look) } else { axis_of(normal) };
-        if feeding.is_empty() && !context.sneaking {
-            let is_fluid = |n: &str| matches!(n, PIPE | TANK | GLASS | SPOUT | DRAIN | PUMP | VALVE | BASIN_BLOCK);
-            let back = BlockPos::new(at.x - normal[0], at.y - normal[1], at.z - normal[2]);
-            let back_name = level.facts.get(level.block_state(back)).name.to_string();
-            if is_fluid(back_name.as_str()) {
-                pipe = axis_of(normal);
-            } else {
-                let mut found: Option<usize> = None;
-                for a in 0..3 {
-                    for s in [-1, 1] {
-                        let nb = BlockPos::new(at.x + if a == 0 { s } else { 0 }, at.y + if a == 1 { s } else { 0 }, at.z + if a == 2 { s } else { 0 });
-                        let nn = level.facts.get(level.block_state(nb)).name.to_string();
-                        if found.is_none() && is_fluid(nn.as_str()) {
-                            found = Some(a);
-                        }
-                    }
-                }
-                if let Some(a) = found {
-                    pipe = a;
-                }
-            }
-        }
-        let turn: Option<usize> = feeding.first().map(|d| axis_of(*d));
-        if let Some(r) = turn {
-            if pipe == r {
-                pipe = if r == 0 { 2 } else { 0 };
-            }
-        }
-        let first = match turn {
-            Some(r) => valve_axis(pipe, true) == r,
-            None => true,
+        let fluid_at = |d: [i32; 3]| {
+            let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
+            let n = level.facts.get(level.block_state(nb)).name.to_string();
+            matches!(n.as_str(), PIPE | ENC_PIPE | SMART_PIPE | TANK | CREATIVE_TANK | GLASS | SPOUT | DRAIN | PUMP | VALVE | BASIN_BLOCK)
         };
+        let flat = axis_of(nearest_looking(context.yaw, 0.0));
+        let joined = if context.sneaking {
+            None
+        } else {
+            std::iter::once(neg(normal)).chain(SIX).find(|d| *d != [0, 0, 0] && fluid_at(*d)).map(axis_of)
+        };
+        let shaft_beside = feeding.first().map(|d| axis_of(*d));
+        let mut pipe = joined.unwrap_or(if normal != [0, 0, 0] && normal[1] == 0 { axis_of(normal) } else { flat });
+        if joined.is_none() && shaft_beside == Some(pipe) {
+            pipe = if pipe == 1 { flat } else if pipe == 0 { 2 } else { 0 };
+        }
+        // the shaft: towards a shaft beside; else flat, so that the indicator is seen
+        let shaft = feeding.iter().map(|d| axis_of(*d)).find(|a| *a != pipe).unwrap_or(match pipe {
+            1 => 2 - flat,
+            0 => 2,
+            _ => 0,
+        });
+        let window = 3 - pipe - shaft;
         let mut dirv = [0; 3];
-        dirv[pipe] = if look[pipe] != 0 { look[pipe] } else { 1 };
+        dirv[window] = if window == 1 {
+            if context.pitch < 0.0 { -1 } else { 1 }
+        } else if look[window] != 0 {
+            -look[window]
+        } else {
+            1
+        };
+        let others: Vec<usize> = (0..3).filter(|k| *k != window).collect();
+        let first = others[1] == pipe;
         level
             .native_state_with_property(state, "facing", dir_name(dirv))
             .and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
-            .and_then(|s| level.native_state_with_property(s, "enabled", "true"))
+            .and_then(|s| level.native_state_with_property(s, "enabled", "false"))
     } else if matches!(kind, Kind::Deployer | Kind::Piston) {
         // DirectionalAxisKineticBlock: faces away from the player (towards them when sneaking); the shaft runs
         // across it, towards a shaft beside the block when there is one.
@@ -20978,79 +20999,6 @@ pub fn placement(
             }
         }
         level.native_state_with_property(state, "axis", axis_char(a))
-    } else if kind == Kind::Valve {
-        // The pipe runs along the axis you look along; the shaft goes across it, towards a shaft beside the valve.
-        // Against a pipe, tank or pump it lines up with it (the clicked face decides the axis); beside one it
-        // takes that axis; with nothing to join it follows the axis of the face you clicked, then your look.
-        let normal = context.face.normal();
-        let mut pipe = if normal == [0, 0, 0] {
-            axis_of(look)
-        } else {
-            axis_of(normal)
-        };
-        if feeding.is_empty() && !context.sneaking {
-            let is_fluid = |n: &str| {
-                matches!(
-                    n,
-                    PIPE | ENC_PIPE
-                        | SMART_PIPE
-                        | TANK
-                        | CREATIVE_TANK
-                        | PFI_BLOCK
-                        | GLASS
-                        | SPOUT
-                        | DRAIN
-                        | PUMP
-                        | VALVE
-                        | BASIN_BLOCK
-                )
-            };
-            let back = BlockPos::new(at.x - normal[0], at.y - normal[1], at.z - normal[2]);
-            let back_name = level.facts.get(level.block_state(back)).name.to_string();
-            if is_fluid(back_name.as_str()) {
-                pipe = axis_of(normal);
-            } else {
-                let mut found: Option<usize> = None;
-                for a in 0..3 {
-                    for s in [-1, 1] {
-                        let nb = BlockPos::new(
-                            at.x + if a == 0 { s } else { 0 },
-                            at.y + if a == 1 { s } else { 0 },
-                            at.z + if a == 2 { s } else { 0 },
-                        );
-                        let nn = level.facts.get(level.block_state(nb)).name.to_string();
-                        if found.is_none() && is_fluid(nn.as_str()) {
-                            found = Some(a);
-                        }
-                    }
-                }
-                if let Some(a) = found {
-                    pipe = a;
-                }
-            }
-        }
-        let turn: Option<usize> = feeding.first().map(|d| axis_of(*d));
-        if let Some(r) = turn {
-            if pipe == r {
-                pipe = if r == 0 { 2 } else { 0 };
-            }
-        }
-        let first = match turn {
-            Some(r) => valve_axis(pipe, true) == r,
-            None => true,
-        };
-        let mut dirv = [0; 3];
-        dirv[pipe] = if look[pipe] != 0 { look[pipe] } else { 1 };
-        level
-            .native_state_with_property(state, "facing", dir_name(dirv))
-            .and_then(|s| {
-                level.native_state_with_property(
-                    s,
-                    "axis_along_first",
-                    if first { "true" } else { "false" },
-                )
-            })
-            .and_then(|s| level.native_state_with_property(s, "enabled", "true"))
     } else if matches!(
         kind,
         Kind::Deployer | Kind::Piston | Kind::Speedo | Kind::Stressometer
@@ -33516,9 +33464,7 @@ fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
     let gain = (((abs as i32) - 100) / 20).clamp(1, 5);
     let now_air = (air + gain).min(TANK_AIR);
     put_int(nbt, "ai", now_air);
-    if now_air == TANK_AIR {
-        game.native_block_entity_sync(pos);
-    }
+    game.native_block_entity_sync(pos);
     put_int(nbt, "tm", (((128.0 - abs / 5.0) as i32) - 108).clamp(0, 20));
 }
 
@@ -39537,7 +39483,8 @@ struct PortEntry {
     addr: String,
     stamp: i64,
     postbox: bool,
-    node: Option<[i32; 3]>,
+    // where on a chain the port is connected: (conveyor, chain, permille along it); None: beside a wheel
+    chain: Option<([i32; 3], [i32; 3], i32)>,
 }
 
 struct StockEntry {
@@ -39645,7 +39592,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     {
         let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         ports.retain(|p| now - p.stamp <= 40 && !(p.dim == dim && p.pos == pos));
-        ports.push(PortEntry { dim: dim.clone(), pos, addr: addr.clone(), stamp: now, postbox: false, node: frog_node(&entity.nbt) });
+        ports.push(PortEntry { dim: dim.clone(), pos, addr: addr.clone(), stamp: now, postbox: false, chain: frog_chain(&entity.nbt) });
         for p in ports.iter() {
             if p.dim == dim && p.pos != pos {
                 here.push((p.pos, p.addr.clone()));
@@ -39816,7 +39763,7 @@ fn frogport_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     {
         let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
         ports.retain(|p| now - p.stamp <= 40 && !(p.dim == dim && p.pos == pos));
-        ports.push(PortEntry { dim: dim.clone(), pos, addr: addr.clone(), stamp: now, postbox, node: frog_node(&entity.nbt) });
+        ports.push(PortEntry { dim: dim.clone(), pos, addr: addr.clone(), stamp: now, postbox, chain: frog_chain(&entity.nbt) });
         for p in ports.iter() {
             if p.dim == dim && p.pos != pos {
                 here.push((p.pos, p.addr.clone()));
@@ -40722,8 +40669,9 @@ const CHAIN_SLOTS: usize = 8;
 const CHAIN_PORT_RANGE: f64 = 4.5;
 // blocks a package moves per tick for each rpm
 const CHAIN_SPEED_PER_RPM: f64 = 1.0 / 360.0;
-// degrees a tick per RPM round the wheel: the chain's speed on a radius of 1.25 blocks
-const CHAIN_TURN_PER_RPM: f64 = 57.2958 / (360.0 * 1.25);
+// degrees a tick per RPM round the wheel
+const CHAIN_TURN_PER_RPM: f64 = 1.0 / (1.5 * std::f64::consts::PI);
+const CHAIN_LOOP_RADIUS: f32 = 0.875;
 
 // The angle round a wheel (0 towards +z, rising with the wheel's positive turn) of the direction `d`.
 fn wheel_angle(d: [i32; 3]) -> f64 {
@@ -40856,17 +40804,35 @@ fn chain_ports_near(dim: &str, at: [i32; 3], now: i64) -> Vec<([i32; 3], String)
     let ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
     ports
         .iter()
-        .filter(|p| p.dim == dim && !p.postbox && now - p.stamp <= 40 && match p.node {
-            Some(n) => n == at,
-            None => near(p.pos, at, CHAIN_PORT_RANGE),
-        })
+        .filter(|p| p.dim == dim && !p.postbox && p.chain.is_none() && now - p.stamp <= 40 && near(p.pos, at, CHAIN_PORT_RANGE))
         .map(|p| (p.pos, p.addr.clone()))
         .collect()
 }
 
-// The way from the conveyor at `from` to one with a port for `dest` beside it: the index of the chain to take, or
-// None when there is no such port (Some(None) when this conveyor is the one).
-fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str) -> Option<Option<usize>> {
+// Where a package going this way round passes the point `t` of the chain `off` from `a`: (conveyor it leaves, chain,
+// permille). Turned backwards, the strand on that side is the one from the other conveyor.
+fn strand_seen((a, off, t): ([i32; 3], [i32; 3], i32), reversed: bool) -> ([i32; 3], [i32; 3], i32) {
+    if reversed {
+        (add3(a, off), [-off[0], -off[1], -off[2]], (1000 - t).clamp(1, 999))
+    } else {
+        (a, off, t.clamp(1, 999))
+    }
+}
+
+// The ports on the chains leaving `from`: (port, address, chain, permille along it).
+fn strand_ports(dim: &str, from: [i32; 3], reversed: bool, now: i64) -> Vec<([i32; 3], String, [i32; 3], i32)> {
+    let ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    ports
+        .iter()
+        .filter(|p| p.dim == dim && !p.postbox && now - p.stamp <= 40)
+        .filter_map(|p| {
+            let (a, off, t) = strand_seen(p.chain?, reversed);
+            (a == from).then(|| (p.pos, p.addr.clone(), off, t))
+        })
+        .collect()
+}
+
+fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str, reversed: bool) -> Option<Option<usize>> {
     let now = game.ticks as i64;
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
     seen.insert(from);
@@ -40880,6 +40846,13 @@ fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str) -> Op
             return Some(first);
         }
         let links = chain_links_at(game, at);
+        for (_, a, off, _) in strand_ports(dim, at, reversed, now) {
+            if address_matches(dest, &a) {
+                if let Some(k) = links.iter().position(|l| *l == off) {
+                    return Some(first.or(Some(k)));
+                }
+            }
+        }
         for (k, off) in links.into_iter().enumerate() {
             let next = add3(at, off);
             if seen.insert(next) && game.native_block(next) == CHAIN_BLOCK {
@@ -40989,7 +40962,7 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         Some(left) => entity.items[slot] = Some(left),
                     }
                 }
-            } else if let Some(Some(k)) = chain_route(game, &dim, pos, &dest) {
+            } else if let Some(Some(k)) = chain_route(game, &dim, pos, &dest, turn < 0.0) {
                 if k < links.len() && reaches(wheel_angle(links[k]) - turn * 35.0) {
                     lk[slot] = k as i32;
                     pr[slot] = 0;
@@ -41008,7 +40981,22 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             continue;
         }
         let len = chain_len(links[k]).max(1.0);
+        let before = pr[slot];
         pr[slot] += ((speed * CHAIN_SPEED_PER_RPM / len) * 1000.0).max(1.0) as i32;
+        let dest = name_text(&pkg);
+        let reversed = get_f32(&entity.nbt, "speed") < 0.0;
+        let passed = strand_ports(&dim, pos, reversed, now)
+            .into_iter()
+            .find(|(_, a, off, t)| *off == links[k] && before < *t && *t <= pr[slot] && address_matches(&dest, a));
+        if let Some((to, ..)) = passed {
+            // a busy frogport lets it go by
+            if deliver_to_port(game, to, pkg.clone()).is_none() {
+                entity.items[slot] = None;
+                lk[slot] = -1;
+                pr[slot] = 0;
+                continue;
+            }
+        }
         if pr[slot] >= 1000 {
             let next = add3(pos, links[k]);
             let turn: f64 = if get_f32(&entity.nbt, "speed") < 0.0 { -1.0 } else { 1.0 };
@@ -41070,9 +41058,9 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     // the wheel and the shaft that the block model leaves out, turning with the chain drive (ChainConveyorRenderer)
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     let deg = spin_degrees(pos, 1, speed, draw);
+    game.native_draw_block(draw, "create:chain_conveyor_wheel_part", &[]);
     draw.push();
     draw.rotate_about([0.0, 1.0, 0.0], deg, [0.5, 0.5, 0.5]);
-    game.native_draw_block(draw, "create:chain_conveyor_wheel_part", &[]);
     game.native_draw_block(draw, "create:chain_conveyor_shaft_part", &[]);
     draw.pop();
     for off in &links {
@@ -41133,7 +41121,7 @@ fn chain_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
         } else {
             let a = ((f64::from(prog) / 10.0 + speed * CHAIN_TURN_PER_RPM * f64::from(draw.partial)) as f32).to_radians();
             let turned = if speed < 0.0 { -90.0f32 } else { 90.0 };
-            ([0.5 + 1.25 * a.sin(), CHAIN_Y, 0.5 + 1.25 * a.cos()], a.to_degrees() + turned)
+            ([0.5 + CHAIN_LOOP_RADIUS * a.sin(), CHAIN_Y, 0.5 + CHAIN_LOOP_RADIUS * a.cos()], a.to_degrees() + turned)
         };
         let base = item.trim_start_matches("create:");
         let size = base.strip_prefix("cardboard_package_").unwrap_or("12x10");
@@ -44181,10 +44169,6 @@ fn frog_chain(nbt: &Compound) -> Option<([i32; 3], [i32; 3], i32)> {
     }
 }
 
-// The conveyor a package for this port is handed over at.
-fn frog_node(nbt: &Compound) -> Option<[i32; 3]> {
-    frog_chain(nbt).map(|(a, off, t)| if t < 500 { a } else { add3(a, off) })
-}
 
 // The point on the chain, in the world: on the strand from conveyor `a` to the one `off` away.
 fn frog_point(a: [i32; 3], off: [i32; 3], t: i32) -> [f64; 3] {
@@ -44266,15 +44250,8 @@ fn frog_attach(game: &mut Game<'_>, port: [i32; 3]) -> bool {
 
 // Puts a package on the chain at the point a port is on, going toward whichever end leads to its address.
 fn chain_send_at(game: &mut Game<'_>, a: [i32; 3], off: [i32; 3], t: i32, pkg: ItemStack) -> Option<ItemStack> {
-    let dim = game.dim.id().to_string();
-    let dest = name_text(&pkg);
-    let b = add3(a, off);
-    let back = [-off[0], -off[1], -off[2]];
-    let toward_b = match chain_route(game, &dim, a, &dest) {
-        Some(Some(k)) => chain_links_at(game, a).get(k).copied() == Some(off),
-        _ => !matches!(chain_route(game, &dim, b, &dest), Some(Some(k)) if chain_links_at(game, b).get(k).copied() == Some(back)),
-    };
-    let (node, link, start) = if toward_b { (a, off, t) } else { (b, back, 1000 - t) };
+    let reversed = game.native_with_mod_block_entity(a, |e| get_f32(&e.nbt, "speed") < 0.0).unwrap_or(false);
+    let (node, link, start) = strand_seen((a, off, t), reversed);
     let mut slot = Some(pkg);
     game.native_with_mod_block_entity(node, |e| {
         if e.items.len() < CHAIN_SLOTS {
