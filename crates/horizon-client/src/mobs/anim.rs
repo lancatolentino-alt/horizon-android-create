@@ -6,6 +6,9 @@ use horizon_core::geometry::trig::Mth;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_6, PI};
 
+/// Where a player hangs from a Create chain by a wrench (their feet), set by the Create mod while riding.
+pub static HANGING_AT: std::sync::Mutex<Option<[f64; 3]>> = std::sync::Mutex::new(None);
+
 /// The setupAnim implementation a model uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Anim {
@@ -789,7 +792,16 @@ pub fn setup(
             };
             let (main_spear, off_spear) =
                 (spear_in(&m.extra.main_hand), spear_in(&m.extra.off_hand));
-            let pose = if player {
+            // Create's PlayerSkyhookRenderer: the arm with the wrench goes straight up to the chain.
+            let hanging = player
+                && HANGING_AT.lock().unwrap_or_else(|e| e.into_inner()).map_or(false, |p| {
+                    (m.position.x - p[0]).abs() < 1.5
+                        && (m.position.y - p[1]).abs() < 1.5
+                        && (m.position.z - p[2]).abs() < 1.5
+                });
+            let pose = if hanging {
+                ArmPose::ThrowTrident
+            } else if player {
                 match m.extra.main_hand.as_deref() {
                     Some(_) if using_main && m.extra.blocking => ArmPose::Block,
                     Some("minecraft:bow") if using_main => ArmPose::Bow,
