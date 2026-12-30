@@ -33438,7 +33438,11 @@ fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
         if let Some((_, air, data, _)) = pending {
             put_int(nbt, "ai", air.clamp(0, TANK_AIR));
             put_text(nbt, "bts", &data);
+            log::info!("create: backtank at {pos:?} placed with air {air}");
+        } else {
+            log::info!("create: backtank at {pos:?} started with no placed item waiting");
         }
+        tank_remember(pos, get_int(nbt, "ai", 0), &get_text(nbt, "bts"));
         game.native_block_entity_sync(pos);
     }
     if speed == 0.0 {
@@ -33464,14 +33468,35 @@ fn tank_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
     let gain = (((abs as i32) - 100) / 20).clamp(1, 5);
     let now_air = (air + gain).min(TANK_AIR);
     put_int(nbt, "ai", now_air);
+    tank_remember(pos, now_air, &get_text(nbt, "bts"));
     game.native_block_entity_sync(pos);
     put_int(nbt, "tm", (((128.0 - abs / 5.0) as i32) - 108).clamp(0, 20));
 }
 
+// The air and the placed item of each backtank as it was last ticked, for when its block entity cannot be read
+// at the moment it is broken.
+static TANK_LAST: Mutex<Option<HashMap<[i32; 3], (i32, String)>>> = Mutex::new(None);
+
+fn tank_remember(pos: [i32; 3], air: i32, data: &str) {
+    let mut guard = TANK_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(pos, (air, data.to_string()));
+}
+
 fn backtank_destroyed(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
-    let (air, data) = game
-        .native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "ai", 0), get_text(&e.nbt, "bts")))
-        .unwrap_or_default();
+    let read = game.native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "ai", 0), get_text(&e.nbt, "bts")));
+    let last = TANK_LAST.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&pos));
+    log::info!(
+        "create: backtank broken at {pos:?}: block entity {:?}, last ticked {:?}, window {}",
+        read.as_ref().map(|r| r.0),
+        last.as_ref().map(|r| r.0),
+        game.native_window()
+    );
+    // a block entity that is missing or holds less than was last ticked was not the one that filled
+    let (air, data) = match (read, last) {
+        (Some(r), Some(l)) if l.0 > r.0 => l,
+        (Some(r), _) => r,
+        (None, l) => l.unwrap_or_default(),
+    };
     // the item as it was placed (its name and enchantments), with the air the block has now
     let mut s = flt_data_decode(&data)
         .into_iter()
@@ -33485,6 +33510,7 @@ fn backtank_destroyed(game: &mut Game<'_>, pos: [i32; 3], name: &str) {
         f64::from(pos[1]) + 0.5,
         f64::from(pos[2]) + 0.5,
     ];
+    log::info!("create: backtank drop carries air {}", air_of(game, &s));
     game.spawn_item(s, at, [0.0, 0.1, 0.0], 10);
     say(game, &format!("Backtank picked up with {}% air", air * 100 / TANK_AIR));
 }
@@ -40832,7 +40858,15 @@ fn strand_ports(dim: &str, from: [i32; 3], reversed: bool, now: i64) -> Vec<([i3
         .collect()
 }
 
-fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str, reversed: bool) -> Option<Option<usize>> {
+fn chain_route(
+    game: &mut Game<'_>,
+    dim: &str,
+    from: [i32; 3],
+    // the chains of `from`: it is the block entity being ticked, so it cannot be looked up
+    own: &[[i32; 3]],
+    dest: &str,
+    reversed: bool,
+) -> Option<Option<usize>> {
     let now = game.ticks as i64;
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
     seen.insert(from);
@@ -40845,7 +40879,7 @@ fn chain_route(game: &mut Game<'_>, dim: &str, from: [i32; 3], dest: &str, rever
         if chain_ports_near(dim, at, now).iter().any(|(_, a)| address_matches(dest, a)) {
             return Some(first);
         }
-        let links = chain_links_at(game, at);
+        let links = if at == from { own.to_vec() } else { chain_links_at(game, at) };
         for (_, a, off, _) in strand_ports(dim, at, reversed, now) {
             if address_matches(dest, &a) {
                 if let Some(k) = links.iter().position(|l| *l == off) {
@@ -40949,7 +40983,7 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             let turn: f64 = if get_f32(&entity.nbt, "speed") < 0.0 { -1.0 } else { 1.0 };
             let step = (speed * CHAIN_TURN_PER_RPM).max(0.2);
             let here = f64::from(pr[slot]) / 10.0;
-            let reaches = |to: f64| (turn * (to - here)).rem_euclid(360.0) <= step;
+            let reaches = |to: f64| (turn * (to - here)).rem_euclid(360.0) <= step + 0.15;
             let dest = name_text(&pkg);
             let ports = chain_ports_near(&dim, pos, now);
             if let Some((to, _)) = ports.iter().find(|(_, a)| address_matches(&dest, a)) {
@@ -40962,7 +40996,7 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         Some(left) => entity.items[slot] = Some(left),
                     }
                 }
-            } else if let Some(Some(k)) = chain_route(game, &dim, pos, &dest, turn < 0.0) {
+            } else if let Some(Some(k)) = chain_route(game, &dim, pos, &links, &dest, turn < 0.0) {
                 if k < links.len() && reaches(wheel_angle(links[k]) - turn * 35.0) {
                     lk[slot] = k as i32;
                     pr[slot] = 0;
