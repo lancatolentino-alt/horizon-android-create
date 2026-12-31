@@ -14367,6 +14367,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     ticker_client(game);
     switch_client(game);
     elev_client(game);
+    elev_carry(game);
     att_swipe_tick(game);
     fx_tick(game);
     fan_client(game);
@@ -17760,7 +17761,13 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if panel_block(&clicked) {
         if fresh_click(game, pos) {
             let held = game.held().map(|h| (h.item.to_string(), h.count));
-            if clicked == GAUGE_BLOCK {
+            let tag = game.held().map(name_text).unwrap_or_default();
+            if clicked == GAUGE_BLOCK && !tag.trim().is_empty() && held.as_ref().map_or(false, |(i, _)| i != GAUGE_BLOCK) {
+                let s = filter_slot_aimed(game, pos, GAUGE_BLOCK).map_or(0, |sl| (sl.key - 110) as usize);
+                game.native_with_mod_block_entity(pos, |e| put_text(&mut e.nbt, &gk("d", s), &tag));
+                game.native_block_entity_sync(pos);
+                say(game, &format!("Gauge address set to {tag}"));
+            } else if clicked == GAUGE_BLOCK {
                 let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
                 let wanting = GAUGE_WANT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(false, |m| m.contains_key(&acting_key(game)));
                 let picked = gauge_pick(game, pos, present, false).filter(|s| present >> *s & 1 == 1);
@@ -18366,15 +18373,6 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                 + "7 mB";
             game.native_chat(&line);
         }
-    }
-    if clicked == GAUGE_BLOCK && game.held().map_or(false, |h| !name_text(h).is_empty()) {
-        if fresh_click(game, pos) {
-            let name = game.held().map(name_text).unwrap_or_default();
-            let s = filter_slot_aimed(game, pos, GAUGE_BLOCK).map_or(0, |sl| (sl.key - 110) as usize);
-            game.native_with_mod_block_entity(pos, |e| put_text(&mut e.nbt, &gk("d", s), &name));
-        }
-        *canceled = true;
-        return;
     }
     if me.kind == Kind::Hose {
         let l = game
@@ -31909,6 +31907,9 @@ pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
         package_release(game);
         return;
     }
+    if pressed && key == "key.mouse.right" && elev_pick_floor(game) {
+        return;
+    }
     if !pressed || key != "key.mouse.right" || game.serving.is_none() {
         return;
     }
@@ -39031,6 +39032,20 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
             packager_unwrap(game, back, direction_of(f), &st)
         };
         let Some(left) = left else { continue };
+        if !repackager {
+            let count = |b: &ItemStack, item: &str| -> u32 {
+                b.extra.as_ref().map_or(0, |d| d.container.iter().filter(|(_, c)| *c.item == *item).map(|(_, c)| c.count).sum())
+            };
+            let mut items: Vec<String> = st.extra.as_ref().map_or_else(Vec::new, |d| d.container.iter().map(|(_, c)| c.item.to_string()).collect());
+            items.sort();
+            items.dedup();
+            for item in items {
+                let inside = count(&st, &item).saturating_sub(left.as_ref().map_or(0, |b| count(b, &item)));
+                let key = format!("got:{item}");
+                let total = get_int(&entity.nbt, &key, 0).wrapping_add(inside as i32);
+                put_int(&mut entity.nbt, &key, total);
+            }
+        }
         entity.items[i] = left;
         let opened = get_int(&entity.nbt, "an", 0);
         put_int(&mut entity.nbt, "an", opened.wrapping_add(1));
@@ -39039,6 +39054,7 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
         break;
     }
     if !repackager && entity.items[9].is_none() && pack_queued(game, entity, back) {
+        log::info!("create: packager {pos:?} packed a network order for {:?}", entity.items[9].as_ref().map(name_text));
         changed = true;
         let addr = packager_address(game, pos, &get_text(&entity.nbt, "addr"));
         if let Some(pkg) = entity.items[9].as_mut().filter(|p| !addr.is_empty() && name_text(p).trim().is_empty()) {
@@ -39052,7 +39068,11 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
     put_int(&mut entity.nbt, "in", i32::from(signal));
     set_flag(game, pos, "powered", signal);
     let linked = !repackager && prop_on(game, pos, "linked");
-    let pulse = signal && !linked && (!before || game.ticks % 10 == 0);
+    let restocking = SIX.iter().any(|d| {
+        let p = add3(pos, *d);
+        game.native_block(p) == GAUGE_BLOCK && panel_attached(game, p) == Some([-d[0], -d[1], -d[2]])
+    });
+    let pulse = signal && !linked && !restocking && (!before || game.ticks % 10 == 0);
     // the combined boxes of an order leave one after another without another signal (queuedExitingPackages)
     let queued = get_int(&entity.nbt, "rq", 0);
     if repackager && (pulse || queued > 0) && get_int(&entity.nbt, "bz", 0) <= 0 && entity.items[9].is_none() {
@@ -39803,8 +39823,14 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             if let Some(pkg) = entity.items[9].take() {
                 // half way: the package goes on; if nothing takes it, it is dropped
                 if let Some(left) = frog_export(game, pos, &entity.nbt, &here, pkg) {
-                    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
-                    game.spawn_item(left, at, [0.0, 0.1, 0.0], 10);
+                    // the other end is busy: hold on to it and try again
+                    match port_inputs(entity.items.len()).find(|k| entity.items[*k].is_none()) {
+                        Some(free) => entity.items[free] = Some(left),
+                        None => {
+                            let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.0, f64::from(pos[2]) + 0.5];
+                            game.spawn_item(left, at, [0.0, 0.1, 0.0], 10);
+                        }
+                    }
                 }
             }
         }
@@ -39836,7 +39862,9 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             // a package for this port goes into a container beside it
             if let Some(pkg) = entity.items[i].clone() {
                 let mut left = Some(pkg);
-                for d in SIX {
+                let mut sides = SIX;
+                sides.sort_by_key(|d| !packager_like(&game.native_block(add3(pos, *d))));
+                for d in sides {
                     let Some(p) = left.take() else { break };
                     left = game.native_insert_item(add3(pos, d), direction_of([-d[0], -d[1], -d[2]]), p);
                 }
@@ -39847,9 +39875,11 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             }
         } else {
             // a package to send: from the port's own slots first, then from a container beside it
+            let on_chain = frog_chain(&entity.nbt).is_some() || chain_near_port(game, pos).is_some();
+            let routed = |to: &str| on_chain || here.iter().any(|(p, a)| address_matches(to, a) && near(*p, pos, PORT_RANGE));
             let sendable = |st: &ItemStack| {
                 let to = name_text(st);
-                is_package(&st.item) && (send_only || !(addr.trim().is_empty() && to.trim().is_empty()) && (addr.trim().is_empty() || !address_matches(&to, &addr)))
+                is_package(&st.item) && routed(&to) && (send_only || !(addr.trim().is_empty() && to.trim().is_empty()) && (addr.trim().is_empty() || !address_matches(&to, &addr)))
             };
             let mut start: Option<ItemStack> = None;
             if let Some(i) = port_inputs(entity.items.len()).find(|i| entity.items[*i].as_ref().map_or(false, |st| sendable(st))) {
@@ -39864,7 +39894,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         for slot in v.iter_mut().skip(first) {
                             let take = slot.as_ref().map_or(false, |st| {
                                 let to = name_text(st);
-                                is_package(&st.item) && (send_only || !(own.trim().is_empty() && to.trim().is_empty()) && (own.trim().is_empty() || !address_matches(&to, &own)))
+                                is_package(&st.item) && routed(&to) && (send_only || !(own.trim().is_empty() && to.trim().is_empty()) && (own.trim().is_empty() || !address_matches(&to, &own)))
                             });
                             if take {
                                 return slot.take();
@@ -39882,6 +39912,7 @@ fn frog_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             }
             if let Some(pkg) = start {
                 let id = pkg.item.to_string();
+                log::info!("create: frogport {pos:?} (address {addr:?}) sends a package for {:?}; ports known: {here:?}", name_text(&pkg));
                 entity.items[9] = Some(pkg);
                 if frog_start(&mut entity.nbt, &id, true) {
                     sfx(game, "create:frogport_open", pos, 1.0, 1.0);
@@ -40287,6 +40318,12 @@ static ORDER_COUNT: AtomicU32 = AtomicU32::new(0);
 // takes part is a numbered link of it, the last one marked, so that a Repackager knows when it has all of it.
 #[allow(clippy::too_many_arguments)]
 fn network_send(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, items: &[(String, u32)], dest: &str, recipe: &str) {
+    network_send_skipping(game, dim, pos, net, items, dest, recipe, None);
+}
+
+// As above, leaving out any packager that serves the storage at `skip`; how many items were ordered.
+#[allow(clippy::too_many_arguments)]
+fn network_send_skipping(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, items: &[(String, u32)], dest: &str, recipe: &str, skip: Option<[i32; 3]>) -> u32 {
     let now = game.ticks as i64;
     let packagers: Vec<[i32; 3]> = {
         let stocks = STOCKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -40297,6 +40334,8 @@ fn network_send(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, items:
             .map(|s| s.pos)
             .collect()
     };
+    let packagers: Vec<[i32; 3]> = packagers.into_iter().filter(|p| skip.is_none() || packager_store(game, *p) != skip).collect();
+    let mut total = 0;
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let id = format!("{seed}-{}", ORDER_COUNT.fetch_add(1, Ordering::Relaxed));
     let mut links: Vec<[i32; 3]> = Vec::new();
@@ -40311,8 +40350,10 @@ fn network_send(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, items:
                 links.push(*at);
             }
             want -= got;
+            total += got;
         }
     }
+    log::info!("create: network {net} order {items:?} to {dest:?}: {} packager(s) on the network, {total} item(s) queued at {links:?}", packagers.len());
     // now that the links are known: `id` becomes `id,link,final link,next fragment` in their queues
     let count = links.len();
     for (k, at) in links.into_iter().enumerate() {
@@ -40321,6 +40362,7 @@ fn network_send(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, items:
             put_text(&mut e.nbt, "q", &queue);
         });
     }
+    total
 }
 
 // A click on a packager, a frogport or a requester. A named item sets the address. A requester takes any other
@@ -41714,6 +41756,14 @@ fn elev_ext(game: &mut Game<'_>, pulley: [i32; 3]) -> i32 {
 
 // The blocks glued together at the end of the rope.
 fn elev_cabin(game: &mut Game<'_>, pulley: [i32; 3], ext: i32) -> Vec<([i32; 3], String)> {
+    // while the pulley holds it as a contraption, it is not in the world: where its blocks are now
+    let lifted = game.native_with_mod_block_entity(pulley, |e| (get_text(&e.nbt, "ecb"), get_f32(&e.nbt, "ed").round() as i32));
+    if let Some((cb, down)) = lifted.filter(|l| !l.0.is_empty()) {
+        return moved_decode(&cb)
+            .into_iter()
+            .map(|m| ([pulley[0] + m.at[0], pulley[1] + m.at[1] - down, pulley[2] + m.at[2]], m.name))
+            .collect();
+    }
     piston_collect(game, pcell(pulley, ELEV_DOWN, ext + 1), ELEV_DOWN, false).unwrap_or_default()
 }
 
@@ -41850,7 +41900,10 @@ fn elev_switch(game: &mut Game<'_>, pos: [i32; 3]) {
 // Sends the cabin to the floor at height `floor_y`: where its own contact will be level with it.
 fn elev_go(game: &mut Game<'_>, pulley: [i32; 3], floor_y: i32) -> bool {
     let busy_or_off = game
-        .native_with_mod_block_entity(pulley, |e| elev_assembled(&e.nbt) || get_int(&e.nbt, "eon", 0) == 0)
+        .native_with_mod_block_entity(pulley, |e| {
+            let moving = elev_assembled(&e.nbt) && (get_f32(&e.nbt, "ed") - get_int(&e.nbt, "eD", 0) as f32).abs() > 0.001;
+            moving || get_int(&e.nbt, "eon", 0) == 0
+        })
         .unwrap_or(false);
     if busy_or_off {
         return false;
@@ -41964,6 +42017,9 @@ fn elev_platforms(game: &mut Game<'_>, pos: [i32; 3], list: &[Moved], ed: f64) {
         let c = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.5, f64::from(pos[2]) + 0.5];
         let mut scored: Vec<(f64, usize, [f64; 3])> = Vec::new();
         for (i, m) in list.iter().enumerate() {
+            if !list.iter().any(|o| o.at == [m.at[0], m.at[1] + 1, m.at[2]]) {
+                continue;
+            }
             let center = [c[0] + f64::from(m.at[0]), c[1] + f64::from(m.at[1]) - ed, c[2] + f64::from(m.at[2])];
             let mut best = f64::MAX;
             for f in &feet {
@@ -42025,6 +42081,128 @@ fn elev_platforms(game: &mut Game<'_>, pos: [i32; 3], list: &[Moved], ed: f64) {
     }
 }
 
+// Contraption Controls inside a lifted cabin. They are not a block then, so the tap is aimed by hand: each tap picks the
+// next floor down (sneaking: up), and a second after the last tap the cabin is sent there.
+static ELEV_PICK: Mutex<Option<([i32; 3], i32, std::time::Instant)>> = Mutex::new(None);
+// the floor asked for, by pulley, waiting for the pulley's own tick
+static ELEV_CALL: Mutex<Option<HashMap<[i32; 3], i32>>> = Mutex::new(None);
+
+fn elev_pick_floor(game: &mut Game<'_>) -> bool {
+    if !game.native_playing() {
+        return false;
+    }
+    let Some((o, d)) = game.aim() else { return false };
+    let pulleys: Vec<[i32; 3]> = ELEV_CABIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |m| m.keys().copied().collect());
+    for pulley in pulleys {
+        let Some((cb, down)) = game.native_with_mod_block_entity(pulley, |e| (get_text(&e.nbt, "ecb"), f64::from(get_f32(&e.nbt, "ed")))) else {
+            continue;
+        };
+        if cb.is_empty() {
+            continue;
+        }
+        let list = moved_decode(&cb);
+        let aimed = list.iter().filter(|m| m.name == CONTROLS_BLOCK).any(|m| {
+            let c = [
+                f64::from(pulley[0] + m.at[0]) + 0.5,
+                f64::from(pulley[1] + m.at[1]) + 0.5 - down,
+                f64::from(pulley[2] + m.at[2]) + 0.5,
+            ];
+            let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+            let t = rel[0] * d[0] + rel[1] * d[1] + rel[2] * d[2];
+            let off = [rel[0] - d[0] * t, rel[1] - d[1] * t, rel[2] - d[2] * t];
+            t > 0.0 && t <= CONTROLS_REACH && off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= 0.6 * 0.6
+        });
+        if !aimed {
+            continue;
+        }
+        // highest first
+        let floors = elev_floors(game, pulley);
+        if floors.is_empty() {
+            say(game, "No floors: put a Redstone Contact in the shaft facing the cabin's contact");
+            return true;
+        }
+        let here = elev_cabin_contact(&elev_cabin(game, pulley, 0));
+        let picked = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.0 == pulley).map(|p| p.1);
+        let from = picked.or(here);
+        let n = floors.len();
+        let up = crouching(game);
+        let next = match from.and_then(|y| floors.iter().position(|f| *f == y)) {
+            Some(i) => (i + if up { n - 1 } else { 1 }) % n,
+            None => 0,
+        };
+        let names = elev_floor_names(game, pulley, &floors);
+        let label = names.get(next).map(|(a, b)| format!("{a} {b}")).unwrap_or_default();
+        say(game, &format!("Elevator: going to floor {}", label.trim()));
+        *ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((pulley, floors[next], std::time::Instant::now()));
+        sfx(game, "minecraft:block.lever.click", pulley, 0.5, 0.8);
+        return true;
+    }
+    false
+}
+
+// Client side, before the player moves: someone standing in or on a lifted cabin stays on it and goes where it goes.
+fn elev_carry(game: &mut Game<'_>) {
+    {
+        let mut pick = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pulley, floor, _)) = pick.filter(|p| p.2.elapsed().as_millis() >= 1000) {
+            ELEV_CALL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pulley, floor);
+            *pick = None;
+        }
+    }
+    let pulleys: Vec<[i32; 3]> = ELEV_CABIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |m| m.keys().copied().collect());
+    for pulley in pulleys {
+        let Some((cb, down, v)) = game.native_with_mod_block_entity(pulley, |e| {
+            (get_text(&e.nbt, "ecb"), f64::from(get_f32(&e.nbt, "ed")), f64::from(get_f32(&e.nbt, "eps")))
+        }) else {
+            continue;
+        };
+        if cb.is_empty() {
+            continue;
+        }
+        let list = moved_decode(&cb);
+        let Some(p) = game.player.as_mut() else { return };
+        if p.flying {
+            return;
+        }
+        let feet = [p.position.x, p.position.y, p.position.z];
+        let mut floor: Option<f64> = None;
+        for m in &list {
+            if list.iter().any(|o| o.at == [m.at[0], m.at[1] + 1, m.at[2]]) {
+                continue;
+            }
+            let x = f64::from(pulley[0] + m.at[0]);
+            let z = f64::from(pulley[2] + m.at[2]);
+            if feet[0] < x - 0.25 || feet[0] > x + 1.25 || feet[2] < z - 0.25 || feet[2] > z + 1.25 {
+                continue;
+            }
+            let half = m.name.ends_with("_slab") && m.props.iter().any(|(k, val)| k == "type" && val == "bottom");
+            let top = f64::from(pulley[1] + m.at[1]) - down + if half { 0.5 } else { 1.0 };
+            let off = feet[1] - top;
+            if off >= -0.7 - v.abs() && off <= 0.35 + v.abs() && floor.map_or(true, |f| top > f) {
+                floor = Some(top);
+            }
+        }
+        let Some(top) = floor else { continue };
+        p.fall_distance = 0.0;
+        if p.jumping && feet[1] - top <= 0.1 {
+            p.velocity.y = 0.42 - v;
+        } else if !(feet[1] - top > 0.2 && p.velocity.y > -v) {
+            // ed grows downwards
+            p.velocity.y = (top - v - feet[1]).clamp(-2.0, 2.0);
+            p.ground.on_ground = true;
+        }
+        return;
+    }
+}
+
 // Sets the lifted cabin down where it has got to and gives the rope its length.
 fn elev_land(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, down: i32) {
     let cb = get_text(nbt, "ecb");
@@ -42075,23 +42253,14 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
         // the pulley's own entity is in hand here: its rope length is passed, not looked up
         elev_convert(game, pos, get_int(nbt, "eext", 0));
     }
-    let target = get_int(nbt, "etgt", -1);
     if !elev_assembled(nbt) {
-        if target < 0 {
-            return reached;
-        }
         let ext = get_int(nbt, "eext", 0);
-        if target == ext {
-            put_int(nbt, "etgt", -1);
-            return reached;
-        }
-        if speed.abs() < 0.01 {
+        if speed.abs() < 0.01 || (game.ticks as i64).rem_euclid(2) != 0 {
             return reached;
         }
         // lift the cabin
         let list = elev_collect(game, pos, ext);
-        if list.is_empty() {
-            put_int(nbt, "etgt", -1);
+        if !list.iter().any(|m| m.name == ELEV_CONTACT) {
             return reached;
         }
         let carried = carried_set(pos, &list);
@@ -42103,7 +42272,7 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
         put_text(nbt, "egl", &gl);
         put_int(nbt, "ee0", ext);
         put_f32(nbt, "ed", 0.0);
-        put_int(nbt, "eD", target - ext);
+        put_int(nbt, "eD", 0);
         put_int(nbt, "ecu", 0);
         put_int(nbt, "ecd", 0);
         put_int(nbt, "ecid", game.ticks as i32);
@@ -42114,6 +42283,28 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
     let list = moved_decode(&get_text(nbt, "ecb"));
     let mut total = get_int(nbt, "eD", 0);
     let mut ed = get_f32(nbt, "ed");
+    // standing still, it sets off when it is called to another floor
+    if (ed - total as f32).abs() < 0.001 {
+        let call = ELEV_CALL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&pos));
+        if let (Some(floor_y), Some(m)) = (call, list.iter().find(|m| m.name == ELEV_CONTACT)) {
+            let rope = pos[1] + m.at[1] + get_int(nbt, "ee0", 0) - floor_y;
+            if rope >= 0 {
+                put_int(nbt, "etgt", rope);
+            }
+        }
+        let target = get_int(nbt, "etgt", -1);
+        put_int(nbt, "etgt", -1);
+        let goal = target - get_int(nbt, "ee0", 0);
+        if target < 0 || goal == total {
+            elev_platforms(game, pos, &list, f64::from(ed));
+            return false;
+        }
+        put_int(nbt, "ecu", total);
+        put_int(nbt, "ecd", total);
+        put_int(nbt, "eage", 0);
+        total = goal;
+        put_int(nbt, "eD", total);
+    }
     // getMovementSpeed: the shaft gives up to 1.99 blocks a tick (rpm * 2 / 512); it builds up and runs down by an
     // acceleration of 0.0075 to 0.0175 a tick (the faster the shaft the more), and brakes so as to stop on the target
     let diff = total as f32 - ed;
@@ -42165,8 +42356,9 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
         ed = total as f32;
         put_f32(nbt, "ed", ed);
         put_f32(nbt, "eps", 0.0);
-        elev_land(game, pos, nbt, total);
-        return true;
+        put_int(nbt, "eext", get_int(nbt, "ee0", 0) + total);
+        let contact = list.iter().find(|m| m.name == ELEV_CONTACT).map(|m| pos[1] + m.at[1] - total);
+        elev_contacts_update(game, pos, contact);
     }
     elev_platforms(game, pos, &list, f64::from(ed));
     true
@@ -43125,7 +43317,7 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
         }
     });
     if let Some(item) = set {
-        say(game, &format!("Factory Gauge now monitors {}", pretty_name(&item)));
+        say(game, &format!("Factory Gauge now monitors {}. Sneak and right-click it to set the amount", pretty_name(&item)));
     }
     game.native_block_entity_sync(pos);
 }
@@ -43137,6 +43329,20 @@ fn gauge_click(game: &mut Game<'_>, pos: [i32; 3], held: Option<(String, u32)>) 
 // the stock has grown by that much, or for 30 seconds (the default expiry).
 fn network_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str, item: &str) -> u32 {
     parse_stock(&ticker_stock(game, pos, net)).into_iter().find(|(i, _)| i == item).map_or(0, |(_, c)| c)
+}
+
+// The address of a Frogport (or postbox) touching the block at `at`; "" when none has one.
+fn port_beside(game: &mut Game<'_>, at: [i32; 3]) -> String {
+    for d in SIX {
+        let p = add3(at, d);
+        if port_like(&game.native_block(p)) {
+            let addr = game.native_with_mod_block_entity(p, |e| get_text(&e.nbt, "addr")).unwrap_or_default();
+            if !addr.trim().is_empty() {
+                return addr;
+            }
+        }
+    }
+    String::new()
 }
 
 fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
@@ -43204,18 +43410,32 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             game.native_block_entity_sync(pos);
         }
         let mut promised = get_int(&entity.nbt, &gk("pr", s), 0).max(0) as u32;
-        let base = get_int(&entity.nbt, &gk("pb", s), 0).max(0) as u32;
-        let age = get_int(&entity.nbt, &gk("pg", s), 0);
+        let last = get_int(&entity.nbt, &gk("pl", s), have as i32).max(0) as u32;
+        put_int(&mut entity.nbt, &gk("pl", s), have as i32);
+        // what the Packager under a restocker has unpacked, so that taking items out meanwhile can't hide an arrival
+        let unpacked = match (restocker, attached) {
+            (true, Some(d)) => game
+                .native_with_mod_block_entity(add3(pos, d), |e| get_int(&e.nbt, &format!("got:{item}"), 0))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let seen = get_int(&entity.nbt, &gk("gn", s), unpacked);
+        put_int(&mut entity.nbt, &gk("gn", s), unpacked);
         if promised > 0 {
+            // wait until all that was asked for has arrived
+            let arrived = have.saturating_sub(last).max(unpacked.wrapping_sub(seen).max(0) as u32);
+            promised = promised.saturating_sub(arrived);
+            // as in Create, only the promise expiry setting or the reset button ends the wait early
             let expiry = match get_int(&entity.nbt, &gk("px", s), -1) {
                 0 => 600,
                 m if m < 0 => i32::MAX,
                 m => m * 1200,
             };
-            if have >= base + promised || age >= expiry {
+            let age = get_int(&entity.nbt, &gk("pg", s), 0);
+            if age >= expiry {
                 promised = 0;
             } else {
-                put_int(&mut entity.nbt, &gk("pg", s), age + 10);
+                put_int(&mut entity.nbt, &gk("pg", s), age.saturating_add(10));
             }
         }
         let conns = gauge_conns(&entity.nbt, s);
@@ -43229,11 +43449,24 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             let at = add3(pos, d);
             let own = game.native_with_mod_block_entity(at, |e| get_text(&e.nbt, "addr")).unwrap_or_default();
             dest = packager_address(game, at, &own);
+            if dest.trim().is_empty() {
+                dest = port_beside(game, at);
+            }
         }
         // tickRequests: nothing is asked for by a panel that has nothing to take from and is no restocker, or that has no
         // address, is satisfied, has enough promised, or is held by a redstone link
         let mechanical = !restocker && get_int(&entity.nbt, &gk("mc", s), 0) == 1;
         let can_ask = (restocker || mechanical || !conns.is_empty()) && !dest.trim().is_empty() && !paused;
+        if have < want && !can_ask && ((game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])) / 10) % 20 == 0 {
+            let why = if paused {
+                "held by a redstone link"
+            } else if !restocker && !mechanical && conns.is_empty() {
+                "no input gauge is connected and it is not on a packager"
+            } else {
+                "it has no address (click it with a named item)"
+            };
+            log::info!("create: gauge {pos:?} wants {want} {item}, has {have}, not asking: {why}");
+        }
         if can_ask && have < want && have + promised < want {
             let timer = get_int(&entity.nbt, &gk("pt", s), 0);
             if timer > 0 {
@@ -43244,14 +43477,17 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 if restocker {
                     // tryRestock: what the container lacks, at most nine stacks, no more than the network has
                     let amount = (want - have - promised).min(9 * 64);
-                    let order = amount.min(network_stock(game, pos, &net, &item));
+                    let held = network_stock(game, pos, &net, &item);
+                    let order = amount.min(held);
+                    log::info!("create: restocker gauge {pos:?} has {have}/{want} {item}, network {net} holds {held}, ordering {order} to {dest:?}");
                     if order > 0 {
-                        network_order(game, &dim, pos, &net, &item, order, &dest);
-                        ordered = order;
+                        // never out of the storage it is restocking
+                        ordered = network_send_skipping(game, &dim, pos, &net, &[(item.clone(), order)], &dest, "", stocked);
                     }
                 } else if mechanical {
                     // the recipe's ingredients, taken from the connected gauges' items
-                    let inputs = gauge_inputs(game, &conns);
+                    let mut inputs = gauge_inputs(game, &conns);
+                    inputs.extend(conns.iter().filter(|c| c.0 == pos).map(|c| get_text(&entity.nbt, &gk("i", c.1))).filter(|i| !i.is_empty()));
                     if let Some((cells, output)) = gauge_recipe(game, &item, &inputs) {
                         let mut totals: Vec<(String, u32)> = Vec::new();
                         for cell in cells.iter().filter(|c| !c.is_empty()) {
@@ -43271,7 +43507,11 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                     // them they are ordered to the address, and the panel's own item is promised (one craft's output)
                     let mut totals: Vec<(String, u32)> = Vec::new();
                     for (sp, ss, amt) in &conns {
-                        let from = game.native_with_mod_block_entity(*sp, |e| get_text(&e.nbt, &gk("i", *ss))).unwrap_or_default();
+                        let from = if *sp == pos {
+                            get_text(&entity.nbt, &gk("i", *ss))
+                        } else {
+                            game.native_with_mod_block_entity(*sp, |e| get_text(&e.nbt, &gk("i", *ss))).unwrap_or_default()
+                        };
                         if from.is_empty() {
                             continue;
                         }
@@ -43281,6 +43521,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                         }
                     }
                     let all = !totals.is_empty() && totals.iter().all(|(it, n)| network_stock(game, pos, &net, it) >= *n);
+                    log::info!("create: gauge {pos:?} has {have}/{want} {item}, needs {totals:?} from network {net} to {dest:?}, all there: {all}");
                     if all {
                         network_send(game, &dim, pos, &net, &totals, &dest, "");
                         ordered = get_int(&entity.nbt, &gk("o", s), 1).max(1) as u32;
@@ -43291,10 +43532,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 put_int(&mut entity.nbt, &gk("ok", s), i32::from(ordered > 0));
                 asked = true;
                 if ordered > 0 {
-                    if promised == 0 {
-                        put_int(&mut entity.nbt, &gk("pb", s), have as i32);
-                        put_int(&mut entity.nbt, &gk("pg", s), 0);
-                    }
+                    put_int(&mut entity.nbt, &gk("pg", s), 0);
                     promised += ordered;
                 }
             }
