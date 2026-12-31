@@ -17164,7 +17164,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
         // an elevator pulley: its rope, and the cabin while it moves
         if entity.nbt.get(&JavaString::from("eext")).is_some() || entity.nbt.get(&JavaString::from("ecb")).is_some() {
             put_text(&mut c, "ecb", &get_text(&entity.nbt, "ecb"));
-            for key in ["ecid", "eD", "ee0", "eext"] {
+            for key in ["ecid", "eD", "ee0", "eext", "eon"] {
                 put_int(&mut c, key, get_int(&entity.nbt, key, 0));
             }
             put_f32(&mut c, "ed", get_f32(&entity.nbt, "ed"));
@@ -17771,7 +17771,8 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
                         *canceled = true;
                         return;
                     }
-                    gauge_set_mode(GM_PANEL);
+                    // sneaking on a monitoring panel: the amount board instead of its settings
+                    gauge_set_mode(if !item.is_empty() && crouching(game) { GM_BOARD } else { GM_PANEL });
                 }
                 gauge_click(game, pos, held);
                 if opens {
@@ -33202,6 +33203,12 @@ pub fn use_item_on(
     if is_backtank(&item) {
         let air = air_of(game, stack);
         let data = flt_data_hex(&[Some(stack.clone())]);
+        log::info!(
+            "create: placing a backtank at {pos:?}: item air {air}, has air data {}, damage {}, creative {}",
+            matches!(comp_get(game, stack, AIR_COMPONENT), Ok(Some(_))),
+            stack.damage,
+            game.creative
+        );
         if let Ok(mut g) = PENDING_TANKS.lock() {
             g.retain(|t| t.0 != pos && t.3.elapsed().as_secs() < 5);
             g.push((pos, air, data, std::time::Instant::now()));
@@ -33413,12 +33420,19 @@ fn is_helmet(item: &str) -> bool {
 fn air_of(game: &Game<'_>, stack: &ItemStack) -> i32 {
     match comp_get(game, stack, AIR_COMPONENT) {
         Ok(Some(Tag::Int(v))) => *v,
+        // the copy kept in the item's damage number (`with_air`)
+        _ if is_backtank(&stack.item) => stack.damage.min(TANK_AIR as u32 * 4) as i32,
         _ => 0,
     }
 }
 
 fn with_air(game: &Game<'_>, stack: &mut ItemStack, air: i32) {
     let _ = comp_set(game, stack, AIR_COMPONENT, Tag::Int(air));
+    // The air component was lost between the dropped item and the inventory in the user's game. A backtank has no
+    // durability, so the damage number, which every path keeps and which draws no bar on it, carries the air too.
+    if is_backtank(&stack.item) {
+        stack.damage = air.max(0) as u32;
+    }
 }
 
 // BacktankUtil.consumeAir: the air is lowered (never below 0) and the player is warned when it gets low or runs out.
@@ -39275,7 +39289,20 @@ fn order_complete(parts: &[(u32, bool, u32, bool)]) -> bool {
 fn repackager_next(game: &mut Game<'_>, back: [i32; 3]) -> Option<ItemStack> {
     let held = inv_slots(game, back, |v| v.clone())?;
     let k = held.iter().position(|s| s.as_ref().map_or(false, |st| is_package(&st.item) && package_text(game, st, PACKAGE_ORDER) == ORDER_READY))?;
-    let mut pkg = inv_slots(game, back, |v| v.get_mut(k).and_then(|s| s.take())).flatten()?;
+    // equal boxes wait as one stack; one of them leaves
+    let mut pkg = inv_slots(game, back, |v| {
+        let slot = v.get_mut(k)?;
+        let st = slot.as_mut()?;
+        if st.count > 1 {
+            let mut one = st.clone();
+            one.count = 1;
+            st.count -= 1;
+            Some(one)
+        } else {
+            slot.take()
+        }
+    })
+    .flatten()?;
     let _ = comp_remove(game, &mut pkg, PACKAGE_ORDER);
     game.container_changed((back[0], back[1], back[2]));
     Some(pkg)
@@ -39327,17 +39354,49 @@ fn repackager_pull(game: &mut Game<'_>, back: [i32; 3]) -> Option<(ItemStack, us
             }
         }
         let now = game.ticks as u64;
-        let mut made: Vec<ItemStack> = pool.chunks(9).enumerate().map(|(i, c)| make_package(c.to_vec(), &dest, now + i as u64)).collect();
-        // the recipe for Mechanical Crafters rides on the last box
-        if let Some(end) = made.last_mut().filter(|_| !recipe.is_empty()) {
-            let _ = comp_set(game, end, PACKAGE_RECIPE, Tag::String(JavaString::from(recipe.as_str())));
+        // repackBasedOnRecipes: for a crafting order, one box for each craft, holding one of each cell's item, so
+        // Mechanical Crafters take them one at a time
+        let mut made: Vec<ItemStack> = Vec::new();
+        if !recipe.is_empty() {
+            let cells: Vec<&str> = recipe.split(',').map(base_id).collect();
+            let mut layout: Vec<ItemStack> = Vec::new();
+            let mut crafts = 0u32;
+            loop {
+                let mut left = pool.clone();
+                let mut one_craft: Vec<ItemStack> = Vec::new();
+                let complete = cells.iter().filter(|c| !c.is_empty()).all(|cell| {
+                    let Some(have) = left.iter_mut().find(|s| s.count > 0 && base_id(&s.item) == *cell) else { return false };
+                    let mut part = have.clone();
+                    part.count = 1;
+                    have.count -= 1;
+                    one_craft.push(part);
+                    true
+                });
+                if !complete || one_craft.is_empty() {
+                    break;
+                }
+                left.retain(|s| s.count > 0);
+                pool = left;
+                layout = one_craft;
+                crafts += 1;
+            }
+            if crafts > 0 {
+                let mut pkg = make_package(layout, &dest, now);
+                let _ = comp_set(game, &mut pkg, PACKAGE_RECIPE, Tag::String(JavaString::from(recipe.as_str())));
+                pkg.count = crafts;
+                made.push(pkg);
+            }
         }
+        // what no craft uses is packed as usual
+        made.extend(pool.chunks(9).enumerate().map(|(i, c)| make_package(c.to_vec(), &dest, now + 1 + i as u64)));
         if made.is_empty() {
             return None;
         }
-        let first = made.remove(0);
-        let waiting = made.len();
-        for mut extra in made {
+        let waiting = made.iter().map(|b| b.count as usize).sum::<usize>() - 1;
+        let mut first = made[0].clone();
+        first.count = 1;
+        made[0].count -= 1;
+        for mut extra in made.into_iter().filter(|b| b.count > 0) {
             let _ = comp_set(game, &mut extra, PACKAGE_ORDER, Tag::String(JavaString::from(ORDER_READY)));
             let empty = inv_slots(game, back, |v| match v.iter_mut().find(|s| s.is_none()) {
                 Some(s) => {
@@ -39473,10 +39532,6 @@ fn panel_click(game: &mut Game<'_>, pos: [i32; 3], name: &str, held: Option<(Str
 
 // Punching a placard takes the item in it out again, and gives it to the player.
 pub fn left_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
-    if game.native_block(pos) == GAUGE_BLOCK {
-        gauge_hold(game, pos, canceled);
-        return;
-    }
     if game.native_block(pos) != PLACARD_BLOCK {
         return;
     }
@@ -41762,10 +41817,29 @@ fn elev_switch(game: &mut Game<'_>, pos: [i32; 3]) {
         say(game, "The Elevator Pulley needs rotation");
         return;
     }
+    // it only takes hold of a cabin: glued blocks at the end of the rope, with a Redstone Contact among them
+    let mut ext = None;
+    if !on {
+        let found = (1..=ELEV_REACH).find(|k| !is_air(&game.native_block(pcell(pos, ELEV_DOWN, *k))));
+        let Some(k) = found else {
+            say(game, "No elevator cabin below the pulley");
+            return;
+        };
+        elev_convert(game, pos, k - 1);
+        if elev_cabin_contact(&elev_cabin(game, pos, k - 1)).is_none() {
+            say(game, "The cabin below needs a Redstone Contact on its side, glued to it with Super Glue");
+            return;
+        }
+        ext = Some(k - 1);
+    }
     game.native_with_mod_block_entity(pos, |e| {
         put_int(&mut e.nbt, "eon", i32::from(!on));
         put_int(&mut e.nbt, "etgt", -1);
+        if let Some(ext) = ext {
+            put_int(&mut e.nbt, "eext", ext);
+        }
     });
+    game.native_block_entity_sync(pos);
     if on {
         elev_contacts_update(game, pos, None);
     }
@@ -42507,13 +42581,7 @@ fn elev_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &Mod
     let speed = f64::from(get_f32(&entity.nbt, "speed"));
     // the block fills its cell, so its own light is nought: what is inside takes the light around it
     draw.light = open_light(game, pos);
-    let axis = axis_of(cw(front));
-    let mut about = [0.0f32; 3];
-    about[axis] = 1.0;
-    draw.push();
-    draw.rotate_about(about, (speed * 0.3 * (draw.game_time as f64 + f64::from(draw.partial))) as f32 % 360.0, [0.5, 0.5, 0.5]);
     game.native_draw_block(draw, "create:elevator_coil_part", &[("facing", f.as_str())]);
-    draw.pop();
     half_shaft(game, pos, cw(front), speed, draw);
     let back = cw(front);
     half_shaft(game, pos, [-back[0], -back[1], -back[2]], speed, draw);
@@ -42553,7 +42621,8 @@ fn elev_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &Mod
             draw.pop();
         }
     } else {
-        let len = get_int(&entity.nbt, "eext", 0) as f32;
+        // switched off the rope is wound in: only the magnet shows, at the pulley
+        let len = if get_int(&entity.nbt, "eon", 0) == 1 { get_int(&entity.nbt, "eext", 0) as f32 } else { 0.0 };
         elev_rope(game, front, len, 0.0, draw);
         elev_magnet(game, &f, len, draw);
     }
@@ -42643,15 +42712,18 @@ fn package_release(game: &mut Game<'_>) {
 
 // ---- riding the chains: ChainConveyorRidingHandler ----
 // Right-click a chain with a wrench (the tag `chain_rideable` is the wrenches) and you hang from it and ride at the
-// conveyor's |rpm| / 360 blocks a tick; at a conveyor you go on along the chain that lies closest to where you look
-// (back along the one you came by, if it is the only one); sneaking, or putting the wrench away, lets go. It is the
-// client that moves the player, as in Create, so it holds for guests too (the host's anticheat may not like the speed).
+// conveyor's |rpm| / 360 blocks a tick; at a conveyor you go round its wheel, the way it turns, until you come to
+// where the chain that lies closest to where you look leaves it (the one you came by too); sneaking, or putting the
+// wrench away, lets go. It is the client that moves the player, as in Create, so it holds for guests too (the host's anticheat may not like the speed).
 
 #[derive(Clone)]
 struct Ride {
     conv: [i32; 3],
-    link: [i32; 3],
+    // the chain being ridden; none while going round the wheel of `conv`
+    link: Option<[i32; 3]>,
     along: f32,
+    // the place on the wheel, in degrees as `wheel_angle`
+    angle: f64,
     catching: i32,
 }
 
@@ -42708,7 +42780,7 @@ fn ride_begin(game: &mut Game<'_>) -> bool {
     }
     let Some((_, conv, link, u)) = best else { return false };
     let along = (u * chain_len(link)) as f32;
-    *RIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ride { conv, link, along, catching: 6 });
+    *RIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ride { conv, link: Some(link), along, angle: 0.0, catching: 6 });
     say(game, "Hanging from the chain: sneak to let go");
     sfx(game, "minecraft:block.chain.hit", here, 1.0, 0.5);
     true
@@ -42719,7 +42791,8 @@ fn ride_stop() {
     *RIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-// Each client tick.
+// Each client tick. The player is moved by their speed, not set in place: this runs before their own movement, which
+// is what the picture is smoothed over.
 fn ride_tick(game: &mut Game<'_>) {
     let Some(mut r) = RIDE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let Some((sneak, yaw, pitch)) = game.player.as_ref().map(|p| (p.shift_key_down, p.yaw, p.pitch)) else { return };
@@ -42728,52 +42801,77 @@ fn ride_tick(game: &mut Game<'_>) {
         return;
     }
     let links = chain_links_at(game, r.conv);
-    if !links.contains(&r.link) {
+    if links.is_empty() || r.link.is_some_and(|l| !links.contains(&l)) {
         ride_stop();
         return;
     }
     let speed = game.native_with_mod_block_entity(r.conv, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
-    r.along += speed.abs() / 360.0;
-    let len = chain_len(r.link) as f32;
-    if r.along >= len {
-        // the next conveyor: on along the chain closest to the look, or back if none other
-        let node = add3(r.conv, r.link);
-        let came = [-r.link[0], -r.link[1], -r.link[2]];
-        let here = chain_links_at(game, node);
-        let mut options: Vec<[i32; 3]> = here.iter().copied().filter(|l| *l != came).collect();
-        if options.is_empty() {
-            options = here.clone();
+    if let Some(link) = r.link {
+        r.along += speed.abs() / 360.0;
+        if f64::from(r.along) >= chain_len(link) {
+            // onto the wheel of the next conveyor, where this strand meets it
+            let side = if speed < 0.0 { -35.0 } else { 35.0 };
+            r.angle = (wheel_angle(link) + 180.0 + side).rem_euclid(360.0);
+            r.conv = add3(r.conv, link);
+            r.link = None;
         }
+    } else {
         let look = look_of(yaw, pitch);
-        let pick = options.into_iter().max_by(|a, b| {
-            let score = |l: &[i32; 3]| {
-                let n = chain_len(*l).max(1e-6);
-                (f64::from(l[0]) * look[0] + f64::from(l[1]) * look[1] + f64::from(l[2]) * look[2]) / n
-            };
-            score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let Some(next) = pick else {
-            ride_stop();
-            return;
+        let score = |l: &[i32; 3]| {
+            let n = chain_len(*l).max(1e-6);
+            (f64::from(l[0]) * look[0] + f64::from(l[1]) * look[1] + f64::from(l[2]) * look[2]) / n
         };
-        // eased round the wheel to the next strand
-        r = Ride { conv: node, link: next, along: r.along - len, catching: 4 };
+        let wanted = links
+            .iter()
+            .copied()
+            .max_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal));
+        let turn = f64::from(speed) * CHAIN_TURN_PER_RPM;
+        if let Some(next) = wanted {
+            let side = if speed < 0.0 { -35.0 } else { 35.0 };
+            let leaves = wheel_angle(next) - side;
+            let ahead = ((leaves - r.angle) * turn.signum()).rem_euclid(360.0);
+            if turn != 0.0 && ahead <= turn.abs() {
+                r.link = Some(next);
+                r.along = 0.0;
+            } else {
+                r.angle = (r.angle + turn).rem_euclid(360.0);
+            }
+        }
     }
     // hanging from the chain, by the hands
-    let len = chain_len(r.link).max(1e-6) as f32;
-    let reversed = chain_turns_back(game, r.conv);
-    let pt = ride_point(r.conv, r.link, f64::from(r.along / len), reversed);
+    let pt = match r.link {
+        Some(link) => {
+            let reversed = chain_turns_back(game, r.conv);
+            ride_point(r.conv, link, f64::from(r.along) / chain_len(link).max(1e-6), reversed)
+        }
+        None => {
+            let a = r.angle.to_radians();
+            [
+                f64::from(r.conv[0]) + 0.5 + 1.25 * a.sin(),
+                f64::from(r.conv[1]) + f64::from(CHAIN_Y),
+                f64::from(r.conv[2]) + 0.5 + 1.25 * a.cos(),
+            ]
+        }
+    };
     let target = [pt[0], pt[1] - 1.9, pt[2]];
     let blend = if r.catching > 0 { 0.25 } else { 1.0 };
+    let caught = r.catching == 0;
     r.catching = (r.catching - 1).max(0);
+    let mut lost = false;
     if let Some(p) = game.player.as_mut() {
-        p.position.x += (target[0] - p.position.x) * blend;
-        p.position.y += (target[1] - p.position.y) * blend;
-        p.position.z += (target[2] - p.position.z) * blend;
-        p.velocity.x = 0.0;
-        p.velocity.y = 0.0;
-        p.velocity.z = 0.0;
-        p.fall_distance = 0.0;
+        let d = [target[0] - p.position.x, target[1] - p.position.y, target[2] - p.position.z];
+        // something in the way held the player back
+        lost = caught && d.iter().map(|v| v * v).sum::<f64>() > 9.0;
+        if !lost {
+            p.velocity.x = d[0] * blend;
+            p.velocity.y = d[1] * blend;
+            p.velocity.z = d[2] * blend;
+            p.fall_distance = 0.0;
+        }
+    }
+    if lost {
+        ride_stop();
+        return;
     }
     *horizon_client::mobs::anim::HANGING_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
     *RIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -43071,19 +43169,8 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         gauge_flags(game, pos, 1 << s);
         game.native_block_entity_sync(pos);
     }
-    let confirms = GAUGE_COMMIT.lock().unwrap_or_else(|e| e.into_inner()).map_or(false, |c| c.0 == pos && c.1 == GD_AMOUNT);
     if gauge_commit(pos, &mut entity.nbt) {
         game.native_block_entity_sync(pos);
-        // letting go of a value confirms it and closes the board
-        if confirms {
-            let owner = GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()).take();
-            match owner {
-                Some(uuid) => {
-                    game.native_close_menu(uuid);
-                }
-                None => gauge_set_mode(GM_PANEL),
-            }
-        }
     }
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
@@ -43281,7 +43368,6 @@ static GAUGE_MOVE: Mutex<Option<HashMap<String, ([i32; 3], usize)>>> = Mutex::ne
 const GD_INPUT: u8 = 0;
 const GD_OUTPUT: u8 = 1;
 const GD_EXPIRY: u8 = 2;
-const GD_AMOUNT: u8 = 3;
 
 fn gauge_view() -> GaugeView {
     GAUGE_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
@@ -43308,14 +43394,19 @@ const GAUGE_RELOCATE: [f32; 4] = [31.0, 67.0, 18.0, 18.0];
 // opens the amount board from the panel's screen
 const GAUGE_AMOUNT: [f32; 4] = [31.0, 86.0, 18.0, 18.0];
 const GAUGE_AMOUNT_RESTOCK: [f32; 4] = [31.0, 12.0, 18.0, 18.0];
-const GAUGE_AMOUNT_KEY: i32 = 5030;
+// the amount board's buttons: a row and value of its bars, one less, one more; and where the last two and Done are
+const GAUGE_VALUE_KEY: i32 = 5100;
+const GAUGE_VALUE_LAST: i32 = 5301;
+const GAUGE_LESS_KEY: i32 = 5302;
+const GAUGE_MORE_KEY: i32 = 5303;
+const GAUGE_LESS: [f32; 4] = [-60.0, 30.0, 30.0, 14.0];
+const GAUGE_DONE: [f32; 4] = [-20.0, 30.0, 40.0, 14.0];
+const GAUGE_MORE: [f32; 4] = [30.0, 30.0, 30.0, 14.0];
 // Which of the gauge's screens is showing: the panel's, the amount board or the item picker. Set as it is opened.
 static GAUGE_MODE: Mutex<u8> = Mutex::new(0);
 const GM_PANEL: u8 = 0;
 const GM_BOARD: u8 = 1;
 const GM_SET_ITEM: u8 = 2;
-// whoever opened the amount board: it closes when a value is let go
-static GAUGE_BOARD_OWNER: Mutex<Option<u128>> = Mutex::new(None);
 // the item picker open: who, its window, the gauge and the panel
 static GAUGE_SET: Mutex<Option<(u128, i32, [i32; 3], usize)>> = Mutex::new(None);
 // gauges whose outline has to be sent again after a panel was broken off: (where, at which tick)
@@ -43383,7 +43474,7 @@ fn gauge_brass_frame(game: &Game<'_>, batch: &mut HudBatch, x: f32, y: f32, w: f
 }
 
 // ValueSettingsScreen.renderWindow
-fn gauge_board_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], v: &GaugeView, drag: bool) {
+fn gauge_board_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], v: &GaugeView) {
     const V: &str = "create:gui/value_settings";
     let (x, y) = (origin[0] + BOARD_X, origin[1] + BOARD_Y);
     let width = BOARD_LABEL + 14.0 + BOARD_BAR + 10.0;
@@ -43393,7 +43484,13 @@ fn gauge_board_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], v: 
     game.native_sprite(batch, V, outer, [x - 10.0, y + 38.0, width + 11.0, 1.0]);
     let middle = x - 11.0 + (width + 13.0) / 2.0;
     centred(game, batch, "Target Amount in Storage", middle, y - 14.0, 0xFFDDDDDD);
-    centred(game, batch, "Release to confirm", middle, y + 28.0, 0xFFDDDDDD);
+    centred(game, batch, "Tap a value", middle, y + 28.0, 0xFFDDDDDD);
+    for (r, label) in [(GAUGE_LESS, "-1"), (GAUGE_DONE, "Done"), (GAUGE_MORE, "+1")] {
+        let at = [origin[0] + BOARD_SHIFT[0] + r[0], origin[1] + BOARD_SHIFT[1] + r[1]];
+        game.native_fill(batch, [at[0], at[1], r[2], r[3]], 0xFF5A3A1A);
+        game.native_fill(batch, [at[0] + 1.0, at[1] + 1.0, r[2] - 2.0, r[3] - 2.0], 0xFFD8B97A);
+        centred(game, batch, label, at[0] + r[2] / 2.0, at[1] + 3.0, 0xFF442000);
+    }
     gauge_brass_frame(game, batch, x + BOARD_LABEL + 14.0, y - 3.0, BOARD_BAR + 8.0, 27.0);
     game.native_sprite(batch, V, [75.0, 9.0, 1.0, 1.0], [x + BOARD_LABEL + 17.0, y, BOARD_BAR + 2.0, 21.0]);
     let start = x + BOARD_LABEL + 18.0;
@@ -43407,13 +43504,8 @@ fn gauge_board_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2], v: 
         }
     }
     gauge_brass_frame(game, batch, x - 7.0, y - 3.0, BOARD_LABEL + 14.0, 27.0);
-    // the cursor, under the finger while it is down
-    let cursor = game.native_cursor();
-    let (row, value) = if drag {
-        gauge_board_closest([cursor[0] - origin[0], cursor[1] - origin[1]])
-    } else {
-        (usize::from(v.units != 1), v.amount.clamp(0, 100))
-    };
+    // the cursor, at the amount set
+    let (row, value) = (usize::from(v.units != 1), v.amount.clamp(0, 100));
     let text = if value == 0 { "Inactive".to_string() } else { value.to_string() };
     let w = game.native_text_width(&text).ceil();
     let cx = (origin[0] + gauge_board_x(value) - w / 2.0).floor();
@@ -43482,35 +43574,6 @@ fn gauge_set_clicked(game: &mut Game<'_>, uuid: u128, window: i32, button: i32, 
     });
     game.native_block_entity_sync(pos);
     true
-}
-
-// Holding a panel that monitors something, with an empty hand, opens the amount board (Java: holding the use button on
-// its filter slot; a long press on a touch screen is an attack, so that is the hold here).
-fn gauge_hold(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
-    // only while crouching: on a touch screen a long press is also how a block is broken
-    if game.held().is_some() || !crouching(game) {
-        return;
-    }
-    let present = game.native_with_mod_block_entity(pos, |e| gauge_present(&e.nbt)).unwrap_or(1);
-    let Some(s) = gauge_panel_aimed(game, pos, present) else { return };
-    let item = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, &gk("i", s))).unwrap_or_default();
-    if item.is_empty() {
-        return;
-    }
-    let Some(uuid) = gauge_player(game) else { return };
-    *canceled = true;
-    if !fresh_click(game, pos) {
-        return;
-    }
-    game.native_with_mod_block_entity(pos, |e| put_int(&mut e.nbt, "ap", s as i32));
-    game.native_block_entity_sync(pos);
-    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
-    *GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(uuid);
-    gauge_set_mode(GM_BOARD);
-    let title = horizon_client::text::Text::literal("Factory Gauge");
-    if open_item_menu_logged(game, uuid, GAUGE_BLOCK, title, vec![None], Vec::new(), Vec::new()).is_none() {
-        gauge_set_mode(GM_PANEL);
-    }
 }
 
 // The panel a ray hits first, taking each as the box it is (a click on its side counts for it, not the one behind).
@@ -43602,7 +43665,25 @@ fn gauge_scrolled(from: [f32; 2], to: [f32; 2]) -> i32 {
 fn gauge_hit(at: [f32; 2]) -> Option<i32> {
     let v = gauge_view();
     match gauge_mode() {
-        GM_BOARD => return None,
+        // a tap on a bar takes that row and value; the buttons under it step by one and close
+        GM_BOARD => {
+            if inside(at, GAUGE_LESS) {
+                return Some(GAUGE_LESS_KEY);
+            }
+            if inside(at, GAUGE_MORE) {
+                return Some(GAUGE_MORE_KEY);
+            }
+            if inside(at, GAUGE_DONE) {
+                return Some(GAUGE_ENTER);
+            }
+            let p = [at[0] + BOARD_SHIFT[0], at[1] + BOARD_SHIFT[1]];
+            let bars = p[0] >= gauge_board_x(0) - 6.0 && p[0] <= gauge_board_x(100) + 6.0 && p[1] >= BOARD_Y - 4.0 && p[1] <= BOARD_Y + 26.0;
+            if !bars {
+                return None;
+            }
+            let (row, value) = gauge_board_closest(p);
+            return Some(GAUGE_VALUE_KEY + row as i32 * 101 + value);
+        }
         GM_SET_ITEM => return inside(at, GAUGE_SET_OK).then_some(GAUGE_ENTER),
         _ => {}
     }
@@ -43618,9 +43699,6 @@ fn gauge_hit(at: [f32; 2]) -> Option<i32> {
     }
     if v.links && inside(at, link) {
         return Some(5021);
-    }
-    if !v.item.is_empty() && inside(at, if v.restocker { GAUGE_AMOUNT_RESTOCK } else { GAUGE_AMOUNT }) {
-        return Some(GAUGE_AMOUNT_KEY);
     }
     if v.restocker {
         return None;
@@ -43638,9 +43716,7 @@ fn gauge_press_at(screen: &NativeScreenView<'_>) {
     let at = local(screen);
     let v = gauge_view();
     let mut found = None;
-    if gauge_mode() == GM_BOARD {
-        found = Some((GD_AMOUNT, 0));
-    } else if gauge_mode() == GM_PANEL {
+    if gauge_mode() == GM_PANEL {
         if inside(at, gauge_bottom(gauge_height(&v))[2]) {
             found = Some((GD_EXPIRY, 0));
         }
@@ -43659,11 +43735,10 @@ fn gauge_press_at(screen: &NativeScreenView<'_>) {
 fn gauge_release(screen: &NativeScreenView<'_>) {
     let Some((what, k, from)) = GAUGE_DRAG.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let at = local(screen);
-    // the board takes its row and value from where the finger is let go
-    let (k, value) = if what == GD_AMOUNT { gauge_board_closest([at[0] + BOARD_SHIFT[0], at[1] + BOARD_SHIFT[1]]) } else { (k, gauge_scrolled(from, at)) };
+    let value = gauge_scrolled(from, at);
     let pos = *GAUGE_AT.lock().unwrap_or_else(|e| e.into_inner());
     // an input let go where it was pressed is a click: it disconnects
-    if let Some(pos) = pos.filter(|_| value != 0 || what == GD_AMOUNT || what == GD_INPUT) {
+    if let Some(pos) = pos.filter(|_| value != 0 || what == GD_INPUT) {
         *GAUGE_COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, what, k, value));
     }
 }
@@ -43698,10 +43773,7 @@ fn gauge_commit(pos: [i32; 3], nbt: &mut Compound) -> bool {
             let now = get_int(nbt, &gk("px", a), -1);
             put_int(nbt, &gk("px", a), now.saturating_add(value).clamp(-1, 30));
         }
-        _ => {
-            put_int(nbt, &gk("a", a), value.clamp(0, 100));
-            put_int(nbt, &gk("u", a), i32::from(k == 0));
-        }
+        _ => return false,
     }
     true
 }
@@ -43857,7 +43929,7 @@ fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     match gauge_mode() {
         GM_BOARD => {
             let origin = [(ox - BOARD_SHIFT[0]).floor(), (oy - BOARD_SHIFT[1]).floor()];
-            gauge_board_draw(game, batch, origin, &v, drag.map_or(false, |d| d.0 == GD_AMOUNT));
+            gauge_board_draw(game, batch, origin, &v);
             return;
         }
         GM_SET_ITEM => {
@@ -43887,7 +43959,7 @@ fn gauge_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
         centred(game, batch, &text, ox + r[0] + 9.0, oy + r[1] + 5.0, TITLE);
         if inside(at, r) {
             line(&mut tip, "Target Amount", HEADER);
-            line(&mut tip, "Tap to set it", GRAY);
+            line(&mut tip, "Sneak and right-click the gauge to set it", GRAY);
         }
     }
 
@@ -44104,17 +44176,15 @@ fn gauge_client(game: &mut Game<'_>) {
 fn gauge_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
     let a = get_int(&entity.nbt, "ap", 0).clamp(0, 3) as usize;
     match id {
-        GAUGE_AMOUNT_KEY => {
-            let Some(uuid) = gauge_player(game) else { return };
-            close_screen(game);
-            *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
-            *GAUGE_BOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(uuid);
-            gauge_set_mode(GM_BOARD);
-            let title = horizon_client::text::Text::literal("Factory Gauge");
-            if open_item_menu_logged(game, uuid, GAUGE_BLOCK, title, vec![None], Vec::new(), Vec::new()).is_none() {
-                gauge_set_mode(GM_PANEL);
-            }
-            return;
+        GAUGE_LESS_KEY | GAUGE_MORE_KEY => {
+            let step = if id == GAUGE_LESS_KEY { -1 } else { 1 };
+            let now = get_int(&entity.nbt, &gk("a", a), 0);
+            put_int(&mut entity.nbt, &gk("a", a), (now + step).clamp(0, 100));
+        }
+        GAUGE_VALUE_KEY..=GAUGE_VALUE_LAST => {
+            let v = id - GAUGE_VALUE_KEY;
+            put_int(&mut entity.nbt, &gk("a", a), v % 101);
+            put_int(&mut entity.nbt, &gk("u", a), i32::from(v / 101 == 0));
         }
         5018 => {
             let on = get_int(&entity.nbt, &gk("mc", a), 0) == 1;
