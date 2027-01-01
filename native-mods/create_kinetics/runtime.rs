@@ -14369,6 +14369,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     elev_client(game);
     elev_carry(game);
     controls_client(game);
+    use_click(game);
     att_swipe_tick(game);
     fx_tick(game);
     fan_client(game);
@@ -31914,29 +31915,33 @@ pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
         package_release(game);
         return;
     }
-    if pressed && key == "key.mouse.right" && chain_grab(game) {
+}
+
+// A press of the use button, however it was made. The key hook only hears mouse buttons: the touch Use button hands its
+// click straight to the hand, so the click is read from there, before the hand's tick takes it. One that is used here
+// is taken away, so it does not also place or open something behind.
+fn use_click(game: &mut Game<'_>) {
+    if game.use_clicks == 0 || !game.native_playing() {
         return;
     }
-    // in the log, to tell a click that never arrived from one that missed
-    if pressed && key == "key.mouse.right" {
-        let cabins = ELEV_CABIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len());
-        if cabins > 0 {
-            let riding = *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner());
-            let aimed = elev_aimed(game);
-            log::info!("create: right click with {cabins} cabins, riding {riding:?}, controls aimed {aimed:?}");
+    let cabins = ELEV_CABIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len());
+    if cabins > 0 {
+        let riding = *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner());
+        let aimed = elev_aimed(game);
+        log::info!("create: use click with {cabins} cabins, riding {riding:?}, controls aimed {aimed:?}");
+    }
+    let mut used = chain_grab(game) || elev_pick_floor(game);
+    if !used && game.serving.is_some() {
+        used = ride_begin(game);
+        if !used {
+            if let Some(bpos) = controls_aimed(game) {
+                controls_toggle(game, bpos);
+                used = true;
+            }
         }
     }
-    if pressed && key == "key.mouse.right" && elev_pick_floor(game) {
-        return;
-    }
-    if !pressed || key != "key.mouse.right" || game.serving.is_none() {
-        return;
-    }
-    if ride_begin(game) {
-        return;
-    }
-    if let Some(bpos) = controls_aimed(game) {
-        controls_toggle(game, bpos);
+    if used {
+        game.use_clicks = 0;
     }
 }
 
