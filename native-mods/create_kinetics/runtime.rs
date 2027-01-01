@@ -14368,6 +14368,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     switch_client(game);
     elev_client(game);
     elev_carry(game);
+    controls_client(game);
     att_swipe_tick(game);
     fx_tick(game);
     fan_client(game);
@@ -17582,6 +17583,12 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     if is_cloth(&clicked) {
         cloth_click(game, pos, canceled);
         return;
+    }
+    if held_item.as_deref().map_or(false, is_package) && !packager_like(&clicked) && !port_like(&clicked) {
+        if chain_put(game, (clicked == CHAIN_BLOCK).then_some(pos)) {
+            *canceled = true;
+            return;
+        }
     }
     if clicked == STOCK_LINK_BLOCK {
         log::info!("create: used on a stock link at {pos:?} holding {held_item:?}");
@@ -31907,6 +31914,18 @@ pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
         package_release(game);
         return;
     }
+    if pressed && key == "key.mouse.right" && chain_grab(game) {
+        return;
+    }
+    // in the log, to tell a click that never arrived from one that missed
+    if pressed && key == "key.mouse.right" {
+        let cabins = ELEV_CABIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len());
+        if cabins > 0 {
+            let riding = *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner());
+            let aimed = elev_aimed(game);
+            log::info!("create: right click with {cabins} cabins, riding {riding:?}, controls aimed {aimed:?}");
+        }
+    }
     if pressed && key == "key.mouse.right" && elev_pick_floor(game) {
         return;
     }
@@ -31916,9 +31935,13 @@ pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
     if ride_begin(game) {
         return;
     }
-    let Some(bpos) = controls_aimed(game) else {
-        return;
-    };
+    if let Some(bpos) = controls_aimed(game) {
+        controls_toggle(game, bpos);
+    }
+}
+
+// Stops or restarts the drills, saws and harvesters of the contraption on the bearing at `bpos`.
+fn controls_toggle(game: &mut Game<'_>, bpos: [i32; 3]) {
     let now = game
         .native_with_mod_block_entity(bpos, |e| {
             let off = get_int(&e.nbt, "dis", 0) == 0;
@@ -33099,6 +33122,10 @@ fn ctrl_signal(key: &str, pos: [i32; 3]) -> i32 {
 pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
     saved_reapply(game);
     if is_package(&stack.item) {
+        if chain_put(game, None) {
+            *claimed = true;
+            return;
+        }
         package_use(game, stack, claimed);
         return;
     }
@@ -34443,13 +34470,6 @@ pub fn hud(
         return;
     }
     let air = air_of(game, &tank);
-    let helmet = game.armor[0]
-        .as_ref()
-        .map(|s| is_helmet(&s.item))
-        .unwrap_or(false);
-    if air >= TANK_AIR && !helmet {
-        return;
-    }
     let corner = horizon_client::extras::Corner::BottomRight;
     if !game.native_corner_shown(corner) {
         return;
@@ -34462,6 +34482,15 @@ pub fn hud(
     game.native_fill(batch, [x + 22.0, y + 8.0, 38.0, 6.0], 0xFF202020);
     let col = if frac < 0.2 { 0xFFD03030 } else { 0xFF5AB4E6 };
     game.native_fill(batch, [x + 22.0, y + 8.0, 38.0 * frac, 6.0], col);
+}
+
+// BacktankItem: the bar under the item is always shown, as wide as the air left, in off-white.
+pub fn item_bar(game: &Game<'_>, stack: &ItemStack, bar: &mut Option<(i32, u32)>) {
+    if !is_backtank(&stack.item) {
+        return;
+    }
+    let frac = (air_of(game, stack) as f32 / TANK_AIR as f32).clamp(0.0, 1.0);
+    *bar = Some(((13.0 * frac).round() as i32, 0xEFEFEF));
 }
 
 // The cogs of a backtank turn about its vertical axis and its shaft sticks out of the back (BacktankRenderer).
@@ -39044,6 +39073,12 @@ fn packager_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity
                 let key = format!("got:{item}");
                 let total = get_int(&entity.nbt, &key, 0).wrapping_add(inside as i32);
                 put_int(&mut entity.nbt, &key, total);
+                if inside > 0 {
+                    let at = (game.dim.id().to_string(), back, item.clone());
+                    let mut all = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+                    let count = all.get_or_insert_with(HashMap::new).entry(at).or_insert(0);
+                    *count = count.wrapping_add(inside);
+                }
             }
         }
         entity.items[i] = left;
@@ -41167,6 +41202,108 @@ fn chain_near_port(game: &mut Game<'_>, port: [i32; 3]) -> Option<[i32; 3]> {
     best.map(|(p, _)| p)
 }
 
+// Packages a player tapped off a chain: (conveyor, slot, item, where the player stands).
+static CHAIN_GRAB: Mutex<Vec<([i32; 3], usize, String, [f64; 3])>> = Mutex::new(Vec::new());
+
+fn chain_hand_out(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    let mine: Vec<([i32; 3], usize, String, [f64; 3])> = {
+        let mut g = CHAIN_GRAB.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, rest) = std::mem::take(&mut *g).into_iter().partition(|r| r.0 == pos);
+        *g = rest;
+        mine
+    };
+    for (_, slot, item, at) in mine {
+        if entity.items.get(slot).and_then(|s| s.as_ref()).map_or(false, |s| *s.item == *item) {
+            if let Some(pkg) = entity.items[slot].take() {
+                game.spawn_item(pkg, at, [0.0, 0.0, 0.0], 0);
+            }
+        }
+    }
+}
+
+// An empty-handed tap on a package riding a chain takes it off (ChainPackageInteractionHandler).
+fn chain_grab(game: &mut Game<'_>) -> bool {
+    if !game.native_playing() || game.held().is_some() {
+        return false;
+    }
+    let Some((o, d)) = game.aim() else { return false };
+    let Some(me) = game.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]) else { return false };
+    let here = [o[0].floor() as i32, o[1].floor() as i32, o[2].floor() as i32];
+    let mut best: Option<(f64, [i32; 3], usize, String)> = None;
+    for dx in -24..=24 {
+        for dy in -12..=12 {
+            for dz in -24..=24 {
+                let c = add3(here, [dx, dy, dz]);
+                if game.native_block(c) != CHAIN_BLOCK {
+                    continue;
+                }
+                let Some((pk, speed, links)) = game.native_with_mod_block_entity(c, |e| {
+                    (get_text(&e.nbt, "pk"), get_f32(&e.nbt, "speed"), chain_links(&e.nbt))
+                }) else {
+                    continue;
+                };
+                for part in pk.split(';') {
+                    let f: Vec<&str> = part.split('|').collect();
+                    let [item, li, prog, slot] = f[..] else { continue };
+                    let (Ok(li), Ok(prog), Ok(slot)) = (li.parse::<i32>(), prog.parse::<f32>(), slot.parse::<usize>()) else { continue };
+                    let at = if li >= 0 && (li as usize) < links.len() {
+                        let (from, to) = chain_strand(links[li as usize], speed < 0.0);
+                        let t = (prog / 1000.0).clamp(0.0, 1.0);
+                        [0, 1, 2].map(|k| from[k] + (to[k] - from[k]) * t)
+                    } else {
+                        let a = (prog / 10.0).to_radians();
+                        [0.5 + CHAIN_LOOP_RADIUS * a.sin(), CHAIN_Y, 0.5 + CHAIN_LOOP_RADIUS * a.cos()]
+                    };
+                    // the box hangs under the chain
+                    let mid = [f64::from(c[0]) + f64::from(at[0]), f64::from(c[1]) + f64::from(at[1]) - 0.7, f64::from(c[2]) + f64::from(at[2])];
+                    let rel = [mid[0] - o[0], mid[1] - o[1], mid[2] - o[2]];
+                    let t = rel[0] * d[0] + rel[1] * d[1] + rel[2] * d[2];
+                    let off = [rel[0] - d[0] * t, rel[1] - d[1] * t, rel[2] - d[2] * t];
+                    let miss = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
+                    if t > 0.0 && t < 7.0 && miss < 0.7 * 0.7 && best.as_ref().map_or(true, |b| t < b.0) {
+                        best = Some((t, c, slot, item.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let Some((_, conv, slot, item)) = best else { return false };
+    CHAIN_GRAB.lock().unwrap_or_else(|e| e.into_inner()).push((conv, slot, item, me));
+    sfx(game, "minecraft:entity.item.pickup", conv, 0.8, 1.2);
+    true
+}
+
+// A package in the hand put onto the chain under the crosshair (not while sneaking: that opens it).
+fn chain_put(game: &mut Game<'_>, wheel: Option<[i32; 3]>) -> bool {
+    let Some(held) = game.held().cloned().filter(|h| is_package(&h.item)) else { return false };
+    if crouching(game) {
+        return false;
+    }
+    let mut one = held;
+    one.count = 1;
+    let (at, left) = if let Some(conv) = wheel {
+        if !fresh_click(game, conv) {
+            return true;
+        }
+        let Some(me) = game.native_acting_player().map(|p| p.position) else { return false };
+        let angle = (me[0] - (f64::from(conv[0]) + 0.5)).atan2(me[2] - (f64::from(conv[2]) + 0.5)).to_degrees();
+        (conv, chain_send(game, conv, angle, one))
+    } else {
+        let Some((a, off, t)) = chain_point_aimed(game) else { return false };
+        if !fresh_click(game, a) {
+            return true;
+        }
+        (a, chain_send_at(game, a, off, t, one))
+    };
+    if left.is_none() {
+        take_held(game, 1);
+        sfx(game, "minecraft:block.chain.place", at, 0.8, 1.2);
+    } else {
+        say(game, "That chain is full");
+    }
+    true
+}
+
 fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     if entity.items.len() < CHAIN_SLOTS {
         entity.items.resize(CHAIN_SLOTS, None);
@@ -41178,6 +41315,7 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         }
         return;
     }
+    chain_hand_out(game, pos, entity);
     let dim = game.dim.id().to_string();
     let now = game.ticks as i64;
     let speed = f64::from(get_f32(&entity.nbt, "speed")).abs();
@@ -41271,7 +41409,7 @@ fn chain_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             if !seen.is_empty() {
                 seen.push(';');
             }
-            seen.push_str(&format!("{}|{}|{}", st.item, lk[slot], pr[slot]));
+            seen.push_str(&format!("{}|{}|{}|{slot}", st.item, lk[slot], pr[slot]));
         }
     }
     if get_text(&entity.nbt, "pk") != seen || now % 2 == 0 {
@@ -41485,6 +41623,35 @@ fn pretty_name(id: &str) -> String {
 }
 
 // What the network holds: every packager the stock links put on it, the items of the container behind it.
+// What Packagers have unpacked since the world was opened, by (dimension, storage, item). A gauge that counts a network
+// can't see an arrival in the stock alone when the item is used up again before it looks.
+static ARRIVED: Mutex<Option<HashMap<(String, [i32; 3], String), u32>>> = Mutex::new(None);
+
+// All of `item` unpacked into the storages this network counts.
+fn network_arrived(game: &mut Game<'_>, pos: [i32; 3], net: &str, item: &str) -> i32 {
+    let dim = game.dim.id().to_string();
+    let now = game.ticks as i64;
+    let packagers: Vec<[i32; 3]> = STOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|s| s.dim == dim && s.net == net && now - s.stamp <= 60)
+        .filter(|s| (s.pos[0] - pos[0]).abs() <= NETWORK_RANGE && (s.pos[2] - pos[2]).abs() <= NETWORK_RANGE)
+        .map(|s| s.pos)
+        .collect();
+    let mut stores: Vec<[i32; 3]> = Vec::new();
+    for at in packagers {
+        let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { continue };
+        let back = [at[0] - f[0], at[1] - f[1], at[2] - f[2]];
+        if !stores.contains(&back) {
+            stores.push(back);
+        }
+    }
+    let all = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = all.as_ref() else { return 0 };
+    stores.iter().fold(0u32, |n, b| n.wrapping_add(all.get(&(dim.clone(), *b, item.to_string())).copied().unwrap_or(0))) as i32
+}
+
 fn ticker_stock(game: &mut Game<'_>, pos: [i32; 3], net: &str) -> String {
     let dim = game.dim.id().to_string();
     let now = game.ticks as i64;
@@ -42087,16 +42254,20 @@ static ELEV_PICK: Mutex<Option<([i32; 3], i32, std::time::Instant)>> = Mutex::ne
 // the floor asked for, by pulley, waiting for the pulley's own tick
 static ELEV_CALL: Mutex<Option<HashMap<[i32; 3], i32>>> = Mutex::new(None);
 
-fn elev_pick_floor(game: &mut Game<'_>) -> bool {
+// The pulley of the lifted cabin whose Contraption Controls are under the crosshair. Someone riding that cabin with an
+// empty hand only has to face them roughly, as there is no block outline to aim by.
+fn elev_aimed(game: &mut Game<'_>) -> Option<[i32; 3]> {
     if !game.native_playing() {
-        return false;
+        return None;
     }
-    let Some((o, d)) = game.aim() else { return false };
+    let (o, d) = game.aim()?;
     let pulleys: Vec<[i32; 3]> = ELEV_CABIN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or_else(Vec::new, |m| m.keys().copied().collect());
+    let riding = *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = game.held().is_none();
     for pulley in pulleys {
         let Some((cb, down)) = game.native_with_mod_block_entity(pulley, |e| (get_text(&e.nbt, "ecb"), f64::from(get_f32(&e.nbt, "ed")))) else {
             continue;
@@ -42104,8 +42275,8 @@ fn elev_pick_floor(game: &mut Game<'_>) -> bool {
         if cb.is_empty() {
             continue;
         }
-        let list = moved_decode(&cb);
-        let aimed = list.iter().filter(|m| m.name == CONTROLS_BLOCK).any(|m| {
+        let easy = empty && riding == Some(pulley);
+        let aimed = moved_decode(&cb).iter().filter(|m| m.name == CONTROLS_BLOCK).any(|m| {
             let c = [
                 f64::from(pulley[0] + m.at[0]) + 0.5,
                 f64::from(pulley[1] + m.at[1]) + 0.5 - down,
@@ -42114,35 +42285,61 @@ fn elev_pick_floor(game: &mut Game<'_>) -> bool {
             let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
             let t = rel[0] * d[0] + rel[1] * d[1] + rel[2] * d[2];
             let off = [rel[0] - d[0] * t, rel[1] - d[1] * t, rel[2] - d[2] * t];
-            t > 0.0 && t <= CONTROLS_REACH && off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= 0.6 * 0.6
+            let far = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
+            t > 0.0
+                && t <= CONTROLS_REACH
+                && (off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= 0.75 * 0.75 || (easy && t >= far * 0.8))
         });
-        if !aimed {
-            continue;
+        if aimed {
+            return Some(pulley);
         }
-        // highest first
-        let floors = elev_floors(game, pulley);
-        if floors.is_empty() {
-            say(game, "No floors: put a Redstone Contact in the shaft facing the cabin's contact");
-            return true;
-        }
-        let here = elev_cabin_contact(&elev_cabin(game, pulley, 0));
-        let picked = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.0 == pulley).map(|p| p.1);
-        let from = picked.or(here);
-        let n = floors.len();
-        let up = crouching(game);
-        let next = match from.and_then(|y| floors.iter().position(|f| *f == y)) {
-            Some(i) => (i + if up { n - 1 } else { 1 }) % n,
-            None => 0,
-        };
-        let names = elev_floor_names(game, pulley, &floors);
-        let label = names.get(next).map(|(a, b)| format!("{a} {b}")).unwrap_or_default();
-        say(game, &format!("Elevator: going to floor {}", label.trim()));
-        *ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((pulley, floors[next], std::time::Instant::now()));
-        sfx(game, "minecraft:block.lever.click", pulley, 0.5, 0.8);
-        return true;
     }
-    false
+    None
 }
+
+// Picks the next floor down, going round to the top; the cabin is sent there a second after the last press.
+fn elev_pick(game: &mut Game<'_>, pulley: [i32; 3]) {
+    // highest first
+    let floors = elev_floors(game, pulley);
+    if floors.is_empty() {
+        say(game, "No floors: put a Redstone Contact in the shaft facing the cabin's contact");
+        return;
+    }
+    let here = elev_cabin_contact(&elev_cabin(game, pulley, 0));
+    let picked = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.0 == pulley).map(|p| p.1);
+    let from = picked.or(here);
+    let next = match from.and_then(|y| floors.iter().position(|f| *f == y)) {
+        Some(i) => (i + 1) % floors.len(),
+        None => 0,
+    };
+    let names = elev_floor_names(game, pulley, &floors);
+    let label = names.get(next).map(|(a, b)| format!("{a} {b}")).unwrap_or_default();
+    say(game, &format!("Elevator: going to floor {}", label.trim()));
+    *ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((pulley, floors[next], std::time::Instant::now()));
+    sfx(game, "minecraft:block.lever.click", pulley, 0.5, 0.8);
+}
+
+fn elev_pick_floor(game: &mut Game<'_>) -> bool {
+    let Some(pulley) = elev_aimed(game) else { return false };
+    elev_pick(game, pulley);
+    true
+}
+
+// Contraption Controls on a moving contraption have no block, so no outline: looking at them says what a right click does.
+static CONTROLS_SEEN: AtomicBool = AtomicBool::new(false);
+
+fn controls_client(game: &mut Game<'_>) {
+    let cabin = elev_aimed(game);
+    let bearing = cabin.is_none() && game.serving.is_some() && controls_aimed(game).is_some();
+    let seen = cabin.is_some() || bearing;
+    if seen && !CONTROLS_SEEN.load(Ordering::Relaxed) {
+        say(game, if cabin.is_some() { "Contraption Controls: right-click for the next floor" } else { "Contraption Controls: right-click to stop or start" });
+    }
+    CONTROLS_SEEN.store(seen, Ordering::Relaxed);
+}
+
+// The pulley of the lifted cabin the player is standing in, when it carries Contraption Controls.
+static ELEV_RIDING: Mutex<Option<[i32; 3]>> = Mutex::new(None);
 
 // Client side, before the player moves: someone standing in or on a lifted cabin stays on it and goes where it goes.
 fn elev_carry(game: &mut Game<'_>) {
@@ -42153,6 +42350,7 @@ fn elev_carry(game: &mut Game<'_>) {
             *pick = None;
         }
     }
+    *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let pulleys: Vec<[i32; 3]> = ELEV_CABIN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -42191,6 +42389,9 @@ fn elev_carry(game: &mut Game<'_>) {
             }
         }
         let Some(top) = floor else { continue };
+        if list.iter().any(|m| m.name == CONTROLS_BLOCK) {
+            *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pulley);
+        }
         p.fall_distance = 0.0;
         if p.jumping && feet[1] - top <= 0.1 {
             p.velocity.y = 0.42 - v;
@@ -43417,7 +43618,7 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             (true, Some(d)) => game
                 .native_with_mod_block_entity(add3(pos, d), |e| get_int(&e.nbt, &format!("got:{item}"), 0))
                 .unwrap_or(0),
-            _ => 0,
+            _ => network_arrived(game, pos, &net, &item),
         };
         let seen = get_int(&entity.nbt, &gk("gn", s), unpacked);
         put_int(&mut entity.nbt, &gk("gn", s), unpacked);
@@ -43425,6 +43626,10 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             // wait until all that was asked for has arrived
             let arrived = have.saturating_sub(last).max(unpacked.wrapping_sub(seen).max(0) as u32);
             promised = promised.saturating_sub(arrived);
+            // what is still coming keeps its full time
+            if arrived > 0 {
+                put_int(&mut entity.nbt, &gk("pg", s), 0);
+            }
             // as in Create, only the promise expiry setting or the reset button ends the wait early
             let expiry = match get_int(&entity.nbt, &gk("px", s), -1) {
                 0 => 600,
@@ -43538,6 +43743,13 @@ fn gauge_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
             }
         }
         put_int(&mut entity.nbt, &gk("pr", s), promised as i32);
+        if ((game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])) / 10) % 20 == 1 {
+            log::info!(
+                "create: gauge {pos:?} state: has {have}/{want} {item}, waiting for {promised}, output {}, restocker {restocker}, inputs {}, address {dest:?}",
+                get_int(&entity.nbt, &gk("o", s), 1),
+                conns.len()
+            );
+        }
         if want > 0 && have >= want {
             any = true;
         }

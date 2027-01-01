@@ -381,6 +381,18 @@ bindings = [
 ]
 
 [[injection]]
+id = "item-bar"
+hook = "item_bar"
+hook_version = 1
+kind = "HEAD"
+helper = "item_bar.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "&*self" },
+  { name = "stack", ty = "&horizon_client::items::ItemStack", value = "stack" },
+  { name = "bar", ty = "&mut Option<(i32, u32)>", value = "&mut *bar" },
+]
+
+[[injection]]
 id = "screen-tooltip"
 hook = "screen_tooltip"
 hook_version = 1
