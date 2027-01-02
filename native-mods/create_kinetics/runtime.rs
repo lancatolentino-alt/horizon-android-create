@@ -4144,7 +4144,7 @@ fn burner_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound) -> bool {
     false
 }
 
-fn burner_submit(game: &Game<'_>, entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+fn burner_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
     let fuel = get_int(&entity.nbt, "fuel", 0);
     let part = if fuel <= 0 {
         "create:blaze_head_inert"
@@ -4170,6 +4170,11 @@ fn burner_submit(game: &Game<'_>, entity: &ModBlockEntity, draw: &mut BlockEntit
     draw.push();
     draw.translate([0.0, bob, 0.0]);
     game.native_draw_block(draw, part, &[]);
+    // beside a Stock Ticker the burner is its Stock Keeper and wears the hat (BlazeBurnerRenderer)
+    if ticker_beside(game, pos).is_some() {
+        let hat = if fuel <= 0 { "create:blaze_hat_small_part" } else { "create:blaze_hat_part" };
+        game.native_draw_block(draw, hat, &[]);
+    }
     draw.pop();
     game.native_draw_block(draw, rods, &[]);
 }
@@ -16951,7 +16956,7 @@ pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
         put_int(&mut c, "ps", gauge_present(&entity.nbt) as i32);
-        for key in ["sellc", "payc", "sl", "shop", "fx", "fz"] {
+        for key in ["sellc", "payc", "sl", "shop", "fx", "fz", "md", "ln"] {
             put_int(&mut c, key, get_int(&entity.nbt, key, 0));
         }
         put_int(&mut c, "wt", get_int(&entity.nbt, "wt", 0));
@@ -17691,33 +17696,36 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             return;
         }
     }
-    if clicked == BURNER_BLOCK && held_item.as_deref() == Some(LIST_ITEM) {
-        let ticker = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().map(|d| add3(pos, *d)).find(|at| game.native_block(*at) == TICKER_BLOCK);
-        if let Some(at) = ticker {
-            ticker_checkout(game, at, canceled);
-            return;
-        }
-    }
-    if clicked == TICKER_BLOCK && !(crouching(game) && held_item.is_some()) && held_item.as_deref() != Some("create:wrench") && !ticker_keeper(game, pos) {
-        if fresh_click(game, pos) {
-            say(game, "The Stock Ticker needs a Stock Keeper: a Blaze Burner, or a mob on a Seat, right beside it");
-        }
-        *canceled = true;
-        return;
-    }
-    // a Table Cloth in the hand turns the keeper's screen into the shop's set-up
-    if clicked == TICKER_BLOCK && !(crouching(game) && held_item.is_some()) {
-        let shop = i32::from(held_item.as_deref().map_or(false, is_cloth));
-        let changed = game.native_with_mod_block_entity(pos, |e| {
-            let changed = get_int(&e.nbt, "shop", 0) != shop;
-            if changed {
-                put_int(&mut e.nbt, "shop", shop);
-                put_text(&mut e.nbt, "order", "");
+    if clicked == BURNER_BLOCK {
+        if let Some(at) = ticker_beside(game, pos) {
+            if held_item.as_deref() == Some(LIST_ITEM) {
+                ticker_checkout(game, at, canceled);
+                return;
             }
-            changed
-        });
-        if changed == Some(true) {
-            game.native_block_entity_sync(pos);
+            // fuel still goes into the burner, and sneaking builds against it
+            let fuel = held_item.as_deref().map_or(false, |i| burner_fuel_time(i) > 0);
+            if !fuel && !crouching(game) && held_item.as_deref() != Some("create:wrench") {
+                *canceled = true;
+                if fresh_click(game, pos) {
+                    keeper_open(game, at);
+                }
+                return;
+            }
+        }
+    }
+    if clicked == TICKER_BLOCK && !(crouching(game) && held_item.is_some()) {
+        let named = game.held().map_or(false, |h| !name_text(h).is_empty());
+        let list = held_item.as_deref() == Some(LIST_ITEM);
+        if !named && !list && held_item.as_deref() != Some("create:wrench") {
+            if fresh_click(game, pos) {
+                say(game, if ticker_keeper(game, pos) {
+                    "Talk to the Stock Keeper beside the ticker to order"
+                } else {
+                    "The Stock Ticker needs a Stock Keeper: a Blaze Burner, or a mob on a Seat, right beside it"
+                });
+            }
+            *canceled = true;
+            return;
         }
     }
     if held_item.as_deref() == Some(GAUGE_BLOCK) {
@@ -18671,7 +18679,7 @@ pub fn submit(
         return;
     }
     if block == BURNER_BLOCK {
-        burner_submit(game, entity, draw);
+        burner_submit(game, pos, entity, draw);
         return;
     }
     if block == ENGINE_BLOCK {
@@ -20851,7 +20859,11 @@ pub fn placement(
         let vertical = name == "create:vertical_gearbox";
         let mut axis = if vertical {
             let a = axis_of(look);
-            if a == 1 { 0 } else { a }
+            if a == 1 {
+                0
+            } else {
+                a
+            }
         } else {
             1
         };
@@ -20901,213 +20913,6 @@ pub fn placement(
             .native_state_with_property(state, "facing", dir_name(facing))
             .and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
             .and_then(|s| level.native_state_with_property(s, "enabled", "false"))
-    } else if matches!(kind, Kind::Deployer | Kind::Piston) {
-        // DirectionalAxisKineticBlock: faces away from the player (towards them when sneaking); the shaft runs
-        // across it, towards a shaft beside the block when there is one.
-        // as in Create: towards the player, away from them when sneaking
-        let mut facing = neg(look);
-        if context.sneaking {
-            facing = look;
-        }
-        if kind == Kind::Piston {
-            // a piston pushes the way the player looks
-            facing = neg(facing);
-        }
-        let first;
-        if axis_of(facing) != 1 {
-            let mut along = axis_of(facing) == 2;
-            if feeding.iter().any(|d| d[1] != 0) {
-                along = axis_of(facing) == 0;
-            }
-            first = along;
-        } else {
-            let mut preferred: Option<[i32; 3]> = None;
-            let mut clash = false;
-            for d in feeding.iter().filter(|d| d[1] == 0) {
-                match preferred {
-                    Some(p) if axis_of(p) != axis_of(*d) => clash = true,
-                    _ => preferred = Some(*d),
-                }
-            }
-            first = match preferred {
-                Some(p) if !clash => axis_of(p) == 0,
-                _ => axis_of(nearest_looking(context.yaw, 0.0)) == 0,
-            };
-        }
-        let with_facing = level.native_state_with_property(state, "facing", dir_name(facing));
-        with_facing.and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
-    } else if kind == Kind::Saw {
-        let mut facing = neg(look);
-        if context.sneaking {
-            facing = look;
-        }
-        let f = axis_of(facing);
-        let mut across = (0..3).filter(|a| *a != f);
-        let low = across.next().unwrap_or(0);
-        let mut first = false;
-        if let Some(d) = feeding.first() {
-            if f != 1 && d[1] == 0 {
-                facing = neg(*d);
-            } else {
-                first = axis_of(*d) == low;
-            }
-        }
-        let with_facing = level.native_state_with_property(state, "facing", dir_name(facing));
-        with_facing.and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
-    } else if kind == Kind::Crafter {
-        let mut facing = neg(nearest_looking(context.yaw, 0.0));
-        if let Some(d) = feeding.first() {
-            if d[1] == 0 {
-                facing = neg(*d);
-            }
-        }
-        let right = right_vec(facing);
-        let mut pointing = "up";
-        for d in [[0, 1, 0], [0, -1, 0], right, neg(right)] {
-            let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
-            let st = level.block_state(nb);
-            if level.facts.get(st).name.to_string() != "create:mechanical_crafter" {
-                continue;
-            }
-            let Some(props) = level.registry.state(st).map(|s| &s.properties) else { continue };
-            if props.get("facing").and_then(|v| parse_dir(v)) == Some(facing) {
-                if let Some(p) = props.get("pointing") {
-                    pointing = POINTS.iter().copied().find(|x| *x == p.as_str()).unwrap_or("up");
-                    break;
-                }
-            }
-        }
-        let with_facing = level.native_state_with_property(state, "facing", dir_name(facing));
-        with_facing.and_then(|s| level.native_state_with_property(s, "pointing", pointing))
-    } else if kind == Kind::Hose || kind == Kind::Elevator {
-        // Horizontal; its shaft side (clockwise of the facing) turns towards a shaft end beside it.
-        let mut f = [look[0], 0, look[2]];
-        if f == [0, 0, 0] {
-            f = [0, 0, 1];
-        }
-        if let Some(d) = feeding.iter().find(|d| d[1] == 0) {
-            f = [d[2], 0, -d[0]];
-        }
-        let placed = level.native_state_with_property(state, "facing", dir_name(f));
-        let in_water = level.facts.get(level.block_state(at)).name.to_string() == "minecraft:water";
-        placed.map(|st| if in_water { level.native_state_with_property(st, "waterlogged", "true").unwrap_or(st) } else { st })
-    } else if kind.uses_facing() {
-        // Directions where the neighbour can take a shaft end.
-        let mut facing = match kind {
-            Kind::Motor => neg(look),
-            Kind::Crank | Kind::Handle => {
-                let n = context.face.normal();
-                if n == [0, 0, 0] {
-                    neg(look)
-                } else {
-                    n
-                }
-            }
-            Kind::Psi => neg(look),
-            Kind::Bearing | Kind::Windmill => neg(look),
-            Kind::Drill => look,
-            Kind::Fan => {
-                if context.sneaking {
-                    look
-                } else {
-                    neg(look)
-                }
-            }
-            Kind::Press => {
-                let mut h = look;
-                if h[1] != 0 {
-                    h = [0, 0, 1];
-                }
-                h
-            }
-            _ => look,
-        };
-        if let Some(d) = feeding.first() {
-            facing = match kind {
-                Kind::Motor => *d,
-                Kind::Crank | Kind::Handle if context.sneaking => facing,
-                Kind::Crank | Kind::Drill | Kind::Handle | Kind::Fan | Kind::Bearing | Kind::Windmill | Kind::Arm => neg(*d),
-                _ => facing,
-            };
-        }
-        if kind == Kind::Wheel || kind == Kind::LargeWheel {
-            facing = look;
-        }
-        if kind == Kind::Pump && !context.sneaking {
-            // turn on the axis of a cogwheel beside it, as the pump meshes like a small cog
-            'seek: for a in 0..3 {
-                for s in [-1, 1] {
-                    let mut d = [0; 3];
-                    d[a] = s;
-                    let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
-                    if let Some(n) = node_from_state(level, level.block_state(nb)) {
-                        if n.is_cog() && n.axis != a {
-                            let mut f = [0; 3];
-                            f[n.axis] = if look[n.axis] != 0 { look[n.axis] } else { 1 };
-                            facing = f;
-                            break 'seek;
-                        }
-                    }
-                }
-            }
-        }
-        level.native_state_with_property(state, "facing", dir_name(facing))
-    } else {
-        let mut axes: Vec<usize> = feeding.iter().map(|d| axis_of(*d)).collect();
-        axes.dedup();
-        let mut axis = if axes.len() == 1 { axes[0] } else { axis_of(look) };
-        if axes.is_empty() && !context.sneaking {
-            let clicked = BlockPos::new(context.hit_pos.x, context.hit_pos.y, context.hit_pos.z);
-            if let Some(n) = node_from_state(level, level.block_state(clicked)) {
-                if n.is_cog() && matches!(kind, Kind::Cogwheel | Kind::LargeCogwheel) {
-                    axis = n.axis;
-                }
-            }
-        }
-        let mut st = if kind == Kind::Sequenced {
-            // HorizontalAxisKineticBlock with a vertical flag: a vertical gearshift keeps the horizontal axis you look along
-            let (across, vertical) = if axis == 1 {
-                (if nearest_looking(context.yaw, 0.0)[0] != 0 { 0 } else { 2 }, true)
-            } else {
-                (axis, false)
-            };
-            level
-                .native_state_with_property(state, "axis", axis_char(across))
-                .and_then(|s| level.native_state_with_property(s, "vertical", if vertical { "true" } else { "false" }))
-        } else {
-            level.native_state_with_property(state, "axis", axis_char(axis))
-        };
-        if matches!(kind, Kind::Chain | Kind::AdjChain) {
-            if let Some(s1) = st {
-                let first = chain_first_for(level, at, axis, axis_of(look));
-                if let Some(s2) = level.native_state_with_property(s1, "axis_along_first", if first { "true" } else { "false" }) {
-                    st = Some(s2);
-                }
-            }
-        }
-        st
-    };
-    let new = if kind == Kind::Gearbox {
-        // A gearbox has ports on the four sides across its axis. The plain one lies flat (axis y);
-        // the vertical one (ports above and below) takes the horizontal axis you look along.
-        let vertical = name == "create:vertical_gearbox";
-        let mut axis = if vertical {
-            let a = axis_of(look);
-            if a == 1 {
-                0
-            } else {
-                a
-            }
-        } else {
-            1
-        };
-        if let Some(d) = feeding.first() {
-            let fa = axis_of(*d);
-            if vertical && fa == axis {
-                axis = if fa == 0 { 2 } else { 0 };
-            }
-        }
-        level.native_state_with_property(state, "axis", axis_char(axis))
     } else if kind == Kind::Controller {
         let h = nearest_looking(context.yaw, 0.0);
         let mut a = if h[0] != 0 { 0 } else { 2 };
@@ -22109,7 +21914,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
         return;
     }
     if block == DISPLAY_LINK_BLOCK {
-        *screen = Some(NativeScreen { width: 200.0, height: 118.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        *screen = Some(NativeScreen { width: 235.0, height: 162.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
     }
     if port_like(block) {
@@ -22390,7 +22195,10 @@ pub fn screen_draw(
 
 pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
     if block == DISPLAY_LINK_BLOCK {
-        for (r, id) in [(LINK_PREV, 7000), (LINK_NEXT, 7001), (LINK_BOX, NAME_TAP)] {
+        let half = LINK_SOURCE_BAR[2] / 2.0;
+        let prev = [LINK_SOURCE_BAR[0], LINK_SOURCE_BAR[1], half, LINK_SOURCE_BAR[3]];
+        let next = [LINK_SOURCE_BAR[0] + half, LINK_SOURCE_BAR[1], half, LINK_SOURCE_BAR[3]];
+        for (r, id) in [(prev, 7000), (next, 7001), (LINK_BOX, NAME_TAP), (LINK_LINE_BAR, 7004), (LINK_CONFIRM, 7003)] {
             if at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3] {
                 *button = Some(id);
             }
@@ -40699,13 +40507,7 @@ fn display_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEn
     if (game.ticks as i64 + i64::from(pos[0]) + i64::from(pos[2])).rem_euclid(10) != 0 {
         return;
     }
-    let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
-    let source = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
-    let bound: Vec<i32> = get_text(&entity.nbt, "tg").split(',').filter_map(|v| v.parse().ok()).collect();
-    let target = match bound[..] {
-        [x, y, z] if near([x, y, z], pos, 64.0) => [x, y, z],
-        _ => add3(pos, f),
-    };
+    let Some((source, target)) = link_ends(game, pos, &get_text(&entity.nbt, "tg")) else { return };
     let mode = get_int(&entity.nbt, "md", 0);
     let label = get_text(&entity.nbt, "lb");
     let mut lines = display_source(game, pos, source, mode);
@@ -40715,14 +40517,15 @@ fn display_link_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEn
             None => lines.push(label),
         }
     }
-    let shown = display_write(game, target, &lines);
+    let shown = display_write(game, target, get_int(&entity.nbt, "ln", 0).max(0) as usize, &lines);
     set_flag(game, pos, "powered", shown);
 }
 
-fn display_write(game: &mut Game<'_>, target: [i32; 3], lines: &[String]) -> bool {
+// `first` is the line of the target the data starts at; lines above it are left alone
+fn display_write(game: &mut Game<'_>, target: [i32; 3], first: usize, lines: &[String]) -> bool {
     let block = game.native_block(target).to_string();
     if block == BOARD_BLOCK {
-        board_write(game, target, lines);
+        board_write(game, target, first, lines);
         return true;
     }
     if is_nixie(&block) {
@@ -40733,7 +40536,10 @@ fn display_write(game: &mut Game<'_>, target: [i32; 3], lines: &[String]) -> boo
     let key = (target[0], target[1], target[2]);
     let changed = match game.world.block_entities.get_mut(&key) {
         Some(horizon_client::containers::BlockEntity::Sign(sign)) => {
-            let next: [String; 4] = std::array::from_fn(|k| lines.get(k).map_or(String::new(), |l| l.chars().take(15).collect()));
+            let next: [String; 4] = std::array::from_fn(|k| match k.checked_sub(first) {
+                Some(i) => lines.get(i).map_or(String::new(), |l| l.chars().take(15).collect()),
+                None => sign.front.lines[k].clone(),
+            });
             if sign.front.lines == next {
                 Some(false)
             } else {
@@ -40749,7 +40555,7 @@ fn display_write(game: &mut Game<'_>, target: [i32; 3], lines: &[String]) -> boo
     changed.is_some()
 }
 
-const LINK_SOURCES: [&str; 11] = ["Automatic", "Item list", "Item total", "Fill level", "Rotation speed", "Stress", "Redstone power", "Time of day", "Elevator floor", "Sign text", "Item names"];
+const LINK_SOURCES: [&str; 11] = ["Automatic", "List Items", "Count Items", "Fill Level", "Rotation Speed", "Network Stress", "Redstone Power", "Time of Day", "Elevator Location", "Sign Text", "Item Names"];
 
 fn display_source(game: &mut Game<'_>, link: [i32; 3], at: [i32; 3], mode: i32) -> Vec<String> {
     let line = |a: &str, b: String| vec![a.to_string(), b];
@@ -40792,42 +40598,99 @@ fn display_source(game: &mut Game<'_>, link: [i32; 3], at: [i32; 3], mode: i32) 
     }
 }
 
-// ---- the Display Link's screen
-const LINK_PREV: [f32; 4] = [10.0, 34.0, 18.0, 16.0];
-const LINK_NEXT: [f32; 4] = [172.0, 34.0, 18.0, 16.0];
-const LINK_BOX: [f32; 4] = [10.0, 74.0, 180.0, 18.0];
+// ---- the Display Link's screen (DisplayLinkScreen: the source on top, its label, the target line below)
+const LINK_SOURCE_BAR: [f32; 4] = [61.0, 26.0, 136.0, 18.0];
+const LINK_BOX: [f32; 4] = [61.0, 60.0, 136.0, 18.0];
+const LINK_LINE_BAR: [f32; 4] = [61.0, 105.0, 136.0, 18.0];
+const LINK_CONFIRM: [f32; 4] = [202.0, 138.0, 18.0, 18.0];
 const LINK_KEY: i32 = 700_000;
 const LINK_BACK: i32 = 7002;
-static LINK_VIEW: Mutex<(i32, String)> = Mutex::new((0, String::new()));
+
+#[derive(Clone)]
+struct LinkView {
+    mode: i32,
+    label: String,
+    line: i32,
+    lines: i32,
+    source: String,
+    target: String,
+}
+
+static LINK_VIEW: Mutex<Option<LinkView>> = Mutex::new(None);
+
+// where the link reads and where it writes
+fn link_ends(game: &Game<'_>, pos: [i32; 3], bound: &str) -> Option<([i32; 3], [i32; 3])> {
+    let f = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v))?;
+    let source = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
+    let bound: Vec<i32> = bound.split(',').filter_map(|v| v.parse().ok()).collect();
+    let target = match bound[..] {
+        [x, y, z] if near([x, y, z], pos, 64.0) => [x, y, z],
+        _ => add3(pos, f),
+    };
+    Some((source, target))
+}
+
+// how many lines the target has
+fn link_line_count(game: &Game<'_>, target: [i32; 3]) -> i32 {
+    let block = game.native_block(target).to_string();
+    if block == BOARD_BLOCK {
+        (board_grid(game, target).len() as i32 * 2).max(1)
+    } else if block.ends_with("_sign") {
+        4
+    } else {
+        1
+    }
+}
 
 fn link_client(game: &mut Game<'_>) {
     if !game.remote_menu_type().map_or(false, |m| m == DISPLAY_LINK_BLOCK) {
         return;
     }
     let Some(pos) = menu_pos(game, &|b| b == DISPLAY_LINK_BLOCK) else { return };
-    let view = game.native_with_mod_block_entity(pos, |e| (get_int(&e.nbt, "md", 0), get_text(&e.nbt, "lb")));
-    if let Some(view) = view {
-        *LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
-    }
+    let Some((mode, label, line, bound)) = game.native_with_mod_block_entity(pos, |e| {
+        (get_int(&e.nbt, "md", 0), get_text(&e.nbt, "lb"), get_int(&e.nbt, "ln", 0), get_text(&e.nbt, "tg"))
+    }) else {
+        return;
+    };
+    let Some((source, target)) = link_ends(game, pos, &bound) else { return };
+    let view = LinkView {
+        mode,
+        label,
+        line,
+        lines: link_line_count(game, target),
+        source: game.native_block(source).to_string(),
+        target: game.native_block(target).to_string(),
+    };
+    *LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
 }
 
 fn link_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    const SHEET: &str = "create:gui/display_link";
+    const WHITE: u32 = 0xFFFFFFFF;
+    const GRAY: u32 = 0xFFD0D0D0;
     let (ox, oy) = (origin[0], origin[1]);
-    let (mode, label) = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    game.native_fill(batch, [ox, oy, 200.0, 118.0], GOLD_DARK);
-    game.native_fill(batch, [ox + 2.0, oy + 2.0, 196.0, 114.0], 0xFF8B5A4A);
-    centred(game, batch, "Display Link", ox + 100.0, oy + 8.0, 0xFFFFFFFF);
-    centred(game, batch, "Information to show", ox + 100.0, oy + 22.0, 0xFFF3E3B8);
-    for (r, text) in [(LINK_PREV, "<"), (LINK_NEXT, ">")] {
-        game.native_fill(batch, [ox + r[0], oy + r[1], r[2], r[3]], BEIGE);
-        centred(game, batch, text, ox + r[0] + r[2] / 2.0, oy + r[1] + 4.0, 0xFF3A2412);
-    }
-    let source = LINK_SOURCES.get(mode as usize).copied().unwrap_or("Automatic");
-    centred(game, batch, source, ox + 100.0, oy + 38.0, 0xFFFFFFFF);
-    game.native_text(batch, "Label (tap to type)", [ox + 10.0, oy + 62.0], 0xFFF3E3B8, false);
-    game.native_fill(batch, [ox + LINK_BOX[0], oy + LINK_BOX[1], LINK_BOX[2], LINK_BOX[3]], 0xFFF8F6E8);
-    game.native_text(batch, &format!("{label}_"), [ox + LINK_BOX[0] + 4.0, oy + LINK_BOX[1] + 5.0], 0xFF3A2412, false);
-    centred(game, batch, "Close the screen when done", ox + 100.0, oy + 100.0, 0xFFD8C0A0);
+    game.native_sprite(batch, SHEET, [0.0, 0.0, 235.0, 162.0], [ox, oy, 235.0, 162.0]);
+    centred(game, batch, "Display Link", ox + 114.0, oy + 4.0, 0xFF442000);
+    let Some(view) = LINK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    // read from
+    game.native_item(batch, &view.source, [ox + 38.0, oy + 27.0], 16.0);
+    let source = LINK_SOURCES.get(view.mode as usize).copied().unwrap_or("Automatic");
+    game.native_text(batch, "<", [ox + 66.0, oy + 31.0], GRAY, true);
+    centred(game, batch, source, ox + 129.0, oy + 31.0, WHITE);
+    game.native_text(batch, ">", [ox + 188.0, oy + 31.0], GRAY, true);
+    // the label attached before the value
+    game.native_text(batch, "Attached Label", [ox + LINK_BOX[0], oy + 49.0], GRAY, true);
+    let (bx, by) = (ox + LINK_BOX[0], oy + LINK_BOX[1]);
+    game.native_sprite(batch, SHEET, [0.0, 163.0, 2.0, 18.0], [bx, by, 2.0, 18.0]);
+    game.native_sprite(batch, SHEET, [3.0, 163.0, 1.0, 18.0], [bx + 2.0, by, LINK_BOX[2] - 4.0, 18.0]);
+    game.native_sprite(batch, SHEET, [5.0, 163.0, 2.0, 18.0], [bx + LINK_BOX[2] - 2.0, by, 2.0, 18.0]);
+    game.native_text(batch, &format!("{}_", view.label), [bx + 5.0, by + 5.0], WHITE, true);
+    // write to
+    game.native_item(batch, &view.target, [ox + 38.0, oy + 106.0], 16.0);
+    let line = view.line.clamp(0, view.lines - 1) + 1;
+    let text = if view.lines > 1 { format!("Start writing at: line {line}") } else { "Write data to: line 1".to_string() };
+    centred(game, batch, &text, ox + 129.0, oy + 110.0, WHITE);
+    game.native_text(batch, "Tap a bar to change it", [ox + 12.0, oy + 143.0], 0xFF404040, false);
 }
 
 fn link_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
@@ -40840,6 +40703,15 @@ fn link_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, i
         LINK_BACK => {
             label.pop();
             put_text(&mut entity.nbt, "lb", &label);
+        }
+        7003 => {
+            close_screen(game);
+            return;
+        }
+        7004 => {
+            let bound = get_text(&entity.nbt, "tg");
+            let lines = link_ends(game, pos, &bound).map_or(1, |(_, t)| link_line_count(game, t));
+            put_int(&mut entity.nbt, "ln", (get_int(&entity.nbt, "ln", 0) + 1) % lines.max(1));
         }
         k if k >= LINK_KEY && label.chars().count() < 24 => {
             if let Some(c) = char::from_u32((k - LINK_KEY) as u32) {
@@ -41009,12 +40881,13 @@ fn board_piece(text: &str, column: usize) -> String {
 }
 
 // What a Display Link sends, from the top line down.
-fn board_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
+fn board_write(game: &mut Game<'_>, at: [i32; 3], first: usize, lines: &[String]) {
     for (row, blocks) in board_grid(game, at).into_iter().enumerate() {
         for (column, p) in blocks.into_iter().enumerate() {
             let Some(p) = p else { continue };
             for k in 0..2 {
-                let piece = lines.get(row * 2 + k).map(|t| board_piece(t, column));
+                let Some(i) = (row * 2 + k).checked_sub(first) else { continue };
+                let piece = lines.get(i).map(|t| board_piece(t, column));
                 board_set(game, p, k, piece, true);
             }
         }
@@ -42740,8 +42613,11 @@ fn elev_pick(game: &mut Game<'_>, pulley: [i32; 3]) {
     let here = elev_cabin_contact(&elev_cabin(game, pulley, 0));
     let picked = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.0 == pulley).map(|p| p.1);
     let from = picked.or(here);
+    // the list is highest first: a tap picks the floor above, sneaking the floor below
+    let down = crouching(game);
     let next = match from.and_then(|y| floors.iter().position(|f| *f == y)) {
-        Some(i) => (i + 1) % floors.len(),
+        Some(i) if down => (i + 1) % floors.len(),
+        Some(i) => (i + floors.len() - 1) % floors.len(),
         None => 0,
     };
     let names = elev_floor_names(game, pulley, &floors);
@@ -42765,13 +42641,127 @@ fn controls_client(game: &mut Game<'_>) {
     let bearing = cabin.is_none() && controls_aimed(game).is_some();
     let seen = cabin.is_some() || bearing;
     if seen && !CONTROLS_SEEN.load(Ordering::Relaxed) {
-        say(game, if cabin.is_some() { "Contraption Controls: right-click for the next floor" } else { "Contraption Controls: right-click to stop or start" });
+        say(game, if cabin.is_some() { "Contraption Controls: right-click floor up, sneak for down" } else { "Contraption Controls: right-click to stop or start" });
     }
     CONTROLS_SEEN.store(seen, Ordering::Relaxed);
 }
 
 // The pulley of the lifted cabin the player is standing in, when it carries Contraption Controls.
 static ELEV_RIDING: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+
+// Where this client shows each lifted cabin, by pulley: the assembly it belongs to and the rope paid out at the start
+// and the end of this tick. The server's figure arrives unevenly (none one tick, two the next), so the cabin runs on
+// at its own speed and is only eased towards it.
+static ELEV_SMOOTH: Mutex<Option<HashMap<[i32; 3], (i32, f32, f32)>>> = Mutex::new(None);
+
+fn elev_shown(pulley: [i32; 3]) -> Option<(f32, f32)> {
+    ELEV_SMOOTH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&pulley).map(|s| (s.1, s.2)))
+}
+
+fn elev_step(game: &mut Game<'_>, pulley: [i32; 3]) {
+    let read = game.native_with_mod_block_entity(pulley, |e| {
+        (
+            !get_text(&e.nbt, "ecb").is_empty(),
+            get_int(&e.nbt, "ecid", 0),
+            get_f32(&e.nbt, "ed"),
+            get_f32(&e.nbt, "eps"),
+            get_int(&e.nbt, "eD", 0) as f32,
+        )
+    });
+    let mut g = ELEV_SMOOTH.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    let Some((true, id, ed, v, total)) = read else {
+        map.remove(&pulley);
+        return;
+    };
+    let entry = match map.get(&pulley) {
+        Some(&(kept, _, now)) if kept == id && (ed - now).abs() < 4.0 => {
+            let next = if v == 0.0 {
+                let next = now + (ed - now) * 0.5;
+                if (ed - next).abs() < 0.02 { ed } else { next }
+            } else {
+                let guess = now + v;
+                let next = guess + (ed - guess) * 0.15;
+                // never backwards while it travels, never past the floor it is going to
+                if v > 0.0 {
+                    next.max(now).min(total.max(now))
+                } else {
+                    next.min(now).max(total.min(now))
+                }
+            };
+            (id, now, next)
+        }
+        _ => (id, ed, ed),
+    };
+    map.insert(pulley, entry);
+}
+
+// What the screen of a lifted cabin's Contraption Controls shows: the floor picked, being travelled to or stood at,
+// and whether it is still to be reached.
+static ELEV_SCREEN: Mutex<Option<HashMap<[i32; 3], (String, bool)>>> = Mutex::new(None);
+
+fn elev_screen_update(game: &mut Game<'_>, pulley: [i32; 3]) {
+    let cabin = elev_cabin(game, pulley, 0);
+    if !cabin.iter().any(|c| c.1 == CONTROLS_BLOCK) {
+        return;
+    }
+    let floors = elev_floors(game, pulley);
+    let here = elev_cabin_contact(&cabin);
+    // how far it still has to go down
+    let left = game
+        .native_with_mod_block_entity(pulley, |e| get_int(&e.nbt, "eD", 0) - get_f32(&e.nbt, "ed").round() as i32)
+        .unwrap_or(0);
+    let picked = ELEV_PICK.lock().unwrap_or_else(|e| e.into_inner()).filter(|p| p.0 == pulley).map(|p| p.1);
+    let moving_to = here.filter(|_| left != 0).map(|y| y - left);
+    let floor = picked.or(moving_to).or(here);
+    let names = elev_floor_names(game, pulley, &floors);
+    let text = floor
+        .and_then(|y| floors.iter().position(|f| *f == y))
+        .and_then(|i| names.get(i))
+        .map_or_else(String::new, |n| n.0.clone());
+    let pending = floor != here || left != 0;
+    ELEV_SCREEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pulley, (text, pending));
+}
+
+// ContraptionControlsRenderer: the floor's short name on the slanted screen, orange until the cabin is there.
+fn controls_number(game: &Game<'_>, facing: [i32; 3], text: &str, pending: bool, draw: &mut BlockEntityDraw) {
+    let chars: Vec<char> = text.chars().take(3).map(|c| c.to_ascii_uppercase()).collect();
+    if chars.is_empty() {
+        return;
+    }
+    // in the block's own terms (facing north): the screen rises to the back at 22.5 degrees
+    let (sin, cos) = (0.3827f32, 0.9239f32);
+    let centre = [0.5, (12.1 + 4.0 * sin + 0.08 * cos) / 16.0, (7.0 + 4.0 * cos - 0.08 * sin) / 16.0];
+    let turn = |x: f32, z: f32| match facing {
+        [1, 0, 0] => (-z, x),
+        [0, 0, 1] => (-x, -z),
+        [-1, 0, 0] => (z, -x),
+        _ => (x, z),
+    };
+    // a reader standing at the front has west on their right
+    let px = 0.8 / 16.0f32;
+    let width = (chars.len() * 6 - 1) as f32 * px;
+    let at = |right: f32, up: f32| {
+        let (x, z) = (centre[0] - right - 0.5, centre[2] + up * cos - 0.5);
+        let (x, z) = turn(x, z);
+        [x + 0.5, centre[1] + up * sin, z + 0.5]
+    };
+    let tint = if pending { 0xF9801D } else { 0xF9FFFE };
+    for (ci, c) in chars.iter().enumerate() {
+        let left = -width / 2.0 + (ci * 6) as f32 * px;
+        for (ry, bits) in glyph(*c).iter().enumerate() {
+            for x in 0..5 {
+                if bits >> (4 - x) & 1 == 0 {
+                    continue;
+                }
+                let (x0, x1) = (left + x as f32 * px, left + (x + 1) as f32 * px);
+                let (y0, y1) = ((3.5 - ry as f32) * px, (2.5 - ry as f32) * px);
+                let corners = [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)];
+                game.native_draw_quad(draw, "block/white_concrete", corners, [0.0, 0.0, 16.0, 16.0], tint);
+            }
+        }
+    }
+}
 
 // Client side, before the player moves: someone standing in or on a lifted cabin stays on it and goes where it goes.
 fn elev_carry(game: &mut Game<'_>) {
@@ -42788,12 +42778,19 @@ fn elev_carry(game: &mut Game<'_>) {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or_else(Vec::new, |m| m.keys().copied().collect());
+    for &pulley in &pulleys {
+        elev_step(game, pulley);
+        if game.ticks % 4 == 0 {
+            elev_screen_update(game, pulley);
+        }
+    }
     for pulley in pulleys {
-        let Some((cb, down, v)) = game.native_with_mod_block_entity(pulley, |e| {
-            (get_text(&e.nbt, "ecb"), f64::from(get_f32(&e.nbt, "ed")), f64::from(get_f32(&e.nbt, "eps")))
-        }) else {
+        let Some(cb) = game.native_with_mod_block_entity(pulley, |e| get_text(&e.nbt, "ecb")) else {
             continue;
         };
+        let (was, down) = elev_shown(pulley).map_or((0.0, 0.0), |(a, b)| (f64::from(a), f64::from(b)));
+        // how far the floor moves in this tick
+        let v = down - was;
         if cb.is_empty() {
             continue;
         }
@@ -42815,7 +42812,8 @@ fn elev_carry(game: &mut Game<'_>) {
             }
             let half = m.name.ends_with("_slab") && m.props.iter().any(|(k, val)| k == "type" && val == "bottom");
             let top = f64::from(pulley[1] + m.at[1]) - down + if half { 0.5 } else { 1.0 };
-            let off = feet[1] - top;
+            // measured against where the floor is now
+            let off = feet[1] - (top + v);
             if off >= -0.7 - v.abs() && off <= 0.35 + v.abs() && floor.map_or(true, |f| top > f) {
                 floor = Some(top);
             }
@@ -42827,9 +42825,9 @@ fn elev_carry(game: &mut Game<'_>) {
         p.fall_distance = 0.0;
         if p.jumping && feet[1] - top <= 0.1 {
             p.velocity.y = 0.42 - v;
-        } else if !(feet[1] - top > 0.2 && p.velocity.y > -v) {
-            // ed grows downwards
-            p.velocity.y = (top - v - feet[1]).clamp(-2.0, 2.0);
+        } else if !(feet[1] - (top + v) > 0.2 && p.velocity.y > -v) {
+            // `top` is where the floor is at the end of this tick
+            p.velocity.y = (top - feet[1]).clamp(-2.0, 2.0);
             p.ground.on_ground = true;
         }
         return;
@@ -42993,7 +42991,13 @@ fn elev_tick(game: &mut Game<'_>, pos: [i32; 3], nbt: &mut Compound, speed: f32)
         let contact = list.iter().find(|m| m.name == ELEV_CONTACT).map(|m| pos[1] + m.at[1] - total);
         elev_contacts_update(game, pos, contact);
     }
-    elev_platforms(game, pos, &list, f64::from(ed));
+    // the shulkers to stand on follow a moving cabin late and would shove whoever rides it, so they are only there
+    // while it stands (the rider is carried by elev_carry)
+    if get_f32(nbt, "eps") == 0.0 {
+        elev_platforms(game, pos, &list, f64::from(ed));
+    } else {
+        platforms_clear(game, pos);
+    }
     true
 }
 
@@ -43433,8 +43437,13 @@ fn elev_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &Mod
         let total = get_int(&entity.nbt, "eD", 0) as f32;
         let mut down = get_f32(&entity.nbt, "ed");
         let v = get_f32(&entity.nbt, "eps");
-        down += v * partial as f32;
-        down = if total >= get_f32(&entity.nbt, "ed") { down.min(total) } else { down.max(total) };
+        match elev_shown(pos) {
+            Some((was, now)) => down = was + (now - was) * partial as f32,
+            None => {
+                down += v * partial as f32;
+                down = if total >= get_f32(&entity.nbt, "ed") { down.min(total) } else { down.max(total) };
+            }
+        }
         let ext0 = get_int(&entity.nbt, "ee0", 0) as f32;
         elev_rope(game, front, ext0 + down, down, draw);
         elev_magnet(game, &f, ext0 + down, draw);
@@ -43443,6 +43452,13 @@ fn elev_submit(game: &Game<'_>, pos: [i32; 3], state: BlockStateId, entity: &Mod
             draw.push();
             draw.translate([m.at[0] as f32, m.at[1] as f32 - down, m.at[2] as f32]);
             game.native_draw_block(draw, &m.name, &props);
+            if m.name == CONTROLS_BLOCK {
+                let shown = ELEV_SCREEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.get(&pos).cloned());
+                let front = m.props.iter().find(|p| p.0 == "facing").and_then(|p| parse_dir(&p.1));
+                if let (Some((text, pending)), Some(front)) = (shown, front) {
+                    controls_number(game, front, &text, pending, draw);
+                }
+            }
             draw.pop();
         }
     } else {
@@ -46408,19 +46424,52 @@ fn ticker_keeper(game: &Game<'_>, pos: [i32; 3]) -> bool {
     })
 }
 
-// A shopping list handed to the mob on the seat beside a ticker (StockTickerInteractionHandler).
-pub fn interact_entity(game: &mut Game<'_>, entity: i32, stack: Option<&ItemStack>, claimed: &mut bool) {
-    if !stack.map_or(false, |s| *s.item == *LIST_ITEM) {
-        return;
+fn ticker_beside(game: &Game<'_>, pos: [i32; 3]) -> Option<[i32; 3]> {
+    [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().map(|d| add3(pos, *d)).find(|at| game.native_block(*at) == TICKER_BLOCK)
+}
+
+// The Stock Keeper opens the ticker's order screen; a Table Cloth in the hand turns it into the shop's set-up.
+fn keeper_open(game: &mut Game<'_>, ticker: [i32; 3]) {
+    let shop = i32::from(game.held().map_or(false, |h| is_cloth(&h.item)));
+    let changed = game.native_with_mod_block_entity(ticker, |e| {
+        let changed = get_int(&e.nbt, "shop", 0) != shop;
+        if changed {
+            put_int(&mut e.nbt, "shop", shop);
+            put_text(&mut e.nbt, "order", "");
+        }
+        changed
+    });
+    if changed == Some(true) {
+        game.native_block_entity_sync(ticker);
     }
+    // the screen looks for its block at the place that was opened
+    *OPENED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticker);
+    let key = (ticker[0], ticker[1], ticker[2]);
+    if game.open_mod_menu(key) {
+        game.container = Some(key);
+        game.screen = crate::game::Screen::Inventory;
+        game.capture(false);
+        game.right = false;
+    }
+}
+
+// A use of the mob on the seat beside a ticker (StockTickerInteractionHandler): a shopping list is paid,
+// anything else opens the order screen.
+pub fn interact_entity(game: &mut Game<'_>, entity: i32, stack: Option<&ItemStack>, claimed: &mut bool) {
     let Some(at) = game.mobs.iter().find(|m| m.id as i32 == entity).map(|m| [m.position.x, m.position.y, m.position.z]) else { return };
     let seat = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
     let seat = [seat, add3(seat, [0, -1, 0])].into_iter().find(|p| is_seat(&game.native_block(*p)));
-    let Some(seat) = seat else { return };
-    let ticker = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().map(|d| add3(seat, *d)).find(|p| game.native_block(*p) == TICKER_BLOCK);
-    if let Some(ticker) = ticker {
+    let Some(ticker) = seat.and_then(|s| ticker_beside(game, s)) else { return };
+    if stack.map_or(false, |s| *s.item == *LIST_ITEM) {
         ticker_checkout(game, ticker, claimed);
+        return;
     }
+    // sneaking, or a name tag or lead, is still meant for the mob
+    if crouching(game) || stack.map_or(false, |s| matches!(&*s.item, "minecraft:name_tag" | "minecraft:lead")) {
+        return;
+    }
+    *claimed = true;
+    keeper_open(game, ticker);
 }
 
 // A cloth that is no shop shows up to four items laid on it (TableClothBlockEntity.use).
