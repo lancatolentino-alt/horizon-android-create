@@ -17804,8 +17804,20 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
             return;
         }
         if is_nixie(&clicked) {
-            if held_item.is_none() {
+            let name = game.held().map_or_else(String::new, |h| name_text(h));
+            if held_item.as_deref() == Some("minecraft:name_tag") && !name.is_empty() {
+                if fresh_click(game, pos) {
+                    nixie_write(game, pos, &[name]);
+                }
                 *canceled = true;
+                return;
+            }
+            if held_item.is_none() {
+                if fresh_click(game, pos) {
+                    nixie_clear(game, pos);
+                }
+                *canceled = true;
+                return;
             }
         } else {
             let rider = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "mb", 0)).unwrap_or(0);
@@ -20550,6 +20562,16 @@ pub fn placement(
         // it faces you
         let look = nearest_looking(context.yaw, 0.0);
         *answer = Some(level.native_state_with_property(state, "facing", dir_name([-look[0], 0, -look[2]])));
+        return;
+    }
+    if is_nixie(&name) {
+        // the two tubes stand side by side as you look at them (NixieTubeBlock: your direction turned clockwise);
+        // placed under a block it hangs from it
+        let look = nearest_looking(context.yaw, 0.0);
+        if let Some(turned) = level.native_state_with_property(state, "facing", dir_name([-look[2], 0, look[0]])) {
+            let face = if context.face.normal()[1] < 0 { "ceiling" } else { "floor" };
+            *answer = Some(Some(level.native_state_with_property(turned, "double_face", face).unwrap_or(turned)));
+        }
         return;
     }
     if name == BOARD_BLOCK {
@@ -38246,6 +38268,10 @@ fn logic_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         display_link_tick(game, pos, entity);
         return;
     }
+    if is_nixie(&block) {
+        nixie_tick(game, pos, entity);
+        return;
+    }
     if is_seat(&block) {
         seat_tick(game, pos, entity);
         return;
@@ -40711,7 +40737,8 @@ fn link_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, i
         7004 => {
             let bound = get_text(&entity.nbt, "tg");
             let lines = link_ends(game, pos, &bound).map_or(1, |(_, t)| link_line_count(game, t));
-            put_int(&mut entity.nbt, "ln", (get_int(&entity.nbt, "ln", 0) + 1) % lines.max(1));
+            let next = (get_int(&entity.nbt, "ln", 0) + 1) % lines.max(1);
+            put_int(&mut entity.nbt, "ln", next);
         }
         k if k >= LINK_KEY && label.chars().count() < 24 => {
             if let Some(c) = char::from_u32((k - LINK_KEY) as u32) {
@@ -47396,7 +47423,7 @@ fn recolour(game: &mut Game<'_>, pos: [i32; 3], block: &str, colour: &str) {
         return;
     }
     let Some(state) = game.pack.assets.registry.default_state(&next) else { return };
-    let kept: Vec<(&str, String)> = ["facing", "waterlogged"]
+    let kept: Vec<(&str, String)> = ["facing", "waterlogged", "double_face"]
         .into_iter()
         .filter_map(|k| game.native_block_property(pos, k).map(|v| (k, v.to_string())))
         .collect();
@@ -47459,37 +47486,62 @@ fn seat_eject(game: &mut Game<'_>, pos: [i32; 3], rider: i32) {
     });
 }
 
-// Tubes in a row facing the same way spell the text out, two characters each.
-fn nixie_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
-    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return };
-    let right = [f[2], 0, -f[0]];
-    let step = |p: [i32; 3], n: i32| [p[0] + right[0] * n, p[1], p[2] + right[2] * n];
-    let same = |game: &Game<'_>, p: [i32; 3]| is_nixie(&game.native_block(p)) && game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) == Some(f);
+// The tubes of the row `at` is in, left to right: a row runs along `facing` (NixieTubeBlock.walkNixies).
+fn nixie_row(game: &Game<'_>, at: [i32; 3]) -> Vec<[i32; 3]> {
+    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return Vec::new() };
+    let step = |p: [i32; 3], n: i32| [p[0] + f[0] * n, p[1], p[2] + f[2] * n];
+    let same = |p: [i32; 3]| is_nixie(&game.native_block(p)) && game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) == Some(f);
     let mut origin = at;
     for _ in 0..32 {
-        if !same(game, step(origin, -1)) {
+        if !same(step(origin, -1)) {
             break;
         }
         origin = step(origin, -1);
     }
+    (0..32).map(|n| step(origin, n)).take_while(|p| same(*p)).collect()
+}
+
+fn nixie_set(game: &mut Game<'_>, p: [i32; 3], custom: i32, part: String) {
+    let changed = game.native_with_mod_block_entity(p, |e| {
+        if get_text(&e.nbt, "text") == part && get_int(&e.nbt, "cu", 0) == custom {
+            false
+        } else {
+            put_text(&mut e.nbt, "text", &part);
+            put_int(&mut e.nbt, "cu", custom);
+            true
+        }
+    });
+    if changed == Some(true) {
+        game.native_block_entity_sync(p);
+    }
+}
+
+// Tubes in a row spell the text out, two characters each.
+fn nixie_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
     let text: Vec<char> = lines.iter().filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>().join(" ").chars().collect();
-    for n in 0..32 {
-        let p = step(origin, n);
-        if !same(game, p) {
-            break;
-        }
-        let part: String = text.iter().skip(n as usize * 2).take(2).collect();
-        let changed = game.native_with_mod_block_entity(p, |e| {
-            if get_text(&e.nbt, "text") == part {
-                false
-            } else {
-                put_text(&mut e.nbt, "text", &part);
-                true
-            }
-        });
-        if changed == Some(true) {
-            game.native_block_entity_sync(p);
-        }
+    for (n, p) in nixie_row(game, at).into_iter().enumerate() {
+        let part: String = text.iter().skip(n * 2).take(2).collect();
+        nixie_set(game, p, 1, part);
+    }
+}
+
+// An empty hand takes the text off the row, which goes back to showing redstone.
+fn nixie_clear(game: &mut Game<'_>, at: [i32; 3]) {
+    for p in nixie_row(game, at) {
+        nixie_set(game, p, 0, "00".to_string());
+    }
+}
+
+// A tube without a text of its own shows the strength of the redstone signal that reaches it, 00 to 15.
+fn nixie_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if get_int(&entity.nbt, "cu", 0) != 0 || (game.serving.is_none() && game.options.dedicated.is_none()) {
+        return;
+    }
+    let dim = game.dim.id().to_string();
+    let shown = format!("{:02}", game.native_neighbor_signal(&dim, pos));
+    if get_text(&entity.nbt, "text") != shown {
+        put_text(&mut entity.nbt, "text", &shown);
+        game.native_block_entity_sync(pos);
     }
 }
 
@@ -47515,21 +47567,24 @@ fn nixie_submit(game: &Game<'_>, pos: [i32; 3], block: &str, entity: &ModBlockEn
         "black" => 0x404048,
         _ => 0xFF9D32,
     };
+    // the tubes stand a quarter block apart along `facing`; their faces look to its two sides
+    let hangs = game.native_block_property(pos, "double_face").map_or(false, |v| &*v == "ceiling");
+    let middle = if hangs { 0.53 } else { 0.47 };
     for side in [1.0f64, -1.0] {
-        let n = [f64::from(f[0]) * side, 0.0, f64::from(f[2]) * side];
+        let n = [f64::from(f[2]) * side, 0.0, -f64::from(f[0]) * side];
         let right = [n[2], 0.0, -n[0]];
         for (ci, c) in text.chars().take(2).enumerate() {
             let px = 0.045f64;
-            let left = (ci as f64 - 1.0) * 6.0 * px + px / 2.0;
+            let tube = if ci == 0 { -0.25 } else { 0.25 };
             let at = |x: f64, y: f64| {
-                [(0.5 + n[0] * 0.2 + right[0] * x) as f32, (0.45 + y) as f32, (0.5 + n[2] * 0.2 + right[2] * x) as f32]
+                [(0.5 + n[0] * 0.19 + right[0] * (tube + x)) as f32, (middle + y) as f32, (0.5 + n[2] * 0.19 + right[2] * (tube + x)) as f32]
             };
             for (row, bits) in glyph(c).iter().enumerate() {
                 for x in 0..5 {
                     if bits >> (4 - x) & 1 == 0 {
                         continue;
                     }
-                    let (x0, x1) = (left + x as f64 * px, left + (x + 1) as f64 * px);
+                    let (x0, x1) = ((x as f64 - 2.5) * px, (x as f64 - 1.5) * px);
                     let (y0, y1) = (3.5 * px - row as f64 * px, 3.5 * px - (row as f64 + 1.0) * px);
                     game.native_draw_quad(draw, "block/white_concrete", [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)], [0.0, 0.0, 16.0, 16.0], colour);
                 }
