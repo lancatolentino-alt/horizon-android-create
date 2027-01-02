@@ -11096,7 +11096,43 @@ fn sneaking(game: &Game<'_>) -> bool {
 
 // Turns a block to its next orientation: an axis goes x, y, z; a facing goes round all six ways; a valve or a
 // saw (a facing with the axis_along_first flag) goes through all twelve. True when something changed.
+// A wrench turns a valve a quarter around the face it is used on (IWrenchable.getRotatedBlockState).
+fn valve_rotate(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let Some(front) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return false };
+    let first = game.native_block_property(pos, "axis_along_first").map_or(false, |v| v == "true");
+    // the face the crosshair is on: the side of the cube the ray enters through
+    let about = game.aim().map_or(1, |(o, d)| {
+        let mut best = (f64::MIN, 1);
+        for a in 0..3 {
+            if d[a].abs() > 1e-9 {
+                let plane = f64::from(pos[a]) + if d[a] > 0.0 { 0.0 } else { 1.0 };
+                let t = (plane - o[a]) / d[a];
+                if t > best.0 {
+                    best = (t, a);
+                }
+            }
+        }
+        best.1
+    });
+    let turn = |v: [i32; 3]| match about {
+        0 => [v[0], v[2], -v[1]],
+        1 => [-v[2], v[1], v[0]],
+        _ => [v[1], -v[0], v[2]],
+    };
+    let facing = turn(front);
+    let mut shaft = [0; 3];
+    shaft[valve_axis(axis_of(front), first)] = 1;
+    let shaft = axis_of(turn(shaft));
+    let along = valve_axis(axis_of(facing), true) == shaft;
+    let a = game.native_set_block_property(pos, "axis_along_first", if along { "true" } else { "false" });
+    let b = game.native_set_block_property(pos, "facing", dir_name(facing));
+    a || b
+}
+
 fn wrench_rotate(game: &mut Game<'_>, pos: [i32; 3], name: &str) -> bool {
+    if name == VALVE {
+        return valve_rotate(game, pos);
+    }
     // a piston with its arm out, or a pole that is part of that arm, cannot be turned
     if name == "create:mechanical_piston" || name == "create:sticky_mechanical_piston" {
         let ext = game
@@ -12585,6 +12621,7 @@ fn bearing_tick(
     if game.serving.is_none() && game.options.dedicated.is_none() {
         return;
     }
+    controls_called(game, pos, nbt, me);
     platform_strays(game);
     if run {
         let transferring = psi_drive(game, pos, nbt, me) | pfi_drive(game, pos, nbt, me);
@@ -14361,6 +14398,7 @@ pub fn client_tick(game: &mut Game<'_>) {
     gauge_client(game);
     link_client(game);
     requester_client(game);
+    cloth_client(game);
     ride_tick(game);
     frog_client(game);
     wifi_client(game);
@@ -14370,6 +14408,9 @@ pub fn client_tick(game: &mut Game<'_>) {
     elev_carry(game);
     controls_client(game);
     use_click(game);
+    if game.native_playing() {
+        jei_left();
+    }
     att_swipe_tick(game);
     fx_tick(game);
     fan_client(game);
@@ -16903,11 +16944,14 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == LOGIC_BE {
         let mut c = Compound::new();
-        for key in ["f0", "f1", "f2", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3"] {
+        for key in ["f0", "f1", "f2", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3", "sell", "pay", "goods", "show", "showx"] {
             let text = get_text(&entity.nbt, key);
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
         put_int(&mut c, "ps", gauge_present(&entity.nbt) as i32);
+        for key in ["sellc", "payc", "sl", "shop", "fx", "fz"] {
+            put_int(&mut c, key, get_int(&entity.nbt, key, 0));
+        }
         put_int(&mut c, "wt", get_int(&entity.nbt, "wt", 0));
         put_int(&mut c, "ap", get_int(&entity.nbt, "ap", 0));
         put_int(&mut c, "rsb", get_int(&entity.nbt, "rsb", 0));
@@ -17471,6 +17515,13 @@ pub fn destroyed(game: &mut Game<'_>, pos: [i32; 3], state: BlockStateId) {
     if name == CHAIN_BLOCK {
         chain_destroyed(game, pos);
     }
+    if is_cloth(&name) {
+        let shown = game.native_with_mod_block_entity(pos, |e| cloth_shown(&e.nbt)).unwrap_or_default();
+        let at = at_player(game, pos);
+        for stack in shown {
+            game.spawn_item(stack, at, [0.0, 0.0, 0.0], 0);
+        }
+    }
     if name == DEPOT_BLOCK {
         let all = game
             .native_with_mod_block_entity(pos, |e| depot_list(&e.nbt))
@@ -17581,6 +17632,17 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
     }
     let named_now = game.held().map_or(false, |h| !name_text(h).is_empty());
+    if held_item.as_deref().map_or(false, is_cloth) && !is_cloth(&clicked) {
+        cloth_placing(game, pos);
+    }
+    if held_item.as_deref() == Some(LIST_ITEM) && crouching(game) {
+        if fresh_click(game, pos) {
+            take_held(game, 1);
+            say(game, "Shopping list discarded");
+        }
+        *canceled = true;
+        return;
+    }
     if is_cloth(&clicked) {
         cloth_click(game, pos, canceled);
         return;
@@ -17603,6 +17665,54 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         }
         *canceled = true;
         return;
+    }
+    if clicked == TICKER_BLOCK && crouching(game) && held_item.is_none() {
+        let takings = game.native_with_mod_block_entity(pos, |e| pair_list(&e.nbt, "paid")).unwrap_or_default();
+        if !takings.is_empty() {
+            if fresh_click(game, pos) {
+                game.native_with_mod_block_entity(pos, |e| pair_store(&mut e.nbt, "paid", &[]));
+                // in whole stacks
+                for (item, mut n) in takings {
+                    while n > 0 {
+                        let k = n.min(64);
+                        give_player(game, pos, &[(item.clone(), k)]);
+                        n -= k;
+                    }
+                }
+                say(game, "Collected the payments");
+            }
+            *canceled = true;
+            return;
+        }
+    }
+    if clicked == BURNER_BLOCK && held_item.as_deref() == Some(LIST_ITEM) {
+        let ticker = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().map(|d| add3(pos, *d)).find(|at| game.native_block(*at) == TICKER_BLOCK);
+        if let Some(at) = ticker {
+            ticker_checkout(game, at, canceled);
+            return;
+        }
+    }
+    if clicked == TICKER_BLOCK && !(crouching(game) && held_item.is_some()) && held_item.as_deref() != Some("create:wrench") && !ticker_keeper(game, pos) {
+        if fresh_click(game, pos) {
+            say(game, "The Stock Ticker needs a Stock Keeper: a Blaze Burner, or a mob on a Seat, right beside it");
+        }
+        *canceled = true;
+        return;
+    }
+    // a Table Cloth in the hand turns the keeper's screen into the shop's set-up
+    if clicked == TICKER_BLOCK && !(crouching(game) && held_item.is_some()) {
+        let shop = i32::from(held_item.as_deref().map_or(false, is_cloth));
+        let changed = game.native_with_mod_block_entity(pos, |e| {
+            let changed = get_int(&e.nbt, "shop", 0) != shop;
+            if changed {
+                put_int(&mut e.nbt, "shop", shop);
+                put_text(&mut e.nbt, "order", "");
+            }
+            changed
+        });
+        if changed == Some(true) {
+            game.native_block_entity_sync(pos);
+        }
     }
     if held_item.as_deref() == Some(GAUGE_BLOCK) {
         if let Some(ray) = game.aim() {
@@ -18433,6 +18543,10 @@ pub fn submit(
     }
     if packager_like(block) {
         packager_submit(game, pos, entity, draw);
+        return;
+    }
+    if is_cloth(block) {
+        cloth_submit(game, pos, entity, draw);
         return;
     }
     if block == ARM_BLOCK {
@@ -20743,44 +20857,42 @@ pub fn placement(
         }
         level.native_state_with_property(state, "axis", axis_char(axis))
     } else if kind == Kind::Valve {
-        // `facing` is the side with the indicator; the pipe and the shaft run along the two other axes.
-        // The pipe joins what it is placed against or beside, else it runs away from the player.
-        let normal = context.face.normal();
-        let fluid_at = |d: [i32; 3]| {
+        // FluidValveBlock / DirectionalAxisKineticBlock.getStateForPlacement: the indicator (`facing`) is turned to
+        // the player (away when sneaking), then the shaft and the pipe line up with what is beside it
+        let facing = if context.sneaking { look } else { neg(look) };
+        let pipe_at = |d: [i32; 3]| {
             let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
             let n = level.facts.get(level.block_state(nb)).name.to_string();
             matches!(n.as_str(), PIPE | ENC_PIPE | SMART_PIPE | TANK | CREATIVE_TANK | GLASS | SPOUT | DRAIN | PUMP | VALVE | BASIN_BLOCK)
         };
-        let flat = axis_of(nearest_looking(context.yaw, 0.0));
-        let joined = if context.sneaking {
-            None
-        } else {
-            std::iter::once(neg(normal)).chain(SIX).find(|d| *d != [0, 0, 0] && fluid_at(*d)).map(axis_of)
+        let shaft_at = |d: [i32; 3]| {
+            let nb = BlockPos::new(at.x + d[0], at.y + d[1], at.z + d[2]);
+            node_from_state(level, level.block_state(nb)).map_or(false, |n| n.has_end(neg(d)))
         };
-        let shaft_beside = feeding.first().map(|d| axis_of(*d));
-        let mut pipe = joined.unwrap_or(if normal != [0, 0, 0] && normal[1] == 0 { axis_of(normal) } else { flat });
-        if joined.is_none() && shaft_beside == Some(pipe) {
-            pipe = if pipe == 1 { flat } else if pipe == 0 { 2 } else { 0 };
-        }
-        // the shaft: towards a shaft beside; else flat, so that the indicator is seen
-        let shaft = feeding.iter().map(|d| axis_of(*d)).find(|a| *a != pipe).unwrap_or(match pipe {
-            1 => 2 - flat,
-            0 => 2,
-            _ => 0,
-        });
-        let window = 3 - pipe - shaft;
-        let mut dirv = [0; 3];
-        dirv[window] = if window == 1 {
-            if context.pitch < 0.0 { -1 } else { 1 }
-        } else if look[window] != 0 {
-            -look[window]
+        let first = if facing[1] == 0 {
+            let along_x = axis_of(facing) == 0;
+            let side = if along_x { [0, 0, 1] } else { [1, 0, 0] };
+            let turn = shaft_at([0, 1, 0]) || shaft_at([0, -1, 0]) || pipe_at(side) || pipe_at(neg(side));
+            if turn { along_x } else { !along_x }
         } else {
-            1
+            let mut preferred: Option<[i32; 3]> = None;
+            for side in [[0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]] {
+                if !shaft_at(side) && !pipe_at(cw(side)) {
+                    continue;
+                }
+                if preferred.map_or(false, |p| axis_of(p) != axis_of(side)) {
+                    preferred = None;
+                    break;
+                }
+                preferred = Some(side);
+            }
+            match preferred {
+                Some(p) => axis_of(p) == 0,
+                None => axis_of(nearest_looking(context.yaw, 0.0)) == 0,
+            }
         };
-        let others: Vec<usize> = (0..3).filter(|k| *k != window).collect();
-        let first = others[1] == pipe;
         level
-            .native_state_with_property(state, "facing", dir_name(dirv))
+            .native_state_with_property(state, "facing", dir_name(facing))
             .and_then(|s| level.native_state_with_property(s, "axis_along_first", if first { "true" } else { "false" }))
             .and_then(|s| level.native_state_with_property(s, "enabled", "false"))
     } else if matches!(kind, Kind::Deployer | Kind::Piston) {
@@ -21355,6 +21467,10 @@ pub fn mouse_pressed(
     button: i32,
     canceled: &mut bool,
 ) {
+    if button <= 1 && jei_press(game, screen, button) {
+        *canceled = true;
+        return;
+    }
     if button == 0 && att_swipe_press(game, screen) {
         *canceled = true;
         return;
@@ -21387,6 +21503,10 @@ pub fn mouse_released(
     button: i32,
     canceled: &mut bool,
 ) {
+    if button <= 1 && jei_release() {
+        *canceled = true;
+        return;
+    }
     if button == 0 && att_swipe_release(game, screen) {
         *canceled = true;
         return;
@@ -21839,7 +21959,7 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
         });
         return;
     }
-    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK || block == REQUESTER_BLOCK || block == DISPLAY_LINK_BLOCK {
+    if diode_kind(block).map_or(false, |k| k < 3) || block == SWITCH_BLOCK || block == TICKER_BLOCK || block == ELEV_CONTACT || block == CONTROLS_BLOCK || block == GAUGE_BLOCK || block == REQUESTER_BLOCK || block == DISPLAY_LINK_BLOCK || is_cloth(block) {
         *container = Some(ModContainer { slots: 1, menu: Some(block.to_string()), ..Default::default() });
         return;
     }
@@ -21964,6 +22084,10 @@ pub fn container(block: &str, container: &mut Option<ModContainer>) {
 }
 
 pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
+    if is_cloth(block) {
+        *screen = Some(NativeScreen { width: 176.0, height: 86.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        return;
+    }
     if block == REQUESTER_BLOCK {
         *screen = Some(NativeScreen { width: 232.0, height: 120.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
@@ -21991,7 +22115,7 @@ pub fn screen(block: &str, screen: &mut Option<NativeScreen>) {
         return;
     }
     if block == TICKER_BLOCK {
-        *screen = Some(NativeScreen { width: 256.0, height: 176.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
+        *screen = Some(NativeScreen { width: 256.0, height: 196.0, slots: vec![None], inventory_y: 4000.0, inventory_x: 0.0, own_labels: true, ..Default::default() });
         return;
     }
     if block == SWITCH_BLOCK {
@@ -22059,6 +22183,10 @@ pub fn screen_draw(
     batch: &mut HudBatch,
     origin: [f32; 2],
 ) {
+    if is_cloth(block) {
+        cloth_draw(game, batch, origin);
+        return;
+    }
     if block == REQUESTER_BLOCK {
         requester_draw(game, batch, origin);
         return;
@@ -22307,6 +22435,12 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         }
         return;
     }
+    if is_cloth(block) {
+        if let Some(id) = cloth_hit(at) {
+            *button = Some(id);
+        }
+        return;
+    }
     if block == TICKER_BLOCK {
         let r = TICKER_BOX;
         let on_box = at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3];
@@ -22317,6 +22451,20 @@ pub fn screen_click(block: &str, at: [f32; 2], button: &mut Option<i32>) {
         }
         if let Some(id) = ticker_hit(at) {
             *button = Some(id);
+            return;
+        }
+        if (19.0..35.0).contains(&at[1]) && (12.0..28.0).contains(&at[0]) {
+            let _ = TICKER_PAGE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| Some(p.saturating_sub(1)));
+        } else if (19.0..35.0).contains(&at[1]) && (60.0..80.0).contains(&at[0]) {
+            TICKER_PAGE.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(k) = ticker_cell(at) {
+            let k = k + TICKER_PAGE.load(Ordering::Relaxed) as usize * TICKER_CELLS;
+            let full = PANEL_LIST.lock().unwrap_or_else(|e| e.into_inner()).get(k).map(|e| e.2);
+            if let Some(full) = full.filter(|f| *f < 400) {
+                *button = Some(1000 + full as i32 * 2);
+            }
+        } else if let Some(k) = ticker_ordered(at) {
+            *button = Some(1800 + k as i32);
         }
         return;
     }
@@ -22391,6 +22539,10 @@ pub fn menu_button(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
         };
         put_text(&mut entity.nbt, key, "");
         game.native_block_entity_sync(pos);
+        return;
+    }
+    if entity.id == LOGIC_BE && is_cloth(&game.native_block(pos)) {
+        cloth_press(game, pos, entity, id);
         return;
     }
     if entity.id == LOGIC_BE && game.native_block(pos) == REQUESTER_BLOCK {
@@ -31917,27 +32069,37 @@ pub fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
     }
 }
 
-// A press of the use button, however it was made. The key hook only hears mouse buttons: the touch Use button hands its
-// click straight to the hand, so the click is read from there, before the hand's tick takes it. One that is used here
-// is taken away, so it does not also place or open something behind.
+// In single player the world runs on its own thread and this window is its guest: a press of Use goes straight into the
+// packets for that thread, so neither the key hook nor the click count ever has it. A contraption has no block to click,
+// so the press is read off the button itself, every frame and every tick.
+static USE_DOWN: AtomicBool = AtomicBool::new(false);
+static USE_PRESSED: AtomicBool = AtomicBool::new(false);
+// bearings whose Contraption Controls were clicked, waiting for the bearing's own tick
+static CONTROLS_CALL: Mutex<Vec<[i32; 3]>> = Mutex::new(Vec::new());
+
+fn use_watch(game: &Game<'_>) {
+    let down = game.right;
+    if down != USE_DOWN.swap(down, Ordering::Relaxed) && down && game.native_playing() {
+        USE_PRESSED.store(true, Ordering::Relaxed);
+    }
+}
+
 fn use_click(game: &mut Game<'_>) {
-    if game.use_clicks == 0 || !game.native_playing() {
+    use_watch(game);
+    let pressed = USE_PRESSED.swap(false, Ordering::Relaxed);
+    // without the server thread the click count is the window's own
+    let clicked = if game.remote.is_some() { pressed } else { game.use_clicks > 0 };
+    if !clicked || !game.native_playing() {
         return;
     }
-    let cabins = ELEV_CABIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len());
-    if cabins > 0 {
-        let riding = *ELEV_RIDING.lock().unwrap_or_else(|e| e.into_inner());
-        let aimed = elev_aimed(game);
-        log::info!("create: use click with {cabins} cabins, riding {riding:?}, controls aimed {aimed:?}");
-    }
     let mut used = chain_grab(game) || elev_pick_floor(game);
-    if !used && game.serving.is_some() {
-        used = ride_begin(game);
-        if !used {
-            if let Some(bpos) = controls_aimed(game) {
-                controls_toggle(game, bpos);
-                used = true;
+    if !used {
+        if let Some(bpos) = controls_aimed(game) {
+            let mut calls = CONTROLS_CALL.lock().unwrap_or_else(|e| e.into_inner());
+            if !calls.contains(&bpos) {
+                calls.push(bpos);
             }
+            used = true;
         }
     }
     if used {
@@ -31945,34 +32107,18 @@ fn use_click(game: &mut Game<'_>) {
     }
 }
 
-// Stops or restarts the drills, saws and harvesters of the contraption on the bearing at `bpos`.
-fn controls_toggle(game: &mut Game<'_>, bpos: [i32; 3]) {
-    let now = game
-        .native_with_mod_block_entity(bpos, |e| {
-            let off = get_int(&e.nbt, "dis", 0) == 0;
-            put_int(&mut e.nbt, "dis", i32::from(off));
-            off
-        })
-        .unwrap_or(false);
-    game.native_block_entity_sync(bpos);
-    sfx(
-        game,
-        "minecraft:block.lever.click",
-        bpos,
-        0.5,
-        if now { 0.6 } else { 0.8 },
-    );
-    if let Some(me) = node_at(game, bpos) {
-        bearing_said(
-            game,
-            &me,
-            if now {
-                "actors stopped"
-            } else {
-                "actors running"
-            },
-        );
+// Stops or restarts the drills, saws and harvesters of the contraption on the bearing at `bpos`, from its own tick.
+fn controls_called(game: &mut Game<'_>, bpos: [i32; 3], nbt: &mut Compound, me: &Node) {
+    {
+        let mut calls = CONTROLS_CALL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = calls.iter().position(|c| *c == bpos) else { return };
+        calls.remove(i);
     }
+    let off = get_int(nbt, "dis", 0) == 0;
+    put_int(nbt, "dis", i32::from(off));
+    game.native_block_entity_sync(bpos);
+    sfx(game, "minecraft:block.lever.click", bpos, 0.5, if off { 0.6 } else { 0.8 });
+    bearing_said(game, me, if off { "actors stopped" } else { "actors running" });
 }
 
 // ==== round 4: portable fluid interface ====
@@ -33126,6 +33272,12 @@ fn ctrl_signal(key: &str, pos: [i32; 3]) -> i32 {
 // LinkedControllerItem.use: sneaking opens the frequency screen (not built), otherwise the controller toggles.
 pub fn use_item(game: &mut Game<'_>, stack: &ItemStack, claimed: &mut bool) {
     saved_reapply(game);
+    if *stack.item == *LIST_ITEM && crouching(game) {
+        take_held(game, 1);
+        say(game, "Shopping list discarded");
+        *claimed = true;
+        return;
+    }
     if is_package(&stack.item) {
         if chain_put(game, None) {
             *claimed = true;
@@ -34467,7 +34619,9 @@ pub fn hud(
     batch: &mut HudBatch,
     corners: &mut horizon_client::extras_hud::Corners,
 ) {
+    use_watch(game);
     edit_hud(game, batch, corners);
+    cloth_hud(game, batch, corners);
     let Some(tank) = game.armor[1].clone() else {
         return;
     };
@@ -35805,6 +35959,19 @@ pub fn tooltip(
     stack: &ItemStack,
     lines: &mut Vec<(horizon_client::text::Text, u32)>,
 ) {
+    if &*stack.item == LIST_ITEM {
+        let (goods, cost) = list_orders(stack);
+        for (item, n) in &goods {
+            lines.push((horizon_client::text::Text::literal(format!("{} x{n}", pretty_name(item))), 0xFFAAAAAA));
+        }
+        lines.push((horizon_client::text::Text::literal("Total cost: ".to_string()), 0xFFAAAAAA));
+        for (item, n) in &cost {
+            lines.push((horizon_client::text::Text::literal(format!("{} x{n}", pretty_name(item))), 0xFFFFD57F));
+        }
+        lines.push((horizon_client::text::Text::literal("Hand this to a shop keeper".to_string()), 0xFF555555));
+        lines.push((horizon_client::text::Text::literal("Sneak-Click to discard".to_string()), 0xFF555555));
+        return;
+    }
     if is_backtank(&stack.item) {
         let line = format!("Air: {}%", air_of(game, stack) * 100 / TANK_AIR);
         lines.push((horizon_client::text::Text::literal(line), 0xFFAAAAAA));
@@ -38222,6 +38389,10 @@ fn logic_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
         packager_tick(game, pos, entity, block == REPACKAGER_BLOCK);
         return;
     }
+    if is_cloth(&block) {
+        cloth_tick(game, pos, entity);
+        return;
+    }
     if panel_block(&block) {
         if block == GAUGE_BLOCK {
             gauge_tick(game, pos, entity);
@@ -40341,15 +40512,18 @@ fn requester_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntit
     let item = get_text(&entity.nbt, "item");
     let want = get_int(&entity.nbt, "amt", 0).max(0) as u32;
     if item.is_empty() || want == 0 {
+        say(game, "Redstone Requester: nothing is set. Sneak-click it holding the item to ask for");
         return;
     }
     let dest = get_text(&entity.nbt, "addr");
     let net = get_text(&entity.nbt, "net");
-    network_order(game, &dim, pos, &net, &item, want, &dest);
+    if network_order(game, &dim, pos, &net, &item, want, &dest) == 0 {
+        say(game, &format!("Redstone Requester: no {} sent. Tune it on a Stock Link before placing, and check the storage", pretty_name(&item)));
+    }
 }
 
-fn network_order(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, item: &str, want: u32, dest: &str) {
-    network_send(game, dim, pos, net, &[(item.to_string(), want)], dest, "");
+fn network_order(game: &mut Game<'_>, dim: &str, pos: [i32; 3], net: &str, item: &str, want: u32, dest: &str) -> u32 {
+    network_send_skipping(game, dim, pos, net, &[(item.to_string(), want)], dest, "", None)
 }
 
 static ORDER_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -41611,6 +41785,9 @@ const TICKER_BLOCK: &str = "create:stock_ticker";
 const PANEL_MOD: &str = "create_kinetics";
 
 static SEARCH: Mutex<String> = Mutex::new(String::new());
+// how many stock links the open ticker's network has
+static TICKER_LINKS: Mutex<i32> = Mutex::new(0);
+static TICKER_SHOP: AtomicBool = AtomicBool::new(false);
 // the items the panel shows now (id, how many the network holds, its place in the whole list), the text they came from,
 // the ticker's address and its order, as the client has them from the ticker's synced data
 static PANEL_LIST: Mutex<Vec<(String, u32, usize)>> = Mutex::new(Vec::new());
@@ -41693,6 +41870,15 @@ fn ticker_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) 
     }
     let net = get_text(&entity.nbt, "net");
     let stock = ticker_stock(game, pos, &net);
+    let links = {
+        let dim = game.dim.id().to_string();
+        let now = game.ticks as i64;
+        STOCKS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.dim == dim && s.net == net && now - s.stamp <= 60).count() as i32
+    };
+    if links != get_int(&entity.nbt, "sl", 0) {
+        put_int(&mut entity.nbt, "sl", links);
+        game.native_block_entity_sync(pos);
+    }
     if stock != get_text(&entity.nbt, "stock") {
         put_text(&mut entity.nbt, "stock", &stock);
         game.native_block_entity_sync(pos);
@@ -41727,6 +41913,10 @@ fn ticker_client(game: &mut Game<'_>) {
         .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "stock"), get_text(&e.nbt, "addr"), get_text(&e.nbt, "order")))
         .unwrap_or_default();
     *TICKER_ADDR.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+    let links = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "sl", 0)).unwrap_or(0);
+    *TICKER_LINKS.lock().unwrap_or_else(|e| e.into_inner()) = links;
+    let shop = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "shop", 0)).unwrap_or(0) == 1;
+    TICKER_SHOP.store(shop, Ordering::Relaxed);
     *CLIENT_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = parse_stock(&order);
     let search = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).to_lowercase();
     let sig = format!("{search}#{stock}#");
@@ -41774,7 +41964,28 @@ pub fn panel_event(_game: &mut Game<'_>, mod_id: &str, event: &super::native_hoo
 
 // The ticker's own screen: the order so far, who it goes to, and the Request and Clear buttons.
 // the stock keeper's address bar, its button ids for typing, and whether the keyboard is writing into it
-const TICKER_BOX: [f32; 4] = [30.0, 135.0, 128.0, 18.0];
+const TICKER_BOX: [f32; 4] = [30.0, 155.0, 128.0, 18.0];
+// the stock shown in the screen: nine across, four down, a page at a time
+const TICKER_CELLS: usize = 36;
+static TICKER_PAGE: AtomicU32 = AtomicU32::new(0);
+
+// The place in the shown list under a point of the screen.
+fn ticker_cell(at: [f32; 2]) -> Option<usize> {
+    let (x, y) = (at[0] - 38.0, at[1] - 36.0);
+    if !(0.0..180.0).contains(&x) || !(0.0..80.0).contains(&y) {
+        return None;
+    }
+    Some((y / 20.0) as usize * 9 + (x / 20.0) as usize)
+}
+
+// The place in the order row under a point of the screen.
+fn ticker_ordered(at: [f32; 2]) -> Option<usize> {
+    let (x, y) = (at[0] - 38.0, at[1] - 124.0);
+    if x < 0.0 || !(0.0..20.0).contains(&y) {
+        return None;
+    }
+    Some((x / 20.3) as usize).filter(|k| *k < 9)
+}
 const TICKER_KEY: i32 = 800_000;
 const TICKER_BACK: i32 = 3101;
 static TICKER_TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -41783,7 +41994,7 @@ const TICKER_BUTTONS: [(i32, &str, f32); 2] = [(300, "Request", 162.0), (301, "C
 
 fn ticker_button(k: usize) -> [f32; 4] {
     // 0: the gray send arrow of the footer (footer at y 96: address bar y 39..57), 1: Clear, in the body
-    if k == 0 { [162.0, 135.0, 74.0, 18.0] } else { [176.0, 40.0, 44.0, 14.0] }
+    if k == 0 { [162.0, 155.0, 74.0, 18.0] } else { [200.0, 19.0, 44.0, 14.0] }
 }
 
 fn ticker_hit(at: [f32; 2]) -> Option<i32> {
@@ -41802,24 +42013,45 @@ fn ticker_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
     let sk = "create:gui/stock_keeper";
     // StockKeeperRequestScreen: header 256 x 36, body rows 256 x 20, footer 256 x 80
     game.native_sprite(batch, sk, [0.0, 0.0, 256.0, 36.0], [ox, oy, 256.0, 36.0]);
-    for r in 0..3 {
+    for r in 0..4 {
         game.native_sprite(batch, sk, [0.0, 48.0, 256.0, 20.0], [ox, oy + 36.0 + 20.0 * r as f32, 256.0, 20.0]);
     }
-    game.native_sprite(batch, sk, [0.0, 80.0, 256.0, 80.0], [ox, oy + 96.0, 256.0, 80.0]);
-    centred(game, batch, "Stock Keeper", ox + 128.0, oy + 5.0, 0xFF592424);
+    game.native_sprite(batch, sk, [0.0, 80.0, 256.0, 80.0], [ox, oy + 116.0, 256.0, 80.0]);
+    let title = if TICKER_SHOP.load(Ordering::Relaxed) { "Shop: items for one sale" } else { "Stock Keeper" };
+    centred(game, batch, title, ox + 128.0, oy + 5.0, 0xFF592424);
     let addr = TICKER_ADDR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let to = if addr.is_empty() { "anyone".to_string() } else { addr };
     game.native_text(batch, &format!("To: {to}"), [ox + 86.0, oy + 22.0], 0xFFF3E3B8, false);
     let order = CLIENT_ORDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if order.is_empty() {
-        game.native_text(batch, "Tap an item to order one.", [ox + 40.0, oy + 62.0], 0xFFE9D3A0, false);
-        game.native_text(batch, "Clear drops the order.", [ox + 40.0, oy + 75.0], 0xFFA89C78, false);
-    } else if order.len() > 9 {
-        game.native_text(batch, &format!("and {} more", order.len() - 9), [ox + 14.0, oy + 46.0], 0xFFE9D3A0, false);
+    let list = PANEL_LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let pages = list.len().div_ceil(TICKER_CELLS).max(1);
+    let page = (TICKER_PAGE.load(Ordering::Relaxed) as usize).min(pages - 1);
+    TICKER_PAGE.store(page as u32, Ordering::Relaxed);
+    for (k, (item, count, _)) in list.iter().skip(page * TICKER_CELLS).take(TICKER_CELLS).enumerate() {
+        let (x, y) = (ox + 38.0 + 20.0 * (k % 9) as f32, oy + 36.0 + 20.0 * (k / 9) as f32);
+        game.native_item(batch, item, [x + 2.0, y + 2.0], 16.0);
+        let text = count.to_string();
+        let w = game.native_text_width(&text);
+        game.native_text(batch, &text, [x + 19.0 - w, y + 11.0], 0xFFFFFFFF, true);
+    }
+    if list.is_empty() {
+        let linked = *TICKER_LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        if linked == 0 {
+            game.native_text(batch, "No Stock Link on this network.", [ox + 40.0, oy + 56.0], 0xFFE9D3A0, false);
+            game.native_text(batch, "Tune the ticker item on a link,", [ox + 40.0, oy + 69.0], 0xFFA89C78, false);
+            game.native_text(batch, "then place the ticker again.", [ox + 40.0, oy + 82.0], 0xFFA89C78, false);
+        } else {
+            game.native_text(batch, "The linked storage is empty.", [ox + 40.0, oy + 69.0], 0xFFE9D3A0, false);
+        }
+    }
+    if pages > 1 {
+        game.native_text(batch, "<", [ox + 18.0, oy + 22.0], 0xFFF3E3B8, true);
+        game.native_text(batch, &format!("{}/{pages}", page + 1), [ox + 34.0, oy + 22.0], 0xFFF3E3B8, false);
+        game.native_text(batch, ">", [ox + 66.0, oy + 22.0], 0xFFF3E3B8, true);
     }
     // the request row of the footer: nine slots, 20 apart, with each item's icon and amount
     for (k, (item, count)) in order.iter().take(9).enumerate() {
-        let (x, y) = (ox + 38.0 + 20.3 * k as f32, oy + 96.0 + 8.0);
+        let (x, y) = (ox + 38.0 + 20.3 * k as f32, oy + 116.0 + 8.0);
         game.native_item(batch, item, [x + 2.0, y + 2.0], 16.0);
         let text = count.to_string();
         let w = game.native_text_width(&text);
@@ -41851,6 +42083,7 @@ fn ticker_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
             if over {
                 game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], 0x40FFFFFF);
             }
+            let label = if TICKER_SHOP.load(Ordering::Relaxed) { "Set Up" } else { label };
             let w = game.native_text_width(label);
             game.native_text(batch, label, [ox + b[0] + (b[2] - w) / 2.0 - 4.0, oy + b[1] + 5.0], 0xFFFFFFFF, true);
         }
@@ -41864,6 +42097,27 @@ fn ticker_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
     let order_text = |o: &[(String, u32)]| o.iter().map(|(i, c)| format!("{i}|{c}")).collect::<Vec<_>>().join(";");
     let mut order = parse_stock(&get_text(&entity.nbt, "order"));
     match id {
+        300 if get_int(&entity.nbt, "shop", 0) == 1 => {
+            let dest = get_text(&entity.nbt, "addr");
+            if order.is_empty() {
+                say(game, "Tap the items one sale gives first");
+                return;
+            }
+            if dest.is_empty() {
+                say(game, "Type the address the goods are sent to first");
+                return;
+            }
+            let Some(mut cloth) = game.held().filter(|h| is_cloth(&h.item)).cloned() else {
+                say(game, "Hold the Table Cloth while setting it up");
+                return;
+            };
+            let net = get_text(&entity.nbt, "net");
+            let data = format!("{dest}\n{}\n{net}\n{},{},{}", order_text(&order), pos[0], pos[1], pos[2]);
+            let _ = comp_set(game, &mut cloth, STOCK_NET, Tag::String(JavaString::from(data.as_str())));
+            *game.held_mut() = Some(cloth);
+            say(game, "Shop set up on the cloth: close this and place it");
+            order.clear();
+        }
         300 => {
             let dest = get_text(&entity.nbt, "addr");
             let net = get_text(&entity.nbt, "net");
@@ -41871,6 +42125,16 @@ fn ticker_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity,
             network_send(game, &dim, pos, &net, &all, &dest, "");
         }
         301 => order.clear(),
+        // a tap on the order row takes one off
+        1800..=1808 => {
+            let k = (id - 1800) as usize;
+            if k < order.len() {
+                order[k].1 = order[k].1.saturating_sub(1);
+                if order[k].1 == 0 {
+                    order.remove(k);
+                }
+            }
+        }
         TICKER_KEY..=899_999 | TICKER_BACK => {
             let mut t = get_text(&entity.nbt, "addr");
             if id == TICKER_BACK {
@@ -42335,7 +42599,7 @@ static CONTROLS_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn controls_client(game: &mut Game<'_>) {
     let cabin = elev_aimed(game);
-    let bearing = cabin.is_none() && game.serving.is_some() && controls_aimed(game).is_some();
+    let bearing = cabin.is_none() && controls_aimed(game).is_some();
     let seen = cabin.is_some() || bearing;
     if seen && !CONTROLS_SEEN.load(Ordering::Relaxed) {
         say(game, if cabin.is_some() { "Contraption Controls: right-click for the next floor" } else { "Contraption Controls: right-click to stop or start" });
@@ -45832,157 +46096,449 @@ fn requester_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEnti
 }
 
 // ---- table cloth shops ----
-// A table cloth lies on a chest or barrel (its table) and sells what is in it. Sneak-click with the item for sale (its
-// number is how many go in a sale), then sneak-click with the price item (its number is the price); a sneak-click with an
-// empty hand clears the shop. A click holding the price buys: the price goes into the chest, the goods come out of it.
+// A table cloth is a shop sign (TableClothBlockEntity). The cloth item is held to the Stock Ticker, whose screen then
+// sets what one sale is and where it is sent; the cloth takes that with it when placed. A box on its front edge takes the
+// price: a click with the item, and a click on it again for how many. Nothing is traded at the cloth: a click puts one
+// sale on a shopping list, and the Stock Keeper sends the goods from the network when the list is handed to it.
 fn is_cloth(block: &str) -> bool {
     block.starts_with("create:") && block.ends_with("_table_cloth")
 }
 
-fn cloth_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+// what was just used to place a cloth: dimension, the cell clicked, what the item carried, the way the cloth faces, when
+static CLOTH_PLACED: Mutex<Vec<(String, [i32; 3], String, [i32; 3], i64)>> = Mutex::new(Vec::new());
+
+fn cloth_placing(game: &mut Game<'_>, clicked: [i32; 3]) {
+    let owner = acting_owner(game);
+    let mut data = game.held().and_then(|h| stack_net(game, h)).unwrap_or_default();
+    // whoever places a shop owns it
+    if !data.is_empty() {
+        data.push('\n');
+        data.push_str(&owner);
+    }
+    // the front is the side toward the player
+    let face = game.aim().map_or([0, 0, 1], |(_, d)| {
+        if d[0].abs() > d[2].abs() { [if d[0] > 0.0 { -1 } else { 1 }, 0, 0] } else { [0, 0, if d[2] > 0.0 { -1 } else { 1 }] }
+    });
+    let now = game.ticks as i64;
+    let mut list = CLOTH_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|p| now - p.4 <= 40);
+    list.push((game.dim.id().to_string(), clicked, data, face, now));
+}
+
+fn cloth_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
+    if entity.nbt.get(&JavaString::from("fx")).is_some() {
+        return;
+    }
+    let dim = game.dim.id().to_string();
+    let now = game.ticks as i64;
+    let placed = {
+        let mut list = CLOTH_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter()
+            .rposition(|p| now - p.4 <= 40 && p.0 == dim && near(p.1, pos, 1.8))
+            .map(|i| list.remove(i))
+    };
+    let Some((_, _, data, face, _)) = placed else { return };
+    put_int(&mut entity.nbt, "fx", face[0]);
+    put_int(&mut entity.nbt, "fz", face[2]);
+    let mut parts = data.split('\n');
+    if let (Some(addr), Some(goods)) = (parts.next(), parts.next()) {
+        put_text(&mut entity.nbt, "addr", addr);
+        put_text(&mut entity.nbt, "goods", goods);
+        put_text(&mut entity.nbt, "net", parts.next().unwrap_or(""));
+        put_text(&mut entity.nbt, "tk", parts.next().unwrap_or(""));
+        put_text(&mut entity.nbt, "own", parts.next().unwrap_or(""));
+    }
+    game.native_block_entity_sync(pos);
+}
+
+fn acting_owner(game: &mut Game<'_>) -> String {
+    game.native_acting_player().or_else(|| game.native_host_player()).map(|p| format!("{:x}", p.uuid)).unwrap_or_default()
+}
+
+// The items laid on a cloth that is no shop, each with its own data.
+fn cloth_shown(nbt: &Compound) -> Vec<ItemStack> {
+    let shown = flt_data_decode(&get_text(nbt, "showx"));
+    if !shown.is_empty() {
+        return shown;
+    }
+    // laid out before their data was kept
+    parse_stock(&get_text(nbt, "show")).iter().map(|(item, n)| stack_of(item, *n)).collect()
+}
+
+// What one sale of this cloth hands over.
+fn cloth_goods(nbt: &Compound) -> Vec<(String, u32)> {
+    let mut goods = parse_stock(&get_text(nbt, "goods"));
+    // shops set up before the keeper did it
+    let old = get_text(nbt, "sell");
+    if goods.is_empty() && !old.is_empty() {
+        goods.push((old, get_int(nbt, "sellc", 1).max(1) as u32));
+    }
+    goods
+}
+
+fn cloth_front(nbt: &Compound) -> [i32; 3] {
+    let face = [get_int(nbt, "fx", 0), 0, get_int(nbt, "fz", 0)];
+    if face == [0, 0, 0] { [0, 0, 1] } else { face }
+}
+
+// Whether the crosshair is on the price box: the front part of the cloth's top.
+fn cloth_on_box(game: &Game<'_>, pos: [i32; 3], face: [i32; 3]) -> bool {
+    let Some((o, d)) = game.aim() else { return false };
+    if d[1] > -0.01 {
+        return false;
+    }
+    let t = (f64::from(pos[1]) + 0.0625 - o[1]) / d[1];
+    let x = o[0] + d[0] * t - f64::from(pos[0]) - 0.5;
+    let z = o[2] + d[2] * t - f64::from(pos[2]) - 0.5;
+    t > 0.0 && x.abs() <= 0.55 && z.abs() <= 0.55 && x * f64::from(face[0]) + z * f64::from(face[2]) > 0.15
+}
+
+fn goods_text(goods: &[(String, u32)]) -> String {
+    goods.iter().map(|(i, n)| format!("{n}x {}", pretty_name(i))).collect::<Vec<_>>().join(", ")
+}
+
+// TableClothRenderer: the goods of the shop lie on the cloth, and the price stands in the box at its front.
+fn cloth_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &mut BlockEntityDraw) {
+    let goods = cloth_goods(&entity.nbt);
+    let pay = get_text(&entity.nbt, "pay");
+    let face = cloth_front(&entity.nbt);
+    // without a shop, the items laid on it by hand
+    let goods: Vec<ItemStack> = if goods.is_empty() { cloth_shown(&entity.nbt) } else { goods.iter().map(|(item, _)| stack_of(item, 1)).collect() };
+    let mut shown: Vec<(ItemStack, [f32; 2], f32)> = Vec::new();
+    const SPOTS: [[f32; 2]; 4] = [[0.3, 0.3], [0.7, 0.3], [0.3, 0.6], [0.7, 0.6]];
+    for (k, stack) in goods.iter().take(4).enumerate() {
+        shown.push((stack.clone(), if goods.len() == 1 { [0.5, 0.45] } else { SPOTS[k] }, 1.0));
+    }
+    if !pay.is_empty() {
+        shown.push((stack_of(&pay, 1), [0.5 + face[0] as f32 * 0.36, 0.5 + face[2] as f32 * 0.36], 0.6));
+    }
+    draw.light = open_light(game, pos);
+    for (k, (stack, spot, size)) in shown.iter().enumerate() {
+        let flat = flat_item(game, stack);
+        let lift = if flat {
+            0.09
+        } else {
+            let (lo, _) = game.resolve_item(stack, DisplayContext::Ground, None, 0).bounding_box();
+            0.0625 - lo.y * size + 0.005
+        };
+        draw.push();
+        draw.translate([spot[0], lift, spot[1]]);
+        draw.scale([*size, *size, *size]);
+        if flat {
+            draw.rotate_about([1.0, 0.0, 0.0], 90.0, [0.0, 0.0, 0.0]);
+        }
+        game.native_draw_item(draw, stack, DisplayContext::Ground, None, pos[0] ^ pos[2] ^ (k as i32));
+        draw.pop();
+    }
+}
+
+// The Stock Keeper of a ticker: a Blaze Burner beside it, or a mob on a seat beside it.
+fn ticker_keeper(game: &Game<'_>, pos: [i32; 3]) -> bool {
+    [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().any(|d| {
+        let at = add3(pos, *d);
+        let block = game.native_block(at);
+        if block == BURNER_BLOCK {
+            return true;
+        }
+        let (x, y, z) = (f64::from(at[0]) + 0.5, f64::from(at[1]) + 0.3, f64::from(at[2]) + 0.5);
+        is_seat(&block) && game.mobs.iter().any(|m| (m.position.x - x).abs() < 0.8 && (m.position.z - z).abs() < 0.8 && (m.position.y - y).abs() < 1.2)
+    })
+}
+
+// A shopping list handed to the mob on the seat beside a ticker (StockTickerInteractionHandler).
+pub fn interact_entity(game: &mut Game<'_>, entity: i32, stack: Option<&ItemStack>, claimed: &mut bool) {
+    if !stack.map_or(false, |s| *s.item == *LIST_ITEM) {
+        return;
+    }
+    let Some(at) = game.mobs.iter().find(|m| m.id as i32 == entity).map(|m| [m.position.x, m.position.y, m.position.z]) else { return };
+    let seat = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+    let seat = [seat, add3(seat, [0, -1, 0])].into_iter().find(|p| is_seat(&game.native_block(*p)));
+    let Some(seat) = seat else { return };
+    let ticker = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].iter().map(|d| add3(seat, *d)).find(|p| game.native_block(*p) == TICKER_BLOCK);
+    if let Some(ticker) = ticker {
+        ticker_checkout(game, ticker, claimed);
+    }
+}
+
+// A cloth that is no shop shows up to four items laid on it (TableClothBlockEntity.use).
+fn cloth_decorate(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    // sneaking places blocks as usual, and another cloth is placed next to this one
+    if crouching(game) || game.held().map_or(false, |h| is_cloth(&h.item)) {
+        return;
+    }
     *canceled = true;
     if !fresh_click(game, pos) {
         return;
     }
-    let sneak = crouching(game);
-    let (sell, sell_n, pay, pay_n) = game
-        .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "sell"), get_int(&e.nbt, "sellc", 0), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 0)))
+    let mut shown = game.native_with_mod_block_entity(pos, |e| cloth_shown(&e.nbt)).unwrap_or_default();
+    let face = game.aim().map_or([0, 0, 1], |(_, d)| {
+        if d[0].abs() > d[2].abs() { [if d[0] > 0.0 { -1 } else { 1 }, 0, 0] } else { [0, 0, if d[2] > 0.0 { -1 } else { 1 }] }
+    });
+    let mut turned = None;
+    let held = game.held().cloned();
+    let laid = held.is_some();
+    match held {
+        None => {
+            let Some(stack) = shown.pop() else { return };
+            *game.held_mut() = Some(stack);
+            sfx(game, "minecraft:entity.item_frame.remove_item", pos, 0.5, 1.0);
+        }
+        Some(mut one) => {
+            if shown.len() >= 4 {
+                return;
+            }
+            one.count = 1;
+            shown.push(one);
+            turned = Some(face);
+        }
+    }
+    let data = flt_data_hex(&shown.into_iter().map(Some).collect::<Vec<_>>());
+    if laid {
+        // nothing leaves the hand unless the cloth can keep it
+        if data.is_empty() {
+            say(game, "That item can't be laid out");
+            return;
+        }
+        take_held(game, 1);
+        sfx(game, "minecraft:entity.item_frame.add_item", pos, 0.5, 1.0);
+    }
+    game.native_with_mod_block_entity(pos, |e| {
+        put_text(&mut e.nbt, "showx", &data);
+        put_text(&mut e.nbt, "show", "");
+        if let Some(face) = turned {
+            put_int(&mut e.nbt, "fx", face[0]);
+            put_int(&mut e.nbt, "fz", face[2]);
+        }
+    });
+    game.native_block_entity_sync(pos);
+}
+
+fn cloth_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
+    if game.held().map_or(false, |h| *h.item == *"create:wrench") {
+        return;
+    }
+    let (goods, pay, pay_n, face) = game
+        .native_with_mod_block_entity(pos, |e| (cloth_goods(&e.nbt), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 1).max(1) as u32, cloth_front(&e.nbt)))
         .unwrap_or_default();
-    let held = game.held().map(|h| (h.item.to_string(), h.count));
-    if held.as_ref().map_or(false, |h| h.0 == LIST_ITEM) {
-        // a shopping list in the hand: a click adds an order of this trade, a sneak-click throws the list away
-        if sneak {
-            take_held(game, 1);
-            say(game, "Shopping list discarded");
-            return;
-        }
-        if sell.is_empty() || pay.is_empty() {
-            say(game, "Shop owner must set a price first");
-            return;
-        }
-        let mut cost = String::new();
-        if let Some(h) = game.held_mut() {
-            let (mut goods, mut paid) = list_orders(h);
-            list_add(&mut goods, &sell, sell_n.max(1) as u32);
-            list_add(&mut paid, &pay, pay_n.max(1) as u32);
-            list_store(h, &goods, &paid);
-            cost = paid.iter().map(|(i, n)| format!("{n}x {}", pretty_name(i))).collect::<Vec<_>>().join(", ");
-        }
-        say(game, &format!("Total cost: {cost}"));
+    if goods.is_empty() {
+        cloth_decorate(game, pos, canceled);
         return;
     }
-    if held.is_none() && !sneak && !sell.is_empty() && !pay.is_empty() {
-        // an empty hand starts a shopping list with one order of this trade
-        let mut st = stack_of(LIST_ITEM, 1);
-        list_store(&mut st, &[(sell.clone(), sell_n.max(1) as u32)], &[(pay.clone(), pay_n.max(1) as u32)]);
-        let at = at_player(game, pos);
-        game.spawn_item(st, at, [0.0, 0.0, 0.0], 0);
-        say(game, &format!("Shopping list started: {sell_n}x {} for {pay_n}x {}. Hand it to a shop keeper", pretty_name(&sell), pretty_name(&pay)));
+    let held = game.held().map(|h| h.item.to_string());
+    let listed = held.as_deref() == Some(LIST_ITEM);
+    let owner = game.native_with_mod_block_entity(pos, |e| get_text(&e.nbt, "own")).unwrap_or_default();
+    // anyone else's click on the price box buys, like the rest of the cloth
+    let on_box = !listed && (owner.is_empty() || owner == acting_owner(game)) && cloth_on_box(game, pos, face);
+    // a click on a price that is set, without another item: the screen for how many opens
+    if on_box && !pay.is_empty() && held.as_ref().map_or(true, |h| *h == pay) {
         return;
     }
-    if sneak {
+    *canceled = true;
+    if !fresh_click(game, pos) {
+        return;
+    }
+    if on_box {
         match held {
-            None => {
-                game.native_with_mod_block_entity(pos, |e| {
-                    put_text(&mut e.nbt, "sell", "");
-                    put_text(&mut e.nbt, "pay", "");
-                    put_int(&mut e.nbt, "sellc", 0);
-                    put_int(&mut e.nbt, "payc", 0);
-                });
-                say(game, "Shop cleared");
-            }
-            Some((item, count)) if sell.is_empty() => {
-                let count = count as i32;
-                game.native_with_mod_block_entity(pos, |e| {
-                    put_text(&mut e.nbt, "sell", &item);
-                    put_int(&mut e.nbt, "sellc", count);
-                });
-                say(game, &format!("Shop sells {count}x {}", pretty_name(&item)));
-            }
-            Some((item, count)) => {
-                let count = count as i32;
+            Some(item) => {
                 game.native_with_mod_block_entity(pos, |e| {
                     put_text(&mut e.nbt, "pay", &item);
-                    put_int(&mut e.nbt, "payc", count);
+                    put_int(&mut e.nbt, "payc", 1);
                 });
-                say(game, &format!("Price: {count}x {}", pretty_name(&item)));
+                game.native_block_entity_sync(pos);
+                say(game, &format!("Price: 1x {}. Click the box again to set how many", pretty_name(&item)));
             }
+            None => say(game, "Click this box holding the item to be paid"),
         }
-        game.native_block_entity_sync(pos);
         return;
     }
-    if sell.is_empty() || pay.is_empty() {
-        say(game, "Sneak-click with the item for sale, then with the price");
+    cloth_buy(game, pos);
+}
+
+// TableClothBlockEntity.useShop: one more sale of this cloth on the shopping list.
+fn cloth_buy(game: &mut Game<'_>, pos: [i32; 3]) {
+    let in_hand = game.held().map_or(false, |h| *h.item == *LIST_ITEM);
+    if game.held().is_some() && !in_hand {
+        say(game, "Empty hand required to start a shopping list");
         return;
     }
-    let offer = format!("{sell_n}x {} for {pay_n}x {}", pretty_name(&sell), pretty_name(&pay));
-    let Some((item, count)) = held else {
-        say(game, &offer);
+    // the list in the hand, or else the one on the hotbar
+    let slot = if in_hand { None } else { game.inventory.iter().take(9).position(|s| s.as_ref().map_or(false, |s| *s.item == *LIST_ITEM)) };
+    let old = if in_hand { game.held().cloned() } else { slot.and_then(|i| game.inventory[i].clone()) };
+    let (pay, addr, net, keeper) = game
+        .native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "pay"), get_text(&e.nbt, "addr"), get_text(&e.nbt, "net"), get_text(&e.nbt, "tk")))
+        .unwrap_or_default();
+    if pay.is_empty() {
+        say(game, "Shop owner must set a price first");
+        return;
+    }
+    let ticker = cell_of(&keeper).filter(|t| game.native_block(*t) == TICKER_BLOCK && ticker_keeper(game, *t));
+    let Some(ticker) = ticker else {
+        say(game, "Stock keeper missing");
         return;
     };
-    if item != pay || (count as i32) < pay_n {
-        say(game, &format!("{offer}: hold the price"));
+    // a list of another network is replaced by a new one
+    let carried = old.as_ref().and_then(|l| stack_net(game, l)).and_then(|d| list_read(&d)).filter(|l| l.1 == net);
+    let continued = carried.is_some();
+    let mut purchases = carried.map_or_else(Vec::new, |l| l.2);
+    let bought = purchases.iter().find(|p| p.0 == pos).map_or(0, |p| p.1);
+    match purchases.iter_mut().find(|p| p.0 == pos) {
+        Some(p) => p.1 += 1,
+        None => purchases.push((pos, 1)),
+    }
+    let (wanted, cost) = list_bake(game, &purchases);
+    let stock = game.native_with_mod_block_entity(ticker, |e| parse_stock(&get_text(&e.nbt, "stock"))).unwrap_or_default();
+    let mine = game.native_with_mod_block_entity(pos, |e| cloth_goods(&e.nbt)).unwrap_or_default();
+    let enough = mine.iter().all(|(item, _)| {
+        let have = stock.iter().find(|s| s.0 == *item).map_or(0, |s| s.1);
+        wanted.iter().find(|w| w.0 == *item).map_or(0, |w| w.1) <= have
+    });
+    if !enough {
+        say(game, if bought > 0 { "Stock limit reached" } else { "Out of Stock" });
         return;
     }
-    let below = [pos[0], pos[1] - 1, pos[2]];
-    let (want, price) = (sell_n.max(1) as u32, pay_n.max(1) as u32);
-    let sold = inv_slots(game, below, |v| {
-        let have: u32 = v.iter().flatten().filter(|st| *st.item == *sell).map(|st| st.count).sum();
-        if have < want {
-            return false;
+    let mut list = stack_of(LIST_ITEM, 1);
+    list_store(&mut list, &wanted, &cost);
+    let lines = purchases.iter().map(|(p, n)| format!("{},{},{},{n}", p[0], p[1], p[2])).collect::<Vec<_>>().join(";");
+    let data = format!("{addr}\n{net}\n{lines}");
+    let _ = comp_set(game, &mut list, STOCK_NET, Tag::String(JavaString::from(data.as_str())));
+    if let Some(i) = slot {
+        game.inventory[i] = None;
+    }
+    *game.held_mut() = Some(list);
+    sfx(game, "minecraft:item.book.page_turn", pos, 1.0, 1.5);
+    if continued {
+        say(game, &format!("Shopping list: {} for {}", goods_text(&wanted), goods_text(&cost)));
+    } else {
+        say(game, "Use this list to add more to your purchase");
+    }
+}
+
+fn cell_of(text: &str) -> Option<[i32; 3]> {
+    let v: Vec<i32> = text.split(',').filter_map(|n| n.parse().ok()).collect();
+    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+}
+
+// A shopping list's data: the address, the shop's network, and how often each cloth was bought from.
+fn list_read(data: &str) -> Option<(String, String, Vec<([i32; 3], u32)>)> {
+    let mut parts = data.split('\n');
+    let (addr, net, lines) = (parts.next()?, parts.next()?, parts.next()?);
+    let purchases = lines
+        .split(';')
+        .filter_map(|l| {
+            let (cell, n) = l.rsplit_once(',')?;
+            Some((cell_of(cell)?, n.parse().ok()?))
+        })
+        .collect();
+    Some((addr.to_string(), net.to_string(), purchases))
+}
+
+// ShoppingList.bakeEntries: the goods and the cost, from what each cloth asks now; a cloth that is gone is left out.
+fn list_bake(game: &mut Game<'_>, purchases: &[([i32; 3], u32)]) -> (Vec<(String, u32)>, Vec<(String, u32)>) {
+    let (mut wanted, mut cost) = (Vec::new(), Vec::new());
+    for (pos, times) in purchases {
+        if !is_cloth(&game.native_block(*pos)) {
+            continue;
         }
-        let mut need = want;
-        for slot in v.iter_mut() {
-            if need == 0 {
-                break;
-            }
-            let Some(st) = slot else { continue };
-            if *st.item != *sell {
-                continue;
-            }
-            let n = st.count.min(need);
-            st.count -= n;
-            need -= n;
-            if st.count == 0 {
-                *slot = None;
-            }
+        let Some((goods, pay, n)) = game.native_with_mod_block_entity(*pos, |e| (cloth_goods(&e.nbt), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 1).max(1) as u32)) else { continue };
+        if goods.is_empty() || pay.is_empty() {
+            continue;
         }
-        // the price goes into the chest, onto stacks of its kind first
-        let mut owed = price;
-        for slot in v.iter_mut() {
-            if owed == 0 {
-                break;
-            }
-            if let Some(st) = slot {
-                if *st.item == *pay && st.count < 64 {
-                    let n = (64 - st.count).min(owed);
-                    st.count += n;
-                    owed -= n;
-                }
-            }
+        for (item, count) in &goods {
+            list_add(&mut wanted, item, count.saturating_mul(*times));
         }
-        for slot in v.iter_mut() {
-            if owed == 0 {
-                break;
-            }
-            if slot.is_none() {
-                let n = owed.min(64);
-                *slot = Some(stack_of(&pay, n));
-                owed -= n;
-            }
-        }
-        true
+        list_add(&mut cost, &pay, n.saturating_mul(*times));
+    }
+    (wanted, cost)
+}
+
+// The trade of the cloth under the crosshair, shown on the screen.
+fn cloth_hud(game: &mut Game<'_>, batch: &mut HudBatch, corners: &mut horizon_client::extras_hud::Corners) {
+    if !game.native_playing() {
+        return;
+    }
+    let Some((pos, _)) = aimed_block(game) else { return };
+    if !is_cloth(&game.native_block(pos)) {
+        return;
+    }
+    let (goods, pay, pay_n) = game
+        .native_with_mod_block_entity(pos, |e| (cloth_goods(&e.nbt), get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 1).max(1) as u32))
+        .unwrap_or_default();
+    if goods.is_empty() {
+        return;
+    }
+    let corner = horizon_client::extras::Corner::BottomRight;
+    if !game.native_corner_shown(corner) {
+        return;
+    }
+    let shown = goods.len().min(6);
+    let (w, h) = (f32::max(90.0, shown as f32 * 22.0 + 8.0), 70.0f32);
+    let (x, y) = corners.place(corner, w, h);
+    game.native_fill(batch, [x, y, w, h], 0xB0000000);
+    let icon = |game: &Game<'_>, batch: &mut HudBatch, item: &str, n: u32, at: [f32; 2]| {
+        game.native_item(batch, item, at, 16.0);
+        let text = n.to_string();
+        let tw = game.native_text_width(&text);
+        game.native_text(batch, &text, [at[0] + 18.0 - tw, at[1] + 9.0], 0xFFFFFFFF, true);
+    };
+    for (k, (item, n)) in goods.iter().take(shown).enumerate() {
+        icon(game, batch, item, *n, [x + 4.0 + 22.0 * k as f32, y + 4.0]);
+    }
+    game.native_text(batch, "for", [x + 4.0, y + 26.0], 0xFFF3E3B8, false);
+    if pay.is_empty() {
+        game.native_text(batch, "no price", [x + 26.0, y + 26.0], 0xFFE9A0A0, false);
+    } else {
+        icon(game, batch, &pay, pay_n, [x + 26.0, y + 22.0]);
+    }
+    game.native_text(batch, "Use: add to list", [x + 4.0, y + 56.0], 0xFFA89C78, false);
+}
+
+// ---- the price screen of a table cloth ----
+const CLOTH_STEPS: [(i32, i32, &str); 4] = [(7101, -10, "-10"), (7102, -1, "-1"), (7103, 1, "+1"), (7104, 10, "+10")];
+static CLOTH_VIEW: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
+
+fn cloth_button(k: usize) -> [f32; 4] {
+    [12.0 + 40.0 * k as f32, 56.0, 34.0, 18.0]
+}
+
+fn cloth_hit(at: [f32; 2]) -> Option<i32> {
+    (0..4).find(|k| {
+        let b = cloth_button(*k);
+        at[0] >= b[0] && at[0] < b[0] + b[2] && at[1] >= b[1] && at[1] < b[1] + b[3]
     })
-    .unwrap_or(false);
-    if !sold {
-        say(game, "Sold out");
+    .map(|k| CLOTH_STEPS[k].0)
+}
+
+fn cloth_client(game: &mut Game<'_>) {
+    if !game.remote_menu_type().map_or(false, |m| is_cloth(&m)) {
         return;
     }
-    game.container_changed((below[0], below[1], below[2]));
-    take_held(game, price);
-    give_player(game, pos, &[(sell.clone(), want)]);
-    sfx(game, "minecraft:entity.experience_orb.pickup", pos, 0.5, 1.2);
-    say(game, &format!("Bought {offer}"));
+    let Some(pos) = menu_pos(game, &|b| is_cloth(b)) else { return };
+    let view = game.native_with_mod_block_entity(pos, |e| (get_text(&e.nbt, "pay"), get_int(&e.nbt, "payc", 1))).unwrap_or_default();
+    *CLOTH_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view;
+}
+
+fn cloth_draw(game: &Game<'_>, batch: &mut HudBatch, origin: [f32; 2]) {
+    let (ox, oy) = (origin[0], origin[1]);
+    let (pay, n) = CLOTH_VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    centred(game, batch, "Price of one sale", ox + 88.0, oy + 8.0, 0xFF3A2412);
+    if !pay.is_empty() {
+        game.native_item(batch, &pay, [ox + 60.0, oy + 28.0], 16.0);
+        game.native_text(batch, &format!("x {n}"), [ox + 82.0, oy + 33.0], 0xFF3A2412, false);
+    }
+    for (k, (_, _, label)) in CLOTH_STEPS.iter().enumerate() {
+        let b = cloth_button(k);
+        game.native_fill(batch, [ox + b[0], oy + b[1], b[2], b[3]], GOLD_DARK);
+        game.native_fill(batch, [ox + b[0] + 1.0, oy + b[1] + 1.0, b[2] - 2.0, b[3] - 2.0], BEIGE);
+        let w = game.native_text_width(label);
+        game.native_text(batch, label, [ox + b[0] + (b[2] - w) / 2.0, oy + b[1] + 5.0], 0xFF3A2412, false);
+    }
+}
+
+fn cloth_press(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity, id: i32) {
+    let Some((_, step, _)) = CLOTH_STEPS.iter().find(|s| s.0 == id) else { return };
+    let n = (get_int(&entity.nbt, "payc", 1) + step).clamp(1, 999);
+    put_int(&mut entity.nbt, "payc", n);
+    game.native_block_entity_sync(pos);
 }
 
 // ---- shopping lists ----
@@ -46050,46 +46606,58 @@ fn inventory_take(game: &mut Game<'_>, item: &str, mut n: u32) {
     }
 }
 
+// StockTickerInteractionHandler.interactWithShop.
 fn ticker_checkout(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
     *canceled = true;
     if !fresh_click(game, pos) {
         return;
     }
-    let Some((goods, paid)) = game.held().map(list_orders) else { return };
+    let Some(data) = game.held().and_then(|h| stack_net(game, h)).and_then(|d| list_read(&d)) else {
+        say(game, "The shopping list is empty");
+        return;
+    };
+    let (dest, shop, purchases) = data;
+    let (stock, net, kept) = game
+        .native_with_mod_block_entity(pos, |e| (parse_stock(&get_text(&e.nbt, "stock")), get_text(&e.nbt, "net"), pair_list(&e.nbt, "paid")))
+        .unwrap_or_default();
+    if shop != net {
+        say(game, "This list is for another shop");
+        return;
+    }
+    let (goods, cost) = list_bake(game, &purchases);
     if goods.is_empty() {
         say(game, "The shopping list is empty");
         return;
     }
-    for (item, n) in &paid {
-        if inventory_count(game, item) < *n {
-            say(game, &format!("Not enough payment: {n}x {} needed", pretty_name(item)));
-            return;
-        }
+    if goods.iter().any(|(item, n)| stock.iter().find(|s| s.0 == *item).map_or(0, |s| s.1) < *n) {
+        say(game, "Purchase cancelled: Stock levels lower than expected");
+        return;
     }
-    let (stock, dest, net) = game
-        .native_with_mod_block_entity(pos, |e| (parse_stock(&get_text(&e.nbt, "stock")), get_text(&e.nbt, "addr"), get_text(&e.nbt, "net")))
-        .unwrap_or_default();
-    for (item, n) in &goods {
-        let have = stock.iter().find(|s| s.0 == *item).map_or(0, |s| s.1);
-        if have < *n {
-            say(game, &format!("Sold out: only {have}x {} left", pretty_name(item)));
-            return;
-        }
+    // the cash register holds 27 stacks
+    let mut after = kept.clone();
+    for (item, n) in &cost {
+        list_add(&mut after, item, *n);
+    }
+    if after.iter().map(|(_, n)| (n + 63) / 64).sum::<u32>() > 27 {
+        say(game, "Purchase cancelled: Not enough space in Cash Register");
+        return;
+    }
+    if cost.iter().any(|(item, n)| inventory_count(game, item) < *n) {
+        say(game, "You cannot afford this purchase");
+        return;
     }
     let dim = game.dim.id().to_string();
-    network_send(game, &dim, pos, &net, &goods, &dest, "");
-    for (item, n) in &paid {
+    if network_send_skipping(game, &dim, pos, &net, &goods, &dest, "", None) == 0 {
+        say(game, "Nothing could be sent: check the packagers and the storage");
+        return;
+    }
+    for (item, n) in &cost {
         inventory_take(game, item, *n);
     }
-    game.native_with_mod_block_entity(pos, |e| {
-        let mut kept = pair_list(&e.nbt, "paid");
-        for (item, n) in &paid {
-            list_add(&mut kept, item, *n);
-        }
-        pair_store(&mut e.nbt, "paid", &kept);
-    });
+    game.native_with_mod_block_entity(pos, |e| pair_store(&mut e.nbt, "paid", &after));
     take_held(game, 1);
     game.native_block_entity_sync(pos);
+    sfx(game, "minecraft:entity.experience_orb.pickup", pos, 0.5, 1.0);
     say(game, "Order placed: the goods are on their way");
 }
 
@@ -46756,4 +47324,510 @@ fn nixie_submit(game: &Game<'_>, pos: [i32; 3], block: &str, entity: &ModBlockEn
             }
         }
     }
+}
+
+// ==== JEI (Just Enough Items): every item beside the open inventory, and how each is made and what it is used for ====
+// Tap an item for its recipes (right-click for its uses). It is drawn over the screen after it (screen_render_post), and
+// its own taps are kept from the screen underneath. The search box has its own keys, so it needs no phone keyboard.
+
+#[derive(Clone)]
+struct JeiRecipe {
+    title: String,
+    // what goes in, slot by slot; a slot shows its choices in turn, an empty one stays empty
+    inputs: Vec<Vec<String>>,
+    columns: usize,
+    outputs: Vec<(String, u32, f32)>,
+}
+
+#[derive(Clone, Copy)]
+enum JeiHit {
+    Toggle,
+    Search,
+    Key(char),
+    Erase,
+    Clear,
+    Mods,
+    Done,
+    Page(i32),
+    RecipePage(i32),
+    Tab(bool),
+    Back,
+    Close,
+}
+
+struct Jei {
+    hidden: bool,
+    typing: bool,
+    query: String,
+    page: usize,
+    per_page: usize,
+    // the items the query leaves, and the query they were found for
+    found: Vec<String>,
+    found_for: Option<String>,
+    // the item being looked up: its name, and whether its uses are shown instead of its recipes
+    open: Option<(String, bool)>,
+    history: Vec<(String, bool)>,
+    recipes: Vec<JeiRecipe>,
+    recipe_page: usize,
+    // what can be tapped, as last drawn
+    hits: Vec<([f32; 4], JeiHit)>,
+    items: Vec<([f32; 4], String)>,
+    ate: bool,
+}
+
+static JEI: Mutex<Jei> = Mutex::new(Jei {
+    hidden: false,
+    typing: false,
+    query: String::new(),
+    page: 0,
+    per_page: 1,
+    found: Vec::new(),
+    found_for: None,
+    open: None,
+    history: Vec::new(),
+    recipes: Vec::new(),
+    recipe_page: 0,
+    hits: Vec::new(),
+    items: Vec::new(),
+    ate: false,
+});
+
+fn jei_id(id: &str) -> String {
+    if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") }
+}
+
+// An ingredient or a result's item in any of the shapes recipe files write it.
+fn jei_choices(game: &Game<'_>, v: &serde_json::Value, out: &mut Vec<String>) {
+    let mut add = |s: &str| {
+        let more = match s.strip_prefix('#') {
+            Some(tag) => game.items().item_tag_order.get(tag).cloned().unwrap_or_default(),
+            None => vec![jei_id(s)],
+        };
+        for i in more {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    };
+    if let Some(s) = v.as_str() {
+        add(s);
+    } else if let Some(list) = v.as_array() {
+        for one in list {
+            jei_choices(game, one, out);
+        }
+    } else if let Some(fluid) = v.get("fluid").and_then(|f| f.as_str()) {
+        // a fluid shows as its bucket
+        add(&format!("{fluid}_bucket"));
+    } else if let Some(s) = v.get("item").or_else(|| v.get("id")).and_then(|f| f.as_str()) {
+        add(s);
+    } else if let Some(tag) = v.get("tag").and_then(|f| f.as_str()) {
+        add(&format!("#{tag}"));
+    } else if let Some(list) = v.get("ingredients").or_else(|| v.get("children")) {
+        jei_choices(game, list, out);
+    }
+}
+
+fn jei_json_recipe(game: &Game<'_>, kind: &str, v: &serde_json::Value) -> Option<JeiRecipe> {
+    let mut inputs: Vec<Vec<String>> = Vec::new();
+    let mut outputs: Vec<(String, u32, f32)> = Vec::new();
+    let mut columns = 3;
+    let mut put_in = |game: &Game<'_>, v: &serde_json::Value| {
+        let mut c = Vec::new();
+        jei_choices(game, v, &mut c);
+        if !c.is_empty() {
+            inputs.push(c);
+        }
+    };
+    if let (Some(pattern), Some(key)) = (v.get("pattern").and_then(|p| p.as_array()), v.get("key")) {
+        // mechanical crafting and other shaped kinds
+        let rows: Vec<Vec<char>> = pattern.iter().filter_map(|r| r.as_str()).map(|r| r.chars().collect()).collect();
+        columns = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+        for row in &rows {
+            for k in 0..columns {
+                let mut c = Vec::new();
+                if let Some(ing) = row.get(k).and_then(|ch| key.get(ch.to_string().as_str())) {
+                    jei_choices(game, ing, &mut c);
+                }
+                inputs.push(c);
+            }
+        }
+    } else {
+        if let Some(list) = v.get("ingredients").and_then(|i| i.as_array()) {
+            for one in list {
+                put_in(game, one);
+            }
+        }
+        for key in ["ingredient", "input", "base", "addition", "template"] {
+            if let Some(one) = v.get(key) {
+                put_in(game, one);
+            }
+        }
+        // sequenced assembly: what each step adds
+        if let Some(steps) = v.get("sequence").and_then(|s| s.as_array()) {
+            for step in steps {
+                for one in step.get("ingredients").and_then(|i| i.as_array()).into_iter().flatten().skip(1) {
+                    put_in(game, one);
+                }
+            }
+        }
+    }
+    let results = v.get("results").and_then(|r| r.as_array()).map(|r| r.iter().collect::<Vec<_>>()).unwrap_or_else(|| v.get("result").into_iter().collect());
+    for r in results {
+        let mut c = Vec::new();
+        jei_choices(game, r, &mut c);
+        let Some(item) = c.into_iter().next() else { continue };
+        let count = r.get("count").and_then(|n| n.as_u64()).unwrap_or(1) as u32;
+        let chance = r.get("chance").and_then(|n| n.as_f64()).unwrap_or(1.0) as f32;
+        outputs.push((item, count, chance));
+    }
+    if inputs.is_empty() || outputs.is_empty() {
+        return None;
+    }
+    let title = pretty_name(kind.strip_prefix("minecraft:").unwrap_or(kind));
+    Some(JeiRecipe { title, inputs, columns, outputs })
+}
+
+// Every recipe that makes `item`, or with `uses` every one that takes it.
+fn jei_recipes(game: &Game<'_>, item: &str, uses: bool) -> Vec<JeiRecipe> {
+    use horizon_client::crafting::Recipe;
+    let item = jei_id(item);
+    let fits = |r: &JeiRecipe| {
+        if uses {
+            r.inputs.iter().any(|slot| slot.iter().any(|i| jei_id(i) == item))
+        } else {
+            r.outputs.iter().any(|o| jei_id(&o.0) == item)
+        }
+    };
+    let mut found = Vec::new();
+    let recipes = game.recipes();
+    for (_, recipe) in &recipes.crafting {
+        let (inputs, result) = match recipe {
+            Recipe::Shaped { width, cells, result, .. } => {
+                let mut grid = vec![Vec::new(); 9];
+                for (k, cell) in cells.iter().enumerate() {
+                    let (x, y) = (k % (*width).max(1), k / (*width).max(1));
+                    if let (Some(ing), true) = (cell, x < 3 && y < 3) {
+                        grid[y * 3 + x] = ing.1.clone();
+                    }
+                }
+                (grid, result)
+            }
+            Recipe::Shapeless { ingredients, result } => (ingredients.iter().map(|i| i.1.clone()).collect(), result),
+            _ => continue,
+        };
+        let Some(out) = result.item.as_ref() else { continue };
+        let r = JeiRecipe { title: "Crafting".to_string(), inputs, columns: 3, outputs: vec![(out.to_string(), result.count, 1.0)] };
+        if fits(&r) {
+            found.push(r);
+        }
+    }
+    for c in &recipes.cooking {
+        let r = JeiRecipe {
+            title: pretty_name(&c.kind),
+            inputs: vec![c.ingredient.1.clone()],
+            columns: 1,
+            outputs: vec![(c.result.item.to_string(), c.result.count, 1.0)],
+        };
+        if fits(&r) {
+            found.push(r);
+        }
+    }
+    let mut kinds: Vec<&String> = recipes.custom.keys().collect();
+    kinds.sort();
+    for kind in kinds {
+        for c in &recipes.custom[kind] {
+            if let Some(r) = jei_json_recipe(game, kind, &c.json) {
+                if fits(&r) {
+                    found.push(r);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn jei_box(game: &Game<'_>, batch: &mut HudBatch, rect: [f32; 4], label: &str, on: bool) {
+    let [x, y, w, h] = rect;
+    game.native_fill(batch, rect, if on { 0xFF7A7A9A } else { 0xFF000000 });
+    game.native_fill(batch, [x + 1.0, y + 1.0, w - 2.0, h - 2.0], 0xFF4A4A4A);
+    let tw = game.native_text_width(label);
+    game.native_text(batch, label, [x + (w - tw) / 2.0, y + (h - 8.0) / 2.0], 0xFFFFFFFF, true);
+}
+
+fn jei_slot(game: &Game<'_>, batch: &mut HudBatch, jei: &mut Jei, at: [f32; 2], item: &str, count: u32) {
+    game.native_fill(batch, [at[0], at[1], 18.0, 18.0], 0xFF373737);
+    game.native_fill(batch, [at[0] + 1.0, at[1] + 1.0, 16.0, 16.0], 0xFF8B8B8B);
+    if item.is_empty() {
+        return;
+    }
+    game.native_item(batch, item, [at[0] + 1.0, at[1] + 1.0], 16.0);
+    if count > 1 {
+        let text = count.to_string();
+        let w = game.native_text_width(&text);
+        game.native_text(batch, &text, [at[0] + 18.0 - w, at[1] + 10.0], 0xFFFFFFFF, true);
+    }
+    jei.items.push(([at[0], at[1], 18.0, 18.0], item.to_string()));
+}
+
+fn jei_button(game: &Game<'_>, batch: &mut HudBatch, jei: &mut Jei, rect: [f32; 4], label: &str, on: bool, hit: JeiHit) {
+    jei_box(game, batch, rect, label, on);
+    jei.hits.push((rect, hit));
+}
+
+fn jei_over(r: [f32; 4], at: [f32; 2]) -> bool {
+    at[0] >= r[0] && at[0] < r[0] + r[2] && at[1] >= r[1] && at[1] < r[1] + r[3]
+}
+
+// The recipes (or uses) of the item looked up, over the whole screen.
+fn jei_draw_recipes(game: &Game<'_>, batch: &mut HudBatch, jei: &mut Jei, item: &str, uses: bool, mouse: [f32; 2]) {
+    let (sw, sh) = (batch.width, batch.height);
+    game.native_fill(batch, [0.0, 0.0, sw, sh], 0xD0101010);
+    let (w, h) = (f32::min(220.0, sw - 8.0), f32::min(200.0, sh - 8.0));
+    let (x, y) = (((sw - w) / 2.0).floor(), ((sh - h) / 2.0).floor());
+    game.native_fill(batch, [x, y, w, h], 0xFF2B2B2B);
+    jei_slot(game, batch, jei, [x + 4.0, y + 4.0], item, 1);
+    game.native_text(batch, &pretty_name(item), [x + 26.0, y + 9.0], 0xFFFFFFFF, true);
+    jei_button(game, batch, jei, [x + w - 20.0, y + 4.0, 16.0, 16.0], "x", false, JeiHit::Close);
+    jei_button(game, batch, jei, [x + 4.0, y + 26.0, 56.0, 14.0], "Recipes", !uses, JeiHit::Tab(false));
+    jei_button(game, batch, jei, [x + 64.0, y + 26.0, 40.0, 14.0], "Uses", uses, JeiHit::Tab(true));
+    if !jei.history.is_empty() {
+        jei_button(game, batch, jei, [x + w - 44.0, y + 26.0, 40.0, 14.0], "Back", false, JeiHit::Back);
+    }
+    let n = jei.recipes.len();
+    if n == 0 {
+        game.native_text(batch, if uses { "Nothing is made from it" } else { "No recipe" }, [x + 8.0, y + 60.0], 0xFFAAAAAA, false);
+        return;
+    }
+    let k = jei.recipe_page.min(n - 1);
+    let r = jei.recipes[k].clone();
+    game.native_text(batch, &r.title, [x + 8.0, y + 46.0], 0xFFFFD57F, true);
+    let columns = r.columns.max(1);
+    // big mechanical crafting grids are drawn smaller than the box by leaving out nothing: they just sit closer
+    let step = f32::min(18.0, (w - 70.0) / columns as f32);
+    let turn = (game.ticks / 20) as usize;
+    let rows = r.inputs.len().div_ceil(columns);
+    for (i, slot) in r.inputs.iter().enumerate() {
+        let at = [x + 8.0 + step * (i % columns) as f32, y + 58.0 + step * (i / columns) as f32];
+        let shown = if slot.is_empty() { String::new() } else { slot[turn % slot.len()].clone() };
+        jei_slot(game, batch, jei, at, &shown, 1);
+    }
+    let ox = x + 8.0 + step * columns as f32 + 8.0;
+    let mid = y + 58.0 + (step * rows as f32 - 18.0).max(0.0) / 2.0;
+    game.native_text(batch, "->", [ox, mid + 5.0], 0xFFFFFFFF, true);
+    for (i, (out, count, chance)) in r.outputs.iter().enumerate().take(8) {
+        let at = [ox + 16.0, y + 58.0 + 20.0 * i as f32 + if r.outputs.len() == 1 { mid - y - 58.0 } else { 0.0 }];
+        jei_slot(game, batch, jei, at, out, *count);
+        if *chance < 1.0 {
+            game.native_text(batch, &format!("{}%", (chance * 100.0).round()), [at[0] + 20.0, at[1] + 5.0], 0xFFFFFF55, true);
+        }
+    }
+    let by = y + h - 18.0;
+    jei_button(game, batch, jei, [x + 4.0, by, 24.0, 14.0], "<", false, JeiHit::RecipePage(-1));
+    jei_button(game, batch, jei, [x + w - 28.0, by, 24.0, 14.0], ">", false, JeiHit::RecipePage(1));
+    let text = format!("{}/{n}", k + 1);
+    let tw = game.native_text_width(&text);
+    game.native_text(batch, &text, [x + (w - tw) / 2.0, by + 3.0], 0xFFFFFFFF, true);
+    if let Some((rect, name)) = jei.items.iter().find(|(rect, _)| jei_over(*rect, mouse)) {
+        let label = pretty_name(name);
+        let tw = game.native_text_width(&label);
+        let at = [(rect[0]).min(sw - tw - 4.0), rect[1] - 10.0];
+        game.native_fill(batch, [at[0] - 2.0, at[1] - 1.0, tw + 4.0, 10.0], 0xF0000000);
+        game.native_text(batch, &label, at, 0xFFFFFFFF, true);
+    }
+}
+
+fn jei_search(game: &Game<'_>, jei: &mut Jei) {
+    if jei.found_for.as_deref() == Some(jei.query.as_str()) {
+        return;
+    }
+    let query = jei.query.to_lowercase();
+    // "@create" keeps one mod's items, as in JEI
+    let (space, words) = match query.strip_prefix('@') {
+        Some(rest) => {
+            let (m, w) = rest.split_once(' ').unwrap_or((rest, ""));
+            (Some(m.to_string()), w.to_string())
+        }
+        None => (None, query.clone()),
+    };
+    jei.found = game
+        .items()
+        .registry_order
+        .iter()
+        .map(|i| i.to_string())
+        .filter(|i| {
+            *i != "minecraft:air"
+                && *i != "air"
+                && space.as_ref().map_or(true, |m| jei_id(i).split(':').next().map_or(false, |s| s.starts_with(m.as_str())))
+                && (words.is_empty() || pretty_name(i).to_lowercase().contains(words.trim()))
+        })
+        .collect();
+    jei.found_for = Some(jei.query.clone());
+    jei.page = 0;
+}
+
+pub fn jei_render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScreenView<'_>) {
+    let mut guard = JEI.lock().unwrap_or_else(|e| e.into_inner());
+    let jei = &mut *guard;
+    jei.hits.clear();
+    jei.items.clear();
+    if screen.id != "inventory" && screen.id != "creative" {
+        jei.open = None;
+        jei.typing = false;
+        return;
+    }
+    let (sw, sh) = (batch.width, batch.height);
+    if let Some((item, uses)) = jei.open.clone() {
+        jei_draw_recipes(game, batch, jei, &item, uses, screen.mouse);
+        return;
+    }
+    // the room to the right of the window
+    let left = screen.rect[0] + screen.rect[2] + 4.0;
+    let columns = (((sw - left - 2.0) / 18.0).floor().max(0.0)) as usize;
+    jei_button(game, batch, jei, [sw - 28.0, sh - 16.0, 26.0, 14.0], "JEI", !jei.hidden, JeiHit::Toggle);
+    if jei.hidden {
+        return;
+    }
+    // a window too wide to leave room: the panel goes over its right edge
+    let (x, columns) = if columns >= 3 { (left, columns.min(9)) } else { (sw - 3.0 * 18.0 - 2.0, 3) };
+    let width = 18.0 * columns as f32;
+    let rows = (((sh - 58.0) / 18.0).floor().max(1.0)) as usize;
+    game.native_fill(batch, [x - 2.0, 0.0, width + 4.0, sh - 18.0], 0xC0202020);
+    jei_search(game, jei);
+    let shown = if jei.query.is_empty() { "Search".to_string() } else { jei.query.clone() };
+    jei_button(game, batch, jei, [x, 2.0, width, 14.0], &shown, jei.typing, JeiHit::Search);
+    let per = columns * rows;
+    jei.per_page = per;
+    let pages = jei.found.len().div_ceil(per).max(1);
+    jei.page = jei.page.min(pages - 1);
+    let page: Vec<String> = jei.found.iter().skip(jei.page * per).take(per).cloned().collect();
+    for (i, item) in page.iter().enumerate() {
+        let at = [x + 18.0 * (i % columns) as f32, 20.0 + 18.0 * (i / columns) as f32];
+        jei_slot(game, batch, jei, at, item, 1);
+    }
+    let by = sh - 34.0;
+    jei_button(game, batch, jei, [x, by, 16.0, 14.0], "<", false, JeiHit::Page(-1));
+    jei_button(game, batch, jei, [x + width - 16.0, by, 16.0, 14.0], ">", false, JeiHit::Page(1));
+    let text = format!("{}/{pages}", jei.page + 1);
+    let tw = game.native_text_width(&text);
+    game.native_text(batch, &text, [x + (width - tw) / 2.0, by + 3.0], 0xFFFFFFFF, true);
+    if let Some((rect, name)) = jei.items.iter().find(|(rect, _)| jei_over(*rect, screen.mouse)) {
+        let label = pretty_name(name);
+        let tw = game.native_text_width(&label);
+        let at = [rect[0].min(sw - tw - 4.0), (rect[1] - 10.0).max(2.0)];
+        game.native_fill(batch, [at[0] - 2.0, at[1] - 1.0, tw + 4.0, 10.0], 0xF0000000);
+        game.native_text(batch, &label, at, 0xFFFFFFFF, true);
+    }
+    // the search keys, over the window
+    if jei.typing {
+        let kw = f32::min(20.0, (sw - 8.0) / 10.0);
+        let (kx, ky) = (((sw - kw * 10.0) / 2.0).floor(), sh - 100.0);
+        // the keys take the taps where they cover the items
+        let panel = [kx - 3.0, ky - 18.0, kw * 10.0 + 6.0, 98.0];
+        jei.hits.retain(|(r, h)| matches!(h, JeiHit::Search) || !(r[0] < panel[0] + panel[2] && r[0] + r[2] > panel[0] && r[1] + r[3] > panel[1]));
+        jei.items.retain(|(r, _)| !(r[0] < panel[0] + panel[2] && r[0] + r[2] > panel[0] && r[1] + r[3] > panel[1]));
+        game.native_fill(batch, panel, 0xF0101010);
+        game.native_text(batch, &format!("Search: {}_", jei.query), [kx, ky - 13.0], 0xFFFFFFFF, true);
+        for (row, keys) in ["1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm:_ "].iter().enumerate() {
+            for (k, c) in keys.chars().enumerate() {
+                let label = if c == ' ' { "sp".to_string() } else { c.to_string() };
+                jei_button(game, batch, jei, [kx + kw * k as f32, ky + 16.0 * row as f32, kw - 1.0, 15.0], &label, false, JeiHit::Key(c));
+            }
+        }
+        let wide = kw * 10.0 / 4.0;
+        for (k, (label, hit)) in [("Delete", JeiHit::Erase), ("Clear", JeiHit::Clear), ("@create", JeiHit::Mods), ("Done", JeiHit::Done)].into_iter().enumerate() {
+            jei_button(game, batch, jei, [kx + wide * k as f32, ky + 64.0, wide - 2.0, 15.0], label, false, hit);
+        }
+    }
+}
+
+// Looks an item up (or its uses), remembering where it was opened from.
+fn jei_look(game: &Game<'_>, jei: &mut Jei, item: String, uses: bool) {
+    let recipes = jei_recipes(game, &item, uses);
+    if let Some(now) = jei.open.take() {
+        if now.0 != item {
+            jei.history.push(now);
+        }
+    }
+    jei.recipes = recipes;
+    jei.recipe_page = 0;
+    jei.typing = false;
+    jei.open = Some((item, uses));
+}
+
+// A press on the open screen: true when it was JEI's, and the screen must not have it.
+fn jei_press(game: &Game<'_>, screen: &NativeScreenView<'_>, button: i32) -> bool {
+    if screen.id != "inventory" && screen.id != "creative" {
+        return false;
+    }
+    let mut guard = JEI.lock().unwrap_or_else(|e| e.into_inner());
+    let jei = &mut *guard;
+    let at = screen.mouse;
+    // what is drawn last lies on top
+    let hit = jei.hits.iter().rev().find(|(r, _)| jei_over(*r, at)).map(|h| h.1);
+    let item = jei.items.iter().rev().find(|(r, _)| jei_over(*r, at)).map(|i| i.1.clone());
+    let mine = jei.open.is_some() || jei.typing || hit.is_some() || item.is_some();
+    if !mine {
+        return false;
+    }
+    jei.ate = true;
+    if let Some(hit) = hit {
+        match hit {
+            JeiHit::Toggle => jei.hidden = !jei.hidden,
+            JeiHit::Search => jei.typing = !jei.typing,
+            JeiHit::Key(c) => {
+                if jei.query.len() < 32 {
+                    jei.query.push(c);
+                }
+            }
+            JeiHit::Erase => {
+                jei.query.pop();
+            }
+            JeiHit::Clear => jei.query.clear(),
+            JeiHit::Mods => jei.query = "@create".to_string(),
+            JeiHit::Done => jei.typing = false,
+            JeiHit::Page(d) => {
+                let per = jei.per_page.max(1);
+                let pages = jei.found.len().div_ceil(per).max(1) as i32;
+                jei.page = (jei.page as i32 + d).rem_euclid(pages) as usize;
+            }
+            JeiHit::RecipePage(d) => {
+                let n = jei.recipes.len().max(1) as i32;
+                jei.recipe_page = (jei.recipe_page as i32 + d).rem_euclid(n) as usize;
+            }
+            JeiHit::Tab(uses) => {
+                if let Some((item, _)) = jei.open.clone() {
+                    jei_look(game, jei, item, uses);
+                }
+            }
+            JeiHit::Back => {
+                if let Some((item, uses)) = jei.history.pop() {
+                    jei.open = None;
+                    jei_look(game, jei, item, uses);
+                }
+            }
+            JeiHit::Close => {
+                jei.open = None;
+                jei.history.clear();
+            }
+        }
+    } else if let Some(item) = item {
+        if jei.open.is_none() {
+            jei.history.clear();
+        }
+        jei_look(game, jei, item, button == 1);
+    }
+    true
+}
+
+// The screen was left: the next one opens on the list again.
+fn jei_left() {
+    let mut jei = JEI.lock().unwrap_or_else(|e| e.into_inner());
+    jei.open = None;
+    jei.typing = false;
+    jei.ate = false;
+    jei.history.clear();
+}
+
+fn jei_release() -> bool {
+    std::mem::take(&mut JEI.lock().unwrap_or_else(|e| e.into_inner()).ate)
 }

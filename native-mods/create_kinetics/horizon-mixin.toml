@@ -393,6 +393,20 @@ bindings = [
 ]
 
 [[injection]]
+id = "interact-entity"
+hook = "interact_entity"
+hook_version = 1
+kind = "HEAD"
+helper = "interact_entity.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "entity", ty = "i32", value = "entity" },
+  { name = "kind", ty = "&str", value = "kind" },
+  { name = "stack", ty = "Option<&horizon_client::items::ItemStack>", value = "stack" },
+  { name = "claimed", ty = "&mut bool", value = "&mut *claimed" },
+]
+
+[[injection]]
 id = "screen-tooltip"
 hook = "screen_tooltip"
 hook_version = 1
@@ -464,4 +478,16 @@ bindings = [
   { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
   { name = "slot", ty = "&str", value = "slot" },
   { name = "new", ty = "Option<&horizon_client::items::ItemStack>", value = "new" },
+]
+
+[[injection]]
+id = "screen-render-post"
+hook = "screen_render_post"
+hook_version = 1
+kind = "HEAD"
+helper = "screen_render_post.rs"
+bindings = [
+  { name = "game", ty = "&crate::game::Game<'_>", value = "&*self" },
+  { name = "batch", ty = "&mut horizon_client::hud::HudBatch", value = "&mut *batch" },
+  { name = "screen", ty = "&crate::game::native_hooks::NativeScreenView<'_>", value = "screen" },
 ]
