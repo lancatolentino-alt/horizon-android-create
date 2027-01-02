@@ -14410,6 +14410,8 @@ pub fn client_tick(game: &mut Game<'_>) {
     use_click(game);
     if game.native_playing() {
         jei_left();
+    } else {
+        jei_tick(game);
     }
     att_swipe_tick(game);
     fx_tick(game);
@@ -16944,7 +16946,7 @@ pub fn tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
 pub fn update_tag(entity: &ModBlockEntity, tag: &mut Option<Compound>) {
     if entity.id == LOGIC_BE {
         let mut c = Compound::new();
-        for key in ["f0", "f1", "f2", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3", "sell", "pay", "goods", "show", "showx"] {
+        for key in ["f0", "f1", "f2", "item", "filter", "text", "stock", "addr", "order", "fn", "bs", "bl", "name", "long", "i0", "i1", "i2", "i3", "d0", "d1", "d2", "d3", "gb", "lb", "tg", "cn0", "cn1", "cn2", "cn3", "ba", "rb", "bx", "flt", "tgt", "lk0", "lk1", "lk2", "lk3", "c0", "c1", "sell", "pay", "goods", "show", "showx"] {
             let text = get_text(&entity.nbt, key);
             c.insert(JavaString::from(key), Tag::String(JavaString::from(text.as_str())));
         }
@@ -17621,6 +17623,10 @@ pub fn right_click(game: &mut Game<'_>, pos: [i32; 3], canceled: &mut bool) {
         if fresh_click(game, pos) {
             gauge_move_spot(game, pos);
         }
+        *canceled = true;
+        return;
+    }
+    if clicked == BOARD_BLOCK && !crouching(game) && board_use(game, pos) {
         *canceled = true;
         return;
     }
@@ -40920,9 +40926,13 @@ fn board_like(game: &Game<'_>, p: [i32; 3], facing: [i32; 3]) -> bool {
     game.native_block(p) == BOARD_BLOCK && game.native_block_property(p, "facing").and_then(|v| parse_dir(&v)) == Some(facing)
 }
 
-// The screen the board at `at` belongs to, as rows from the top left, eight characters and two lines a block.
-fn board_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
-    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return };
+// SpeedLevel.MEDIUM, and the four flaps a block has in each of its two lines (MONOSPACE 7 of 32).
+const BOARD_MIN_SPEED: i32 = 30;
+const BOARD_CHARS: usize = 4;
+
+// The screen the board at `at` belongs to: its blocks by row and column from the top left.
+fn board_grid(game: &Game<'_>, at: [i32; 3]) -> Vec<Vec<Option<[i32; 3]>>> {
+    let Some(f) = game.native_block_property(at, "facing").and_then(|v| parse_dir(&v)) else { return Vec::new() };
     let right = [f[2], 0, -f[0]];
     let step = |p: [i32; 3], across: i32, down: i32| [p[0] + right[0] * across, p[1] - down, p[2] + right[2] * across];
     let mut origin = at;
@@ -40946,47 +40956,156 @@ fn board_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
     while height < 16 && board_like(game, step(origin, 0, height), f) {
         height += 1;
     }
-    for row in 0..height {
-        for column in 0..width {
-            let p = step(origin, column, row);
-            if !board_like(game, p, f) {
-                continue;
-            }
-            let part: Vec<String> = (0..2)
-                .map(|k| {
-                    let text = lines.get((row * 2 + k) as usize).map(String::as_str).unwrap_or("");
-                    let piece: String = text.chars().skip((column * 8) as usize).take(8).collect();
-                    format!("{piece:<8}")
+    (0..height)
+        .map(|row| {
+            (0..width)
+                .map(|column| {
+                    let p = step(origin, column, row);
+                    board_like(game, p, f).then_some(p)
                 })
-                .collect();
-            let text = part.join("\n");
-            let changed = game.native_with_mod_block_entity(p, |e| {
-                // only a turning screen changes what it shows
-                if get_int(&e.nbt, "sp", 0) == 0 || get_text(&e.nbt, "text") == text {
-                    false
-                } else {
-                    put_text(&mut e.nbt, "text", &text);
-                    true
-                }
-            });
-            if changed == Some(true) {
-                game.native_block_entity_sync(p);
+                .collect()
+        })
+        .collect()
+}
+
+// One line of one block of the screen: `piece` goes in, or with None the line is emptied if a link wrote it.
+fn board_set(game: &mut Game<'_>, p: [i32; 3], line: usize, piece: Option<String>, by_link: bool) {
+    let changed = game.native_with_mod_block_entity(p, |e| {
+        // only a screen turning fast enough changes what it shows
+        if get_int(&e.nbt, "sp", 0).abs() < BOARD_MIN_SPEED {
+            return false;
+        }
+        let flag = if line == 0 { "dl0" } else { "dl1" };
+        let old = get_text(&e.nbt, "text");
+        let mut parts: Vec<String> = old.split('\n').map(str::to_string).collect();
+        parts.resize(2, String::new());
+        let next = match piece {
+            Some(text) => {
+                put_int(&mut e.nbt, flag, i32::from(by_link));
+                text
+            }
+            None if get_int(&e.nbt, flag, 0) == 1 => {
+                put_int(&mut e.nbt, flag, 0);
+                String::new()
+            }
+            None => return false,
+        };
+        parts[line] = next;
+        let text = parts.join("\n");
+        if text == old {
+            return false;
+        }
+        put_text(&mut e.nbt, "text", &text);
+        true
+    });
+    if changed == Some(true) {
+        game.native_block_entity_sync(p);
+    }
+}
+
+fn board_piece(text: &str, column: usize) -> String {
+    let piece: String = text.chars().skip(column * BOARD_CHARS).take(BOARD_CHARS).collect();
+    format!("{piece:<width$}", width = BOARD_CHARS)
+}
+
+// What a Display Link sends, from the top line down.
+fn board_write(game: &mut Game<'_>, at: [i32; 3], lines: &[String]) {
+    for (row, blocks) in board_grid(game, at).into_iter().enumerate() {
+        for (column, p) in blocks.into_iter().enumerate() {
+            let Some(p) = p else { continue };
+            for k in 0..2 {
+                let piece = lines.get(row * 2 + k).map(|t| board_piece(t, column));
+                board_set(game, p, k, piece, true);
             }
         }
     }
 }
 
-// The board's cog turns with a shaft or cog touching it, and passes that on to the boards joined to it.
+// FlapDisplayBlock.useItemOn: a named name tag writes the line aimed at, an empty hand wipes it, a dye colours it.
+// True when the click was used.
+fn board_use(game: &mut Game<'_>, pos: [i32; 3]) -> bool {
+    let held = game.held().map(|h| (h.item.to_string(), name_text(h)));
+    let dye = held.as_ref().and_then(|h| dye_color(&h.0));
+    let write = match &held {
+        None => Some(String::new()),
+        Some((item, name)) if item == "minecraft:name_tag" && !name.is_empty() => Some(name.clone()),
+        _ => None,
+    };
+    if write.is_none() && dye.is_none() {
+        return false;
+    }
+    let speed = game.native_with_mod_block_entity(pos, |e| get_int(&e.nbt, "sp", 0)).unwrap_or(0);
+    // dyeing works on a standing screen, writing does not
+    if write.is_some() && speed.abs() < BOARD_MIN_SPEED {
+        if fresh_click(game, pos) {
+            say(game, "The Display Board needs a cogwheel turning it at 30 RPM or more");
+        }
+        return write.as_ref().map_or(false, |t| !t.is_empty());
+    }
+    if !fresh_click(game, pos) {
+        return true;
+    }
+    // the line under the crosshair: where the ray meets the front of the board
+    let mut lower = 0;
+    if let (Some((o, d)), Some(f)) = (game.aim(), game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v))) {
+        let n = [f64::from(f[0]), f64::from(f[2])];
+        let dn = d[0] * n[0] + d[2] * n[1];
+        if dn.abs() > 1e-6 {
+            let face = [f64::from(pos[0]) + 0.5 + n[0] * 0.33, f64::from(pos[2]) + 0.5 + n[1] * 0.33];
+            let t = ((face[0] - o[0]) * n[0] + (face[1] - o[2]) * n[1]) / dn;
+            if o[1] + d[1] * t - f64::from(pos[1]) < 0.5 {
+                lower = 1;
+            }
+        }
+    }
+    let grid = board_grid(game, pos);
+    let Some(blocks) = grid.into_iter().find(|row| row.contains(&Some(pos))) else { return true };
+    for (column, p) in blocks.into_iter().enumerate() {
+        let Some(p) = p else { continue };
+        if let Some(colour) = dye {
+            let key = if lower == 0 { "c0" } else { "c1" };
+            game.native_with_mod_block_entity(p, |e| put_text(&mut e.nbt, key, colour));
+            game.native_block_entity_sync(p);
+        } else if let Some(text) = &write {
+            board_set(game, p, lower, Some(board_piece(text, column)), false);
+        }
+    }
+    true
+}
+
+// The board's cog is a small cogwheel on its facing axis: it turns only when meshed with another cogwheel, or
+// with the boards beside, above and below it.
 fn board_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
     if (game.ticks as i64).rem_euclid(5) != 0 {
         return;
     }
     let Some(f) = game.native_block_property(pos, "facing").and_then(|v| parse_dir(&v)) else { return };
-    let (mut speed, mut hops) = (0, 99);
-    for side in SIX {
-        let p = add3(pos, side);
-        let block = game.native_block(p).to_string();
-        if block == BOARD_BLOCK {
+    let axis = axis_of(f);
+    // the mechanical pump is the same kind of cog, and has no shaft ends either
+    let cog = Node::new(Kind::Pump, axis, [0; 3]);
+    let mut speed = 0.0f32;
+    for d in offsets(&cog) {
+        let p = add3(pos, d);
+        let Some(mut nb) = node_at(game, p) else { continue };
+        nb.speed = game.native_with_mod_block_entity(p, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
+        if let Some(ratio) = link(&cog, d, &nb) {
+            let own = nb.speed * ratio;
+            if own.abs() > speed.abs() {
+                speed = own;
+            }
+        }
+    }
+    let mut speed = speed.round() as i32;
+    let mut hops = if speed != 0 { 0 } else { 99 };
+    if speed == 0 {
+        for side in SIX {
+            if side[axis] != 0 {
+                continue;
+            }
+            let p = add3(pos, side);
+            if game.native_block(p) != BOARD_BLOCK {
+                continue;
+            }
             let (other, far) = game
                 .native_with_mod_block_entity(p, |e| (get_int(&e.nbt, "sp", 0), get_int(&e.nbt, "hop", 99)))
                 .unwrap_or((0, 99));
@@ -40994,20 +41113,62 @@ fn board_tick(game: &mut Game<'_>, pos: [i32; 3], entity: &mut ModBlockEntity) {
                 speed = other;
                 hops = far + 1;
             }
-        } else if kind_of(&block).is_some() {
-            let own = game.native_with_mod_block_entity(p, |e| get_f32(&e.nbt, "speed")).unwrap_or(0.0);
-            if own != 0.0 {
-                speed = own.round() as i32;
-                hops = 0;
-            }
         }
     }
-    let _ = f;
     if get_int(&entity.nbt, "sp", 0) != speed || get_int(&entity.nbt, "hop", 99) != hops {
         put_int(&mut entity.nbt, "sp", speed);
         put_int(&mut entity.nbt, "hop", hops);
         game.native_block_entity_sync(pos);
     }
+}
+
+// The order a flap turns through.
+const FLAP_CYCLE: &str = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-/%+!?";
+
+thread_local! {
+    // on this client: the text a board showed before, the text it turns to, and when it started
+    static BOARD_FLAPS: std::cell::RefCell<std::collections::HashMap<[i32; 3], (Vec<char>, String, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+// The eight flaps of a board, each stepping a letter a tick (two above 128 RPM) until it reaches its own.
+fn board_shown(pos: [i32; 3], text: &str, now: f64, per_tick: f64) -> Vec<char> {
+    let flat = |t: &str| {
+        let mut out = Vec::with_capacity(BOARD_CHARS * 2);
+        let mut lines = t.split('\n');
+        for _ in 0..2 {
+            let mut line = lines.next().unwrap_or("").chars();
+            for _ in 0..BOARD_CHARS {
+                out.push(line.next().unwrap_or(' ').to_ascii_uppercase());
+            }
+        }
+        out
+    };
+    let cycle: Vec<char> = FLAP_CYCLE.chars().collect();
+    let turned = |from: &[char], to: &str, start: f64| {
+        let steps = ((now - start).max(0.0) * per_tick) as usize;
+        from.iter()
+            .zip(flat(to))
+            .map(|(&a, b)| {
+                let at = cycle.iter().position(|&c| c == a).unwrap_or(0);
+                let goal = cycle.iter().position(|&c| c == b);
+                match goal {
+                    Some(goal) if steps < (goal + cycle.len() - at) % cycle.len() => cycle[(at + steps) % cycle.len()],
+                    _ => b,
+                }
+            })
+            .collect::<Vec<char>>()
+    };
+    BOARD_FLAPS.with(|m| {
+        let mut m = m.borrow_mut();
+        // a board seen for the first time shows its text as it is
+        let slot = m.entry(pos).or_insert_with(|| (flat(text), text.to_string(), now - 10000.0));
+        if slot.1 != text {
+            let from = turned(&slot.0, &slot.1, slot.2);
+            *slot = (from, text.to_string(), now);
+        }
+        turned(&slot.0, &slot.1, slot.2)
+    })
 }
 
 fn glyph(c: char) -> [u8; 7] {
@@ -41071,20 +41232,22 @@ fn board_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
     game.native_draw_block(draw, "create:shaftless_cogwheel_part", &[("axis", if along_x { "x" } else { "z" })]);
     draw.pop();
     let text = get_text(&entity.nbt, "text");
-    if text.is_empty() {
-        return;
-    }
+    let now = draw.game_time as f64 + f64::from(draw.partial);
+    let fast = get_int(&entity.nbt, "sp", 0).abs() > 128;
+    let shown = board_shown(pos, &text, now, if fast { 2.0 } else { 1.0 });
     let right = [n[2] as f32, 0.0, -n[0] as f32];
     let base = [0.5 + n[0] as f32 * 0.3245, 0.5, 0.5 + n[2] as f32 * 0.3245];
     let at = |x: f32, y: f32| [base[0] + right[0] * x, base[1] + y, base[2] + right[2] * x];
-    let px = 0.0185f32;
-    for (line, row_text) in text.lines().take(2).enumerate() {
-        let chars: Vec<char> = row_text.chars().take(8).collect();
-        let width = chars.len() as f32 * 6.0 * px;
-        let top = if line == 0 { 0.2 } else { -0.05 };
-        for (ci, c) in chars.iter().enumerate() {
+    // a flap is 3.5 sixteenths wide; its letter is five by seven of its six columns
+    let flap = 3.5 / 16.0f32;
+    let px = flap / 6.4;
+    for (line, row) in shown.chunks(BOARD_CHARS).take(2).enumerate() {
+        let colour = get_text(&entity.nbt, if line == 0 { "c0" } else { "c1" });
+        let tint = DYE_RGB.iter().find(|d| d.0 == colour).map_or(0xD3C6BA, |d| d.1);
+        let top = if line == 0 { 0.38 } else { -0.12 };
+        for (ci, c) in row.iter().enumerate() {
             let g = glyph(*c);
-            let left = -width / 2.0 + ci as f32 * 6.0 * px;
+            let left = -2.0 * flap + ci as f32 * flap + (flap - 5.0 * px) / 2.0;
             for (ry, bits) in g.iter().enumerate() {
                 let mut x = 0;
                 while x < 5 {
@@ -41099,7 +41262,7 @@ fn board_submit(game: &Game<'_>, pos: [i32; 3], entity: &ModBlockEntity, draw: &
                     let (x0, x1) = (left + start as f32 * px, left + x as f32 * px);
                     let (y0, y1) = (top - ry as f32 * px, top - (ry as f32 + 1.0) * px);
                     let corners = [at(x0, y0), at(x0, y1), at(x1, y1), at(x1, y0)];
-                    game.native_draw_quad(draw, "block/white_concrete", corners, [0.0, 0.0, 16.0, 16.0], 0xFF9A1F);
+                    game.native_draw_quad(draw, "block/white_concrete", corners, [0.0, 0.0, 16.0, 16.0], tint);
                 }
             }
         }
@@ -47353,9 +47516,20 @@ enum JeiHit {
     Tab(bool),
     Back,
     Close,
+    Give,
+    Fill,
+}
+
+// What a tap asked for that changes the inventory: done on the next tick, which may change the game.
+enum JeiAsk {
+    Give(String, u32),
+    Fill(Vec<Vec<String>>),
 }
 
 struct Jei {
+    // creative: 0 looks items up, 1 takes a stack of the one tapped, 2 takes one
+    give: u8,
+    asks: Vec<JeiAsk>,
     hidden: bool,
     typing: bool,
     query: String,
@@ -47376,6 +47550,8 @@ struct Jei {
 }
 
 static JEI: Mutex<Jei> = Mutex::new(Jei {
+    give: 0,
+    asks: Vec::new(),
     hidden: false,
     typing: false,
     query: String::new(),
@@ -47532,6 +47708,17 @@ fn jei_recipes(game: &Game<'_>, item: &str, uses: bool) -> Vec<JeiRecipe> {
             found.push(r);
         }
     }
+    for c in &game.stations().recipes.stonecutting {
+        let r = JeiRecipe {
+            title: "Stonecutting".to_string(),
+            inputs: vec![c.input.1.clone()],
+            columns: 1,
+            outputs: vec![(c.result.item.to_string(), c.result.count, 1.0)],
+        };
+        if fits(&r) {
+            found.push(r);
+        }
+    }
     let mut kinds: Vec<&String> = recipes.custom.keys().collect();
     kinds.sort();
     for kind in kinds {
@@ -47624,6 +47811,9 @@ fn jei_draw_recipes(game: &Game<'_>, batch: &mut HudBatch, jei: &mut Jei, item: 
     let by = y + h - 18.0;
     jei_button(game, batch, jei, [x + 4.0, by, 24.0, 14.0], "<", false, JeiHit::RecipePage(-1));
     jei_button(game, batch, jei, [x + w - 28.0, by, 24.0, 14.0], ">", false, JeiHit::RecipePage(1));
+    if r.title == "Crafting" {
+        jei_button(game, batch, jei, [x + w - 60.0, y + 44.0, 56.0, 14.0], "+ Fill", false, JeiHit::Fill);
+    }
     let text = format!("{}/{n}", k + 1);
     let tw = game.native_text_width(&text);
     game.native_text(batch, &text, [x + (w - tw) / 2.0, by + 3.0], 0xFFFFFFFF, true);
@@ -47690,7 +47880,8 @@ pub fn jei_render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScreenVi
     // a window too wide to leave room: the panel goes over its right edge
     let (x, columns) = if columns >= 3 { (left, columns.min(9)) } else { (sw - 3.0 * 18.0 - 2.0, 3) };
     let width = 18.0 * columns as f32;
-    let rows = (((sh - 58.0) / 18.0).floor().max(1.0)) as usize;
+    let bottom = if game.creative { 76.0 } else { 58.0 };
+    let rows = (((sh - bottom) / 18.0).floor().max(1.0)) as usize;
     game.native_fill(batch, [x - 2.0, 0.0, width + 4.0, sh - 18.0], 0xC0202020);
     jei_search(game, jei);
     let shown = if jei.query.is_empty() { "Search".to_string() } else { jei.query.clone() };
@@ -47703,6 +47894,10 @@ pub fn jei_render(game: &Game<'_>, batch: &mut HudBatch, screen: &NativeScreenVi
     for (i, item) in page.iter().enumerate() {
         let at = [x + 18.0 * (i % columns) as f32, 20.0 + 18.0 * (i / columns) as f32];
         jei_slot(game, batch, jei, at, item, 1);
+    }
+    if game.creative {
+        let label = ["Give: off", "Give: 64", "Give: 1"][usize::from(jei.give.min(2))];
+        jei_button(game, batch, jei, [x, sh - 50.0, width, 14.0], label, jei.give != 0, JeiHit::Give);
     }
     let by = sh - 34.0;
     jei_button(game, batch, jei, [x, by, 16.0, 14.0], "<", false, JeiHit::Page(-1));
@@ -47809,14 +48004,115 @@ fn jei_press(game: &Game<'_>, screen: &NativeScreenView<'_>, button: i32) -> boo
                 jei.open = None;
                 jei.history.clear();
             }
+            JeiHit::Give => jei.give = (jei.give + 1) % 3,
+            JeiHit::Fill => {
+                if let Some(r) = jei.recipes.get(jei.recipe_page.min(jei.recipes.len().saturating_sub(1))) {
+                    jei.asks.push(JeiAsk::Fill(r.inputs.clone()));
+                    // the grid is under the recipe
+                    jei.open = None;
+                    jei.history.clear();
+                }
+            }
         }
     } else if let Some(item) = item {
-        if jei.open.is_none() {
-            jei.history.clear();
+        if jei.open.is_none() && jei.give != 0 && game.creative {
+            let count = if jei.give == 2 || button == 1 { 1 } else { 64 };
+            jei.asks.push(JeiAsk::Give(item, count));
+        } else {
+            if jei.open.is_none() {
+                jei.history.clear();
+            }
+            jei_look(game, jei, item, button == 1);
         }
-        jei_look(game, jei, item, button == 1);
     }
     true
+}
+
+fn jei_tick(game: &mut Game<'_>) {
+    let asks = std::mem::take(&mut JEI.lock().unwrap_or_else(|e| e.into_inner()).asks);
+    for ask in asks {
+        match ask {
+            JeiAsk::Give(item, count) => {
+                if let Err(why) = game.native_give(&jei_id(&item), count) {
+                    say(game, &why);
+                }
+            }
+            JeiAsk::Fill(inputs) => jei_fill(game, &inputs),
+        }
+    }
+}
+
+// A click on the open menu, as the player's own would be.
+fn jei_slot_click(game: &mut Game<'_>, slot: usize, right: bool, quick: bool) {
+    use horizon_client::menu::Input;
+    let input = if quick { Input::QuickMove } else { Input::Pickup };
+    if game.remote.is_some() {
+        game.remote_menu_ops(&[(Some(slot), i32::from(right), input)]);
+    } else {
+        game.menu_click(Some(slot), i32::from(right), input);
+    }
+}
+
+// The "+" of a crafting recipe: its ingredients from the inventory into the grid, one craft's worth.
+fn jei_fill(game: &mut Game<'_>, inputs: &[Vec<String>]) {
+    let menu = game.remote_menu().1;
+    let n = game.craft_size;
+    let other = menu != "inventory" && menu != "minecraft:crafting";
+    if other || game.container.is_some() || game.screen.id() == "creative" {
+        say(game, "Open your inventory or a crafting table");
+        return;
+    }
+    if game.carried.is_some() {
+        say(game, "Put down the held stack first");
+        return;
+    }
+    // a shaped recipe keeps its places; one with no gaps goes in order
+    let shaped = inputs.iter().any(|slot| slot.is_empty());
+    let mut cells: Vec<(usize, &Vec<String>)> = Vec::new();
+    for (i, choices) in inputs.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+        let (x, y) = if shaped { (i % 3, i / 3) } else { (i % n, i / n) };
+        if x >= n || y >= n {
+            say(game, "That recipe needs a crafting table");
+            return;
+        }
+        cells.push((y * n + x, choices));
+    }
+    // everything has to be there before anything moves
+    let mut have: Vec<(String, u32)> = Vec::new();
+    for stack in game.inventory.iter().take(36).chain(game.craft_grid.iter()).flatten() {
+        list_add(&mut have, &jei_id(&stack.item), stack.count);
+    }
+    for (_, choices) in &cells {
+        match have.iter_mut().find(|h| h.1 > 0 && choices.iter().any(|c| jei_id(c) == h.0)) {
+            Some(h) => h.1 -= 1,
+            None => {
+                say(game, &format!("Missing: {}", pretty_name(&choices[0])));
+                return;
+            }
+        }
+    }
+    // what is in the grid goes back first
+    for i in 0..n * n {
+        if game.craft_grid[i].is_some() {
+            jei_slot_click(game, 100 + i, false, true);
+        }
+        if game.craft_grid[i].is_some() {
+            say(game, "No room to empty the crafting grid");
+            return;
+        }
+    }
+    for (cell, choices) in cells {
+        let from = game.inventory.iter().take(36).position(|s| {
+            s.as_ref().map_or(false, |s| choices.iter().any(|c| jei_id(c) == jei_id(&s.item)))
+        });
+        let Some(from) = from else { return };
+        // pick the stack up, leave one in the grid, put the rest back
+        jei_slot_click(game, from, false, false);
+        jei_slot_click(game, 100 + cell, true, false);
+        if game.carried.is_some() {
+            jei_slot_click(game, from, false, false);
+        }
+    }
 }
 
 // The screen was left: the next one opens on the list again.
@@ -47825,6 +48121,7 @@ fn jei_left() {
     jei.open = None;
     jei.typing = false;
     jei.ate = false;
+    jei.asks.clear();
     jei.history.clear();
 }
 
